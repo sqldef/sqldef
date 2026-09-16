@@ -116,6 +116,10 @@ ALTER TABLE user_accounts RENAME TO users;
 
 Also `@renamed` works for columns, indexes, and ENUM values. See command documentation for more details.
 
+## Supported Mutations
+
+See [Supported Mutations](./supported-mutations.md) for a cross-engine matrix of schema mutations across PostgreSQL, MySQL, SQL Server, and SQLite (tables, columns, constraints, indexes, views, triggers, functions, enums, privileges, and engine-specific features), including the strategy each tool uses and current limitations.
+
 ## Command Documentation
 
 * [mysqldef](./cmd-mysqldef.md)
