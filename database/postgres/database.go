@@ -13,12 +13,14 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/lib/pq"
 	"github.com/lib/pq/pqerror"
 	"github.com/sqldef/sqldef/v3/database"
 	schemaLib "github.com/sqldef/sqldef/v3/schema"
 	"github.com/sqldef/sqldef/v3/util"
+	"golang.org/x/sync/errgroup"
 )
 
 type (
@@ -31,11 +33,18 @@ var (
 
 const indent = "    "
 
+// defaultDumpConcurrency is the number of connections ExportDDLs uses when dump_concurrency is not
+// set. Its catalog queries wait mostly on round trips, and four connections already save most of
+// the time that more would, while staying well within the connection limit of a managed database
+// or a connection pooler.
+const defaultDumpConcurrency = 4
+
 type PostgresDatabase struct {
 	config           database.Config
 	generatorConfig  database.GeneratorConfig
 	db               *sql.DB
 	defaultSchema    *string
+	defaultSchemaMu  sync.Mutex
 	hasConperiod     *bool           // cached: whether pg_constraint has conperiod column (PG18+)
 	hasIndnkeyatts   *bool           // cached: whether pg_index has indnkeyatts column (PG11+)
 	defaultOpclasses map[string]bool // cached: see defaultOperatorClasses()
@@ -46,6 +55,14 @@ func NewDatabase(config database.Config) (database.Database, error) {
 	db, err := sql.Open("postgres", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open PostgreSQL connection: %w", err)
+	}
+
+	// ExportDDLs runs its queries on up to this many connections at once. They are kept idle in
+	// between, since the pool would otherwise close all but two of them and reconnect.
+	config.DumpConcurrency = cmp.Or(config.DumpConcurrency, defaultDumpConcurrency)
+	if config.DumpConcurrency > 0 {
+		db.SetMaxOpenConns(config.DumpConcurrency)
+		db.SetMaxIdleConns(config.DumpConcurrency)
 	}
 
 	return &PostgresDatabase{
@@ -198,106 +215,83 @@ func (d *PostgresDatabase) GetConfig() database.Config {
 }
 
 func (d *PostgresDatabase) ExportDDLs() (string, error) {
-	// The generator compares the exported DDLs right after this, so the catalog is read here to
-	// pick up operator classes registered since the generator config was built.
-	d.refreshDefaultOperatorClasses()
-
-	var ddls []string
-
-	schemaDDLs, err := d.schemas()
-	if err != nil {
-		return "", err
-	}
-	ddls = append(ddls, schemaDDLs...)
-
-	extensionDDLs, err := d.extensions()
-	if err != nil {
-		return "", err
-	}
-	ddls = append(ddls, extensionDDLs...)
-
-	typeDDLs, err := d.types()
-	if err != nil {
-		return "", err
-	}
-	ddls = append(ddls, typeDDLs...)
-
-	domainDDLs, err := d.domains()
-	if err != nil {
-		return "", err
-	}
-	ddls = append(ddls, domainDDLs...)
-
-	sequenceDDLs, err := d.sequences()
-	if err != nil {
-		return "", err
-	}
-	ddls = append(ddls, sequenceDDLs...)
-
-	functionDDLs, err := d.functions()
-	if err != nil {
-		return "", err
-	}
-	ddls = append(ddls, functionDDLs...)
-
-	tableNames, err := d.tableNames()
+	// The queries below read tableNames and the cached results of these lookups.
+	// supportsConperiod and supportsIndexIncluding fill their cache without a lock, so they have to
+	// finish before those queries start.
+	var tableNames []string
+	err := d.runConcurrently(
+		into(&tableNames, d.tableNames),
+		func() error { d.GetDefaultSchema(); return nil },
+		func() error { d.supportsConperiod(); return nil },
+		func() error { d.supportsIndexIncluding(); return nil },
+	)
 	if err != nil {
 		return "", err
 	}
 
-	cache, err := d.buildTableDDLComponentsCache(tableNames)
+	var cache TableDDLComponentsCache
+	var schemaDDLs, extensionDDLs, typeDDLs, domainDDLs, sequenceDDLs, functionDDLs, partitionDDLs, triggerDDLs, viewDDLs, matViewDDLs, seqPrivilegeDDLs, ownerDDLs []string
+	err = d.runConcurrently(append(d.tableDDLComponentsQueries(tableNames, &cache),
+		// The generator compares the exported DDLs right after this, so the catalog is read here to
+		// pick up operator classes registered since the generator config was built.
+		func() error { d.refreshDefaultOperatorClasses(); return nil },
+		into(&schemaDDLs, d.schemas),
+		into(&extensionDDLs, d.extensions),
+		into(&typeDDLs, d.types),
+		into(&domainDDLs, d.domains),
+		into(&sequenceDDLs, d.sequences),
+		into(&functionDDLs, d.functions),
+		into(&partitionDDLs, d.partitionChildTables),
+		into(&triggerDDLs, d.triggers),
+		into(&viewDDLs, d.views),
+		into(&matViewDDLs, d.materializedViews),
+		into(&seqPrivilegeDDLs, d.sequencePrivileges),
+		into(&ownerDDLs, d.objectOwners),
+	)...)
 	if err != nil {
 		return "", err
 	}
+
 	tableDDLs, err := database.ConcurrentMapFuncWithError(
 		tableNames,
 		d.config.DumpConcurrency,
 		func(tableName string) (string, error) {
-			return d.exportTableDDL(tableName, cache)
+			return d.exportTableDDL(tableName, &cache)
 		})
 	if err != nil {
 		return "", err
 	}
-	ddls = append(ddls, tableDDLs...)
 
-	// Export partition child tables (CREATE TABLE ... PARTITION OF)
-	partitionDDLs, err := d.partitionChildTables()
-	if err != nil {
-		return "", err
-	}
-	ddls = append(ddls, partitionDDLs...)
-
-	triggerDDLs, err := d.triggers()
-	if err != nil {
-		return "", err
-	}
-	ddls = append(ddls, triggerDDLs...)
-
-	viewDDLs, err := d.views()
-	if err != nil {
-		return "", err
-	}
-	ddls = append(ddls, viewDDLs...)
-
-	matViewDDLs, err := d.materializedViews()
-	if err != nil {
-		return "", err
-	}
-	ddls = append(ddls, matViewDDLs...)
-
-	seqPrivilegeDDLs, err := d.sequencePrivileges()
-	if err != nil {
-		return "", err
-	}
-	ddls = append(ddls, seqPrivilegeDDLs...)
-
-	ownerDDLs, err := d.objectOwners()
-	if err != nil {
-		return "", err
-	}
-	ddls = append(ddls, ownerDDLs...)
-
+	ddls := slices.Concat(schemaDDLs, extensionDDLs, typeDDLs, domainDDLs, sequenceDDLs, functionDDLs, tableDDLs, partitionDDLs, triggerDDLs, viewDDLs, matViewDDLs, seqPrivilegeDDLs, ownerDDLs)
 	return strings.Join(ddls, "\n\n"), nil
+}
+
+// runConcurrently runs independent export queries, each on a connection of its own, with up to
+// dump_concurrency of them at once. Most of their time is spent waiting on round trips. It returns
+// the first error, and the queries that haven't started by then are skipped.
+//
+// The pool has no more connections than that, so a query must read all its rows before it makes
+// another query. Otherwise it would wait forever for a second connection.
+func (d *PostgresDatabase) runConcurrently(queries ...func() error) error {
+	g, ctx := errgroup.WithContext(context.Background())
+	g.SetLimit(d.config.DumpConcurrency)
+	for _, query := range queries {
+		g.Go(func() error {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return query()
+		})
+	}
+	return g.Wait()
+}
+
+// into returns a query for runConcurrently that stores the result of f in *dst.
+func into[T any](dst *T, f func() (T, error)) func() error {
+	return func() (err error) {
+		*dst, err = f()
+		return err
+	}
 }
 
 // objectOwners exports ALTER TABLE ... OWNER TO statements for tables, views,
@@ -613,16 +607,30 @@ func (d *PostgresDatabase) views() ([]string, error) {
 	}
 	defer rows.Close()
 
-	var ddls []string
+	type view struct {
+		schema, name, definition string
+		comment                  sql.NullString
+	}
+	var views []view
 	for rows.Next() {
-		var schema, name, definition string
-		var viewComment sql.NullString
-		if err := rows.Scan(&schema, &name, &definition, &viewComment); err != nil {
+		var v view
+		if err := rows.Scan(&v.schema, &v.name, &v.definition, &v.comment); err != nil {
 			return nil, err
 		}
-		if d.config.TargetSchema != nil && !slices.Contains(d.config.TargetSchema, schema) {
+		if d.config.TargetSchema != nil && !slices.Contains(d.config.TargetSchema, v.schema) {
 			continue
 		}
+		views = append(views, v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// The privileges are queried only after all the rows are read: the rows hold a connection,
+	// and ExportDDLs may have only one.
+	var ddls []string
+	for _, v := range views {
+		schema, name, definition, viewComment := v.schema, v.name, v.definition, v.comment
 		ddls = append(
 			ddls, fmt.Sprintf(
 				"CREATE VIEW %s.%s AS %s;", d.quoteIdentifierIfNeeded(schema), d.quoteIdentifierIfNeeded(name), definition,
@@ -644,7 +652,7 @@ func (d *PostgresDatabase) views() ([]string, error) {
 			ddls = append(ddls, grant+";")
 		}
 	}
-	return ddls, rows.Err()
+	return ddls, nil
 }
 
 func (d *PostgresDatabase) materializedViews() ([]string, error) {
@@ -686,16 +694,28 @@ func (d *PostgresDatabase) materializedViews() ([]string, error) {
 	}
 	defer rows.Close()
 
-	var ddls []string
+	type matview struct{ schema, name, definition string }
+	var matviews []matview
 	for rows.Next() {
-		var schema, name, definition string
-		if err := rows.Scan(&schema, &name, &definition); err != nil {
+		var m matview
+		if err := rows.Scan(&m.schema, &m.name, &m.definition); err != nil {
 			return nil, err
 		}
-		if d.config.TargetSchema != nil && !slices.Contains(d.config.TargetSchema, schema) {
+		if d.config.TargetSchema != nil && !slices.Contains(d.config.TargetSchema, m.schema) {
 			continue
 		}
-		definition = strings.TrimSpace(definition)
+		matviews = append(matviews, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	// The indexes and privileges are queried only after all the rows are read: the rows hold a
+	// connection, and ExportDDLs may have only one.
+	var ddls []string
+	for _, m := range matviews {
+		schema, name := m.schema, m.name
+		definition := strings.TrimSpace(m.definition)
 		definition = strings.ReplaceAll(definition, "\n", " ")
 		definition = suffixSemicolon.ReplaceAllString(definition, "")
 		definition = spaces.ReplaceAllString(definition, " ")
@@ -720,7 +740,7 @@ func (d *PostgresDatabase) materializedViews() ([]string, error) {
 			ddls = append(ddls, grant+";")
 		}
 	}
-	return ddls, rows.Err()
+	return ddls, nil
 }
 
 func (d *PostgresDatabase) schemas() ([]string, error) {
@@ -1496,11 +1516,16 @@ func (d *PostgresDatabase) Close() error {
 }
 
 func (d *PostgresDatabase) GetDefaultSchema() string {
+	// ExportDDLs calls this from several goroutines
+	d.defaultSchemaMu.Lock()
+	defer d.defaultSchemaMu.Unlock()
 	if d.defaultSchema != nil {
 		return *d.defaultSchema
 	}
 
-	var defaultSchema string
+	// current_schema() is NULL when no schema of search_path exists. That's cached as "" too, so
+	// that it isn't queried again for every table.
+	var defaultSchema sql.NullString
 	query := `
 		SELECT current_schema()
 	`
@@ -1510,9 +1535,9 @@ func (d *PostgresDatabase) GetDefaultSchema() string {
 		return ""
 	}
 
-	d.defaultSchema = &defaultSchema
+	d.defaultSchema = &defaultSchema.String
 
-	return defaultSchema
+	return defaultSchema.String
 }
 
 func postgresBuildDSN(config database.Config) string {
@@ -1668,79 +1693,31 @@ type TableDDLComponentsCache struct {
 	storageParams     map[string]string
 }
 
-func (d *PostgresDatabase) buildTableDDLComponentsCache(tableNames []string) (*TableDDLComponentsCache, error) {
-	cache := &TableDDLComponentsCache{
-		columns:           make(map[string][]column),
-		primaryKeyCols:    make(map[string][]string),
-		primaryKeyInfos:   make(map[string]primaryKeyInfo),
-		indexDefs:         make(map[string][]string),
-		foreignDefs:       make(map[string][]string),
-		rlsDefs:           make(map[string][]string),
-		policyDefs:        make(map[string][]string),
-		checkConstraints:  make(map[string][]CheckConstraint),
-		uniqueConstraints: make(map[string]map[string]string),
-		exclusionDefs:     make(map[string][]string),
-		comments:          make(map[string][]string),
-		privilegeDefs:     make(map[string][]string),
-	}
+// tableDDLComponentsQueries returns the queries for runConcurrently that fill cache for tableNames.
+func (d *PostgresDatabase) tableDDLComponentsQueries(tableNames []string, cache *TableDDLComponentsCache) []func() error {
 	if len(tableNames) == 0 {
-		return cache, nil
+		return nil
 	}
+	return []func() error{
+		forTables(&cache.columns, d.getColumnsForTables, tableNames),
+		forTables(&cache.primaryKeyCols, d.getPrimaryKeyColumnsForTables, tableNames),
+		forTables(&cache.primaryKeyInfos, d.getPrimaryKeyInfosForTables, tableNames),
+		forTables(&cache.indexDefs, d.getIndexDefsForTables, tableNames),
+		forTables(&cache.foreignDefs, d.getForeignDefsForTables, tableNames),
+		forTables(&cache.rlsDefs, d.getRowLevelSecurityDefsForTables, tableNames),
+		forTables(&cache.policyDefs, d.getPolicyDefsForTables, tableNames),
+		forTables(&cache.checkConstraints, d.getCheckConstraintsForTables, tableNames),
+		forTables(&cache.uniqueConstraints, d.getUniqueConstraintsForTables, tableNames),
+		forTables(&cache.exclusionDefs, d.getExclusionDefsForTables, tableNames),
+		forTables(&cache.comments, d.getCommentsForTables, tableNames),
+		forTables(&cache.privilegeDefs, d.getPrivilegeDefsForTables, tableNames),
+		forTables(&cache.storageParams, d.getStorageParamsForTables, tableNames),
+	}
+}
 
-	var err error
-	cache.columns, err = d.getColumnsForTables(tableNames)
-	if err != nil {
-		return nil, err
-	}
-	cache.primaryKeyCols, err = d.getPrimaryKeyColumnsForTables(tableNames)
-	if err != nil {
-		return nil, err
-	}
-	cache.primaryKeyInfos, err = d.getPrimaryKeyInfosForTables(tableNames)
-	if err != nil {
-		return nil, err
-	}
-	cache.indexDefs, err = d.getIndexDefsForTables(tableNames)
-	if err != nil {
-		return nil, err
-	}
-	cache.foreignDefs, err = d.getForeignDefsForTables(tableNames)
-	if err != nil {
-		return nil, err
-	}
-	cache.rlsDefs, err = d.getRowLevelSecurityDefsForTables(tableNames)
-	if err != nil {
-		return nil, err
-	}
-	cache.policyDefs, err = d.getPolicyDefsForTables(tableNames)
-	if err != nil {
-		return nil, err
-	}
-	cache.checkConstraints, err = d.getCheckConstraintsForTables(tableNames)
-	if err != nil {
-		return nil, err
-	}
-	cache.uniqueConstraints, err = d.getUniqueConstraintsForTables(tableNames)
-	if err != nil {
-		return nil, err
-	}
-	cache.exclusionDefs, err = d.getExclusionDefsForTables(tableNames)
-	if err != nil {
-		return nil, err
-	}
-	cache.comments, err = d.getCommentsForTables(tableNames)
-	if err != nil {
-		return nil, err
-	}
-	cache.privilegeDefs, err = d.getPrivilegeDefsForTables(tableNames)
-	if err != nil {
-		return nil, err
-	}
-	cache.storageParams, err = d.getStorageParamsForTables(tableNames)
-	if err != nil {
-		return nil, err
-	}
-	return cache, nil
+// forTables returns a query for runConcurrently that stores what f returns for tableNames in *dst.
+func forTables[T any](dst *T, f func([]string) (T, error), tableNames []string) func() error {
+	return into(dst, func() (T, error) { return f(tableNames) })
 }
 
 func (d *PostgresDatabase) getStorageParamsForTables(tableNames []string) (map[string]string, error) {
@@ -2361,6 +2338,8 @@ func (d *PostgresDatabase) getExclusionDefsForTables(tableNames []string) (map[s
 
 func (d *PostgresDatabase) getCommentsForTables(tableNames []string) (map[string][]string, error) {
 	result := make(map[string][]string, len(tableNames))
+	// Looked up before the rows are read, so that it never takes a second connection
+	defaultSchema := d.GetDefaultSchema()
 
 	// Table comments
 	tableRows, err := d.db.Query(`
@@ -2380,7 +2359,7 @@ func (d *PostgresDatabase) getCommentsForTables(tableNames []string) (map[string
 		if err := tableRows.Scan(&tableName, &comment); err != nil {
 			return nil, err
 		}
-		schema, table := splitTableName(tableName, d.GetDefaultSchema())
+		schema, table := splitTableName(tableName, defaultSchema)
 		result[tableName] = append(result[tableName], fmt.Sprintf("COMMENT ON TABLE %s.%s IS %s;", d.quoteIdentifierIfNeeded(schema), d.quoteIdentifierIfNeeded(table), schemaLib.StringConstant(comment)))
 	}
 
@@ -2409,7 +2388,7 @@ func (d *PostgresDatabase) getCommentsForTables(tableNames []string) (map[string
 		if err := columnRows.Scan(&tableName, &columnName, &comment); err != nil {
 			return nil, err
 		}
-		schema, table := splitTableName(tableName, d.GetDefaultSchema())
+		schema, table := splitTableName(tableName, defaultSchema)
 		result[tableName] = append(result[tableName], fmt.Sprintf("COMMENT ON COLUMN %s.%s.%s IS %s;", d.quoteIdentifierIfNeeded(schema), d.quoteIdentifierIfNeeded(table), d.quoteIdentifierIfNeeded(columnName), schemaLib.StringConstant(comment)))
 	}
 
@@ -2433,7 +2412,7 @@ func (d *PostgresDatabase) getCommentsForTables(tableNames []string) (map[string
 		if err := indexRows.Scan(&tableName, &indexName, &comment); err != nil {
 			return nil, err
 		}
-		schema, _ := splitTableName(tableName, d.GetDefaultSchema())
+		schema, _ := splitTableName(tableName, defaultSchema)
 		result[tableName] = append(result[tableName], fmt.Sprintf("COMMENT ON INDEX %s.%s IS %s;", d.quoteIdentifierIfNeeded(schema), d.quoteIdentifierIfNeeded(indexName), schemaLib.StringConstant(comment)))
 	}
 
@@ -2455,7 +2434,7 @@ func (d *PostgresDatabase) getCommentsForTables(tableNames []string) (map[string
 		if err := constraintRows.Scan(&tableName, &constraintName, &comment); err != nil {
 			return nil, err
 		}
-		schema, table := splitTableName(tableName, d.GetDefaultSchema())
+		schema, table := splitTableName(tableName, defaultSchema)
 		result[tableName] = append(result[tableName], fmt.Sprintf("COMMENT ON CONSTRAINT %s ON %s.%s IS %s;", d.quoteIdentifierIfNeeded(constraintName), d.quoteIdentifierIfNeeded(schema), d.quoteIdentifierIfNeeded(table), schemaLib.StringConstant(comment)))
 	}
 
