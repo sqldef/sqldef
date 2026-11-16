@@ -703,7 +703,7 @@ func (d *PostgresDatabase) schemas() ([]string, error) {
 	rows, err := d.db.Query(`
 		SELECT nspname
 		FROM pg_namespace
-		WHERE nspname NOT LIKE 'pg_%%'
+		WHERE nspname NOT LIKE 'pg\_%'
 		AND nspname not in ('information_schema', 'public', 'sys')
 		ORDER BY nspname;
 	`)
