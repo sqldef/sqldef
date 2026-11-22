@@ -1200,7 +1200,8 @@ func TestPsqldefSkipPartition(t *testing.T) {
 func TestPsqldefUnownedSequenceColumnIsNotSerial(t *testing.T) {
 	resetTestDatabase()
 
-	// psqldef cannot parse CREATE SEQUENCE, so set the fixture up with psql.
+	// The fixture is set up with psql so that what --export reads was not written by
+	// psqldef itself.
 	mustPgExec(testDatabaseName, tu.StripHeredoc(`
 		CREATE SEQUENCE shared_seq;
 		CREATE TABLE a (
