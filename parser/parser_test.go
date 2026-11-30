@@ -1085,6 +1085,11 @@ func TestDefaultFunctionExpressions(t *testing.T) {
 			mode: ParserModeMysql,
 		},
 		{
+			name: "MySQL now with precision default wrapped in parentheses",
+			sql:  "CREATE TABLE t (created_at datetime(6) DEFAULT (now(6)))",
+			mode: ParserModeMysql,
+		},
+		{
 			name: "Postgres uuid_generate_v4 default",
 			sql:  "CREATE TABLE t (id uuid DEFAULT uuid_generate_v4())",
 			mode: ParserModePostgres,
