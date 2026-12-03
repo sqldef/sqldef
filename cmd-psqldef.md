@@ -601,7 +601,22 @@ If `manage.extension` is omitted, all extensions are managed as before. An empty
 
 ### Managing Sequences
 
-psqldef manages the sequences a schema file declares with `CREATE SEQUENCE`. The sequence a `serial` or `IDENTITY` column creates is not one of them: it belongs to that column's definition, so declaring it separately would define the same object twice.
+psqldef manages the sequences a schema file declares with `CREATE SEQUENCE`. The sequence a `serial` column creates is not one of them, as long as it still carries the name `serial` asks for — `<table>_<column>_seq`, with the table and the column shortened to fit when it would be too long. Such a sequence belongs to that column's definition, so declaring it separately would define the same object twice.
+
+A sequence under any other name *is* managed, because the name is then part of the schema: a `GRANT USAGE ON SEQUENCE` or a `DEFAULT nextval()` elsewhere spells it out. This happens when a column is renamed after it was created, since the sequence keeps the old column's name. Such a column is exported as its underlying type with a `DEFAULT nextval()`, rather than as `serial`, and the sequence is exported beside it:
+
+```sql
+-- f_app_group_no was created as bigserial under its old name, f_group_no
+CREATE SEQUENCE "public"."app_group_f_group_no_seq" AS bigint START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 CACHE 1 NO CYCLE;
+
+CREATE TABLE "public"."app_group" (
+    "f_app_group_no" bigint NOT NULL DEFAULT nextval('app_group_f_group_no_seq'::regclass)
+);
+```
+
+Exporting it as `bigserial` instead would drop the name, and a database rebuilt from that export would get a sequence called `app_group_f_app_group_no_seq`, breaking anything that names the original.
+
+Two things are not covered. The `pg_depend` entry that ties the sequence to the column does not round-trip: `CREATE SEQUENCE ... OWNED BY` needs the table, and the table's `DEFAULT nextval()` needs the sequence, so expressing it would take a third statement (`ALTER SEQUENCE ... OWNED BY`, which psqldef does not parse). And the sequence of an `IDENTITY` column is never managed, whatever it is called, because `GENERATED AS IDENTITY` names no sequence — so a renamed `IDENTITY` column's sequence is not preserved either.
 
 A sequence is replayed before the tables, because a column's `DEFAULT nextval()` needs it to exist already. A sequence declaring `OWNED BY` goes after them instead, since it needs its owning column.
 
