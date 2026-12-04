@@ -24,8 +24,8 @@ Each command follows the same pattern: it accepts connection parameters similar 
 
 ## Environment
 
-* The repository currently requires Go `1.26` as declared in `go.mod`. If `go test` or `go build` fails because `go` is missing or too old, use a Go 1.26 environment before debugging project code.
-* If local Go is unavailable, use a containerized Go `1.26` workflow. Prefer a long-lived `golang:1.26` container with the repo bind-mounted plus persistent `/go/pkg/mod` and `/root/.cache/go-build` volumes.
+* The repository currently requires Go `1.27` as declared in `go.mod`. If `go test` or `go build` fails because `go` is missing or too old, use a Go 1.27 environment before debugging project code.
+* If local Go is unavailable, use a containerized Go `1.27` workflow. Prefer a long-lived `golang:1.27` container with the repo bind-mounted plus persistent `/go/pkg/mod` and `/root/.cache/go-build` volumes.
 * When bind-mounting this repo into a container on an SELinux host, use `:Z` on the mount so the container can read the workspace.
 * Do not commit generated test executables or scratch binaries such as `/.tmp-mssqldef.test`.
 
@@ -158,18 +158,18 @@ docker run --rm -p 55433:5432 -e POSTGRES_HOST_AUTH_METHOD=trust postgres:18
 PSQLDEF_PARSER=generic PGHOST=127.0.0.1 PGPORT=55433 PGUSER=postgres go test ./cmd/psqldef
 ```
 
-For a reusable Go `1.26` container workflow:
+For a reusable Go `1.27` container workflow:
 
 ```sh
-docker run -d --name sqldef-go126 --network host \
+docker run -d --name sqldef-go127 --network host \
   -v "$PWD":/work:Z \
-  -v sqldef-go126-mod:/go/pkg/mod \
-  -v sqldef-go126-build:/root/.cache/go-build \
-  -w /work golang:1.26 sleep infinity
+  -v sqldef-go127-mod:/go/pkg/mod \
+  -v sqldef-go127-build:/root/.cache/go-build \
+  -w /work golang:1.27 sleep infinity
 
-docker exec sqldef-go126 /usr/local/go/bin/go mod download
+docker exec sqldef-go127 /usr/local/go/bin/go mod download
 
-docker exec sqldef-go126 /bin/sh -c '
+docker exec sqldef-go127 /bin/sh -c '
   cd /work &&
   PSQLDEF_PARSER=generic \
   PGHOST=127.0.0.1 \

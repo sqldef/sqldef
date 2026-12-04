@@ -1,5 +1,6 @@
-# must sync with go.mod
-FROM golang:1.27.2-alpine AS builder
+# Only the minor version is pinned to pick up the latest patch release.
+# Must sync with the minor version in go.mod; the integrity job checks it.
+FROM golang:1.27-alpine AS builder
 
 ARG SQLDEF_TOOL=mysqldef
 
