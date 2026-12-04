@@ -1,6 +1,8 @@
 module github.com/sqldef/sqldef/v3
 
-go 1.26.0
+// CI builds with the latest patch release of this minor version.
+// Must sync with the minor version in Dockerfile; the integrity job checks it.
+go 1.27.0
 
 require (
 	github.com/go-sql-driver/mysql v1.10.1
