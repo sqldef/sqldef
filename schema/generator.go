@@ -1485,6 +1485,12 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 
 	currentPrimaryKey := currentTable.PrimaryKey()
 	desiredPrimaryKey := desired.table.PrimaryKey()
+	// Aurora DSQL forces a clustered primary key that implicitly includes every other column.
+	if g.config.ClusteredPrimaryKey && currentPrimaryKey != nil && desiredPrimaryKey != nil && len(desiredPrimaryKey.included) == 0 {
+		withoutIncluded := *currentPrimaryKey
+		withoutIncluded.included = nil
+		currentPrimaryKey = &withoutIncluded
+	}
 
 	primaryKeysChanged := !g.areSamePrimaryKeys(currentTable.columns, currentPrimaryKey, desiredPrimaryKey)
 
