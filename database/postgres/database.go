@@ -1116,7 +1116,7 @@ func (d *PostgresDatabase) buildExportTableDDL(components TableDDLComponents) st
 			lastIdx := len(components.PrimaryKeyCols) - 1
 			var quotedCols []string
 			for i, col := range components.PrimaryKeyCols {
-				quoted := fmt.Sprintf("\"%s\"", col)
+				quoted := forceQuoteIdentifier(col)
 				if i == lastIdx {
 					quoted += " WITHOUT OVERLAPS"
 				}
@@ -1124,10 +1124,10 @@ func (d *PostgresDatabase) buildExportTableDDL(components TableDDLComponents) st
 			}
 			fmt.Fprintf(&queryBuilder, "CONSTRAINT %s PRIMARY KEY (%s)", d.quoteIdentifierIfNeeded(components.PrimaryKeyName), strings.Join(quotedCols, ", "))
 		} else {
-			fmt.Fprintf(&queryBuilder, "CONSTRAINT %s PRIMARY KEY (\"%s\")", d.quoteIdentifierIfNeeded(components.PrimaryKeyName), strings.Join(components.PrimaryKeyCols, "\", \""))
+			fmt.Fprintf(&queryBuilder, "CONSTRAINT %s PRIMARY KEY (%s)", d.quoteIdentifierIfNeeded(components.PrimaryKeyName), strings.Join(util.TransformSlice(components.PrimaryKeyCols, forceQuoteIdentifier), ", "))
 		}
 		if len(components.PrimaryKeyIncluded) > 0 {
-			fmt.Fprintf(&queryBuilder, " INCLUDE (\"%s\")", strings.Join(components.PrimaryKeyIncluded, "\", \""))
+			fmt.Fprintf(&queryBuilder, " INCLUDE (%s)", strings.Join(util.TransformSlice(components.PrimaryKeyIncluded, forceQuoteIdentifier), ", "))
 		}
 	}
 
