@@ -6,6 +6,7 @@ import (
 	"log"
 	"log/slog"
 	"maps"
+	"math"
 	"math/big"
 	"reflect"
 	"regexp"
@@ -123,6 +124,9 @@ type Generator struct {
 	desiredDomains []*Domain
 	currentDomains []*Domain
 
+	desiredSequences []*CreateSequence
+	currentSequences []*CreateSequence
+
 	desiredPartitionOfs []*CreatePartitionOf
 	currentPartitionOfs []*CreatePartitionOf
 
@@ -194,6 +198,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	desiredDDLs = FilterPrivileges(desiredDDLs, config)
 	desiredDDLs = FilterExtensions(desiredDDLs, config)
 	desiredDDLs = FilterFunctions(desiredDDLs, config, defaultSchema)
+	desiredDDLs = FilterSequences(desiredDDLs, config, defaultSchema)
 
 	desiredDDLs = SortTablesByDependencies(desiredDDLs, defaultSchema, mode, config.LegacyIgnoreQuotes, config.MysqlLowerCaseTableNames)
 
@@ -205,6 +210,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	currentDDLs = FilterPrivileges(currentDDLs, config)
 	currentDDLs = FilterExtensions(currentDDLs, config)
 	currentDDLs = FilterFunctions(currentDDLs, config, defaultSchema)
+	currentDDLs = FilterSequences(currentDDLs, config, defaultSchema)
 
 	currentDDLs = SortTablesByDependencies(currentDDLs, defaultSchema, mode, config.LegacyIgnoreQuotes, config.MysqlLowerCaseTableNames)
 
@@ -240,6 +246,8 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 		currentTypes:        aggregated.Types,
 		desiredDomains:      desiredAggregated.Domains,
 		currentDomains:      aggregated.Domains,
+		desiredSequences:    desiredAggregated.Sequences,
+		currentSequences:    aggregated.Sequences,
 		desiredPartitionOfs: desiredAggregated.PartitionOfs,
 		currentPartitionOfs: aggregated.PartitionOfs,
 		desiredComments:     desiredAggregated.Comments,
@@ -470,6 +478,12 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 				return nil, err
 			}
 			interDDLs = append(interDDLs, domainDDLs...)
+		case *CreateSequence:
+			sequenceDDLs, err := g.generateDDLsForCreateSequence(desired)
+			if err != nil {
+				return nil, err
+			}
+			interDDLs = append(interDDLs, sequenceDDLs...)
 		case *Comment:
 			commentDDLs, err := g.generateDDLsForComment(desired)
 			if err != nil {
@@ -822,6 +836,14 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 		ddls = append(ddls, dropObjectStatement{d: g.dialect, kind: "DOMAIN", name: currentDomain.name})
 	}
 
+	// Clean up obsoleted sequences
+	for _, currentSequence := range g.currentSequences {
+		if g.findSequenceByName(g.desiredSequences, currentSequence.name) != nil {
+			continue
+		}
+		ddls = append(ddls, dropObjectStatement{d: g.dialect, kind: "SEQUENCE", name: currentSequence.name})
+	}
+
 	// Clean up obsoleted extensions
 	for _, currentExtension := range g.currentExtensions {
 		if g.findExtensionByName(g.desiredExtensions, currentExtension.extension.Name) != nil {
@@ -982,6 +1004,11 @@ func heldBack(config database.GeneratorConfig, s statement) bool {
 	case dropExtensionStatement:
 		if config.ManageExtensions != nil && !ruleAllowsDrop(*config.ManageExtensions, s.name.Name) {
 			return true
+		}
+	case dropObjectStatement:
+		// A rule names the sequence alone, whatever its schema, as manage.function does.
+		if s.kind == "SEQUENCE" && config.ManageSequences != nil {
+			return !ruleAllowsDrop(*config.ManageSequences, s.name.Name.Name)
 		}
 	}
 	return !config.EnableDrop
@@ -3410,6 +3437,79 @@ func (g *Generator) generateDDLsForCreateDomain(desired *Domain) ([]statement, e
 	return ddls, nil
 }
 
+// generateDDLsForCreateSequence emits the declaration of a sequence the current schema
+// does not have, or an ALTER SEQUENCE bringing the options of one it already has in line
+// with the declaration.
+func (g *Generator) generateDDLsForCreateSequence(desired *CreateSequence) ([]statement, error) {
+	var ddls []statement
+
+	if currentSequence := g.findSequenceByName(g.currentSequences, desired.name); currentSequence != nil {
+		if options := sequenceOptionChanges(currentSequence.options, desired.options); len(options) > 0 {
+			ddls = append(ddls, alterSequenceOptionsStatement{d: g.dialect, sequence: desired.name, options: options})
+		}
+	} else {
+		ddls = append(ddls, inputStatement{statement: desired.statement})
+	}
+	if g.findSequenceByName(g.desiredSequences, desired.name) == nil {
+		g.desiredSequences = append(g.desiredSequences, desired)
+	}
+
+	return ddls, nil
+}
+
+// sequenceOptionChanges returns the options an ALTER SEQUENCE needs to bring current in
+// line with desired, in the order CREATE SEQUENCE writes them.
+//
+// Only options the declaration states are compared. A declaration that leaves one out is
+// not read as asking for its default: "CREATE SEQUENCE s;" against a sequence someone gave
+// a MAXVALUE to says nothing about that MAXVALUE, and resetting it would undo a decision
+// the schema file never spoke about. The options a sequence was created with are always
+// written out on export, so a schema file produced by --export does state them all.
+func sequenceOptionChanges(current, desired *Sequence) []string {
+	if current == nil || desired == nil {
+		return nil
+	}
+	var options []string
+
+	if desired.Type != "" && !strings.EqualFold(desired.Type, current.Type) {
+		options = append(options, "AS "+desired.Type)
+	}
+	if desired.StartWith != nil && (current.StartWith == nil || *desired.StartWith != *current.StartWith) {
+		options = append(options, fmt.Sprintf("START WITH %d", *desired.StartWith))
+	}
+	if desired.IncrementBy != nil && (current.IncrementBy == nil || *desired.IncrementBy != *current.IncrementBy) {
+		options = append(options, fmt.Sprintf("INCREMENT BY %d", *desired.IncrementBy))
+	}
+	defaultMin, defaultMax := sequenceDefaultBounds(current, desired)
+	if desired.NoMinValue {
+		// The catalog always reports a MINVALUE, so NO MINVALUE has to be compared against
+		// the value PostgreSQL gives a sequence declared without one. Comparing it against
+		// "has a MINVALUE at all" emitted NO MINVALUE on every run.
+		if current.MinValue != nil && *current.MinValue != defaultMin {
+			options = append(options, "NO MINVALUE")
+		}
+	} else if desired.MinValue != nil && (current.MinValue == nil || *desired.MinValue != *current.MinValue) {
+		options = append(options, fmt.Sprintf("MINVALUE %d", *desired.MinValue))
+	}
+	if desired.NoMaxValue {
+		if current.MaxValue != nil && *current.MaxValue != defaultMax {
+			options = append(options, "NO MAXVALUE")
+		}
+	} else if desired.MaxValue != nil && (current.MaxValue == nil || *desired.MaxValue != *current.MaxValue) {
+		options = append(options, fmt.Sprintf("MAXVALUE %d", *desired.MaxValue))
+	}
+	if desired.Cache != nil && (current.Cache == nil || *desired.Cache != *current.Cache) {
+		options = append(options, fmt.Sprintf("CACHE %d", *desired.Cache))
+	}
+	if desired.Cycle && !current.Cycle {
+		options = append(options, "CYCLE")
+	} else if desired.NoCycle && current.Cycle {
+		options = append(options, "NO CYCLE")
+	}
+
+	return options
+}
+
 func (g *Generator) generateAlterDomainDDLs(current, desired *Domain) ([]statement, error) {
 	var ddls []statement
 	alter := func(action alterDomainAction) {
@@ -3884,6 +3984,7 @@ type AggregatedSchema struct {
 	Functions    []*Function
 	Types        []*Type
 	Domains      []*Domain
+	Sequences    []*CreateSequence
 	Comments     []*Comment
 	Extensions   []*Extension
 	Schemas      []*Schema
@@ -4549,6 +4650,7 @@ func aggregateDDLsToSchema(ddls []DDL, mode GeneratorMode, defaultSchema string,
 		Events:       []*Event{},
 		Types:        []*Type{},
 		Domains:      []*Domain{},
+		Sequences:    []*CreateSequence{},
 		Comments:     []*Comment{},
 		Extensions:   []*Extension{},
 		Schemas:      []*Schema{},
@@ -4653,6 +4755,8 @@ func aggregateDDLsToSchema(ddls []DDL, mode GeneratorMode, defaultSchema string,
 			aggregated.Types = append(aggregated.Types, stmt)
 		case *Domain:
 			aggregated.Domains = append(aggregated.Domains, stmt)
+		case *CreateSequence:
+			aggregated.Sequences = append(aggregated.Sequences, stmt)
 		case *Comment:
 			aggregated.Comments = append(aggregated.Comments, stmt)
 		case *Extension:
@@ -5837,6 +5941,16 @@ func (g *Generator) findDomainByName(domains []*Domain, name QualifiedName) *Dom
 	for _, domain := range domains {
 		if g.qualifiedNamesEqual(domain.name, name) {
 			return domain
+		}
+	}
+	return nil
+}
+
+// findSequenceByName finds a sequence using quote-aware comparison including schema
+func (g *Generator) findSequenceByName(sequences []*CreateSequence, name QualifiedName) *CreateSequence {
+	for _, sequence := range sequences {
+		if g.qualifiedNamesEqual(sequence.name, name) {
+			return sequence
 		}
 	}
 	return nil
@@ -8223,6 +8337,92 @@ func FilterFunctions(ddls []DDL, config database.GeneratorConfig, defaultSchema 
 // isManagedFunction reports whether a function is managed by manage.function: it
 // must live in the default schema (an empty schema means the default) and its
 // name must match a rule.
+// FilterSequences drops the CREATE SEQUENCE and COMMENT ON SEQUENCE DDLs of sequences
+// manage.sequence does not manage, on both the desired and the current side, so an
+// unmanaged sequence takes no part in the diff (allow-list model). With manage.sequence
+// unset every sequence is managed, which is the behavior without this setting.
+//
+// A rule's target is matched against the sequence name alone and manage.sequence is scoped
+// to the default schema, as manage.function is: a rule carrying no schema field means the
+// default schema in the manage: RFC. Sequences in other schemas are left alone, and
+// schema-qualified rules are not implemented yet.
+//
+// The comment of an unmanaged sequence is dropped here as well. A comment belongs to the
+// object it describes, and keeping it would compare a comment whose sequence is out of
+// scope -- which emits COMMENT ON SEQUENCE ... IS NULL, a statement that carries no DROP
+// for enable_drop to hold back and whose wording cannot be restored from a declaration
+// that was never made.
+func FilterSequences(ddls []DDL, config database.GeneratorConfig, defaultSchema string) []DDL {
+	if config.ManageSequences == nil {
+		return ddls
+	}
+
+	filtered := []DDL{}
+	for _, ddl := range ddls {
+		switch stmt := ddl.(type) {
+		case *CreateSequence:
+			if !isManagedSequence(config, defaultSchema, stmt.name.Schema.Name, stmt.name.Name.Name) {
+				slog.Debug("sequence is not managed by any manage.sequence rule; excluding it", "schema", stmt.name.Schema.Name, "sequence", stmt.name.Name.Name)
+				continue
+			}
+		case *Comment:
+			if stmt.comment.ObjectType == "OBJECT_SEQUENCE" && len(stmt.comment.Object) > 0 {
+				schema := ""
+				if len(stmt.comment.Object) >= 2 {
+					schema = stmt.comment.Object[len(stmt.comment.Object)-2].Name
+				}
+				name := stmt.comment.Object[len(stmt.comment.Object)-1].Name
+				if !isManagedSequence(config, defaultSchema, schema, name) {
+					continue
+				}
+			}
+		}
+		filtered = append(filtered, ddl)
+	}
+	return filtered
+}
+
+// sequenceDefaultBounds returns the MINVALUE and MAXVALUE PostgreSQL gives a sequence
+// whose declaration states neither, which depend on the sequence's type and on the sign of
+// its increment: counting up it starts at 1 and stops at the type's maximum, counting down
+// it starts at -1 and stops at the type's minimum.
+// https://www.postgresql.org/docs/current/sql-createsequence.html
+func sequenceDefaultBounds(current, desired *Sequence) (int, int) {
+	typ := current.Type
+	if desired.Type != "" {
+		typ = desired.Type
+	}
+	var low, high int
+	switch strings.ToLower(typ) {
+	case "smallint", "int2":
+		low, high = math.MinInt16, math.MaxInt16
+	case "integer", "int", "int4":
+		low, high = math.MinInt32, math.MaxInt32
+	default: // bigint, and whatever else PostgreSQL would have rejected
+		low, high = math.MinInt64, math.MaxInt64
+	}
+
+	increment := 1
+	if current.IncrementBy != nil {
+		increment = *current.IncrementBy
+	}
+	if desired.IncrementBy != nil {
+		increment = *desired.IncrementBy
+	}
+	if increment < 0 {
+		return low, -1
+	}
+	return 1, high
+}
+
+func isManagedSequence(config database.GeneratorConfig, defaultSchema, schema, name string) bool {
+	if schema != "" && schema != defaultSchema {
+		return false
+	}
+	_, matched := matchManageObjectRule(*config.ManageSequences, name)
+	return matched
+}
+
 func isManagedFunction(config database.GeneratorConfig, defaultSchema, schema, name string) bool {
 	if schema != "" && schema != defaultSchema {
 		return false
