@@ -7,7 +7,7 @@ import "testing"
 func TestParseSetTableOwner(t *testing.T) {
 	owners := map[string]string{
 		"ALTER TABLE users OWNER TO app_user":                  "app_user",
-		"ALTER TABLE ONLY dip_owner.tbf_acnt OWNER TO dip_own": "dip_own",
+		"ALTER TABLE ONLY app_owner.app_acnt OWNER TO app_own": "app_own",
 		`ALTER TABLE "public"."users" OWNER TO "my-role"`:      "my-role",
 	}
 	for sql, want := range owners {
