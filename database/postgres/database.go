@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/lib/pq"
 	"github.com/sqldef/sqldef/v3/database"
@@ -192,6 +193,12 @@ func (d *PostgresDatabase) ExportDDLs() (string, error) {
 		return "", err
 	}
 	ddls = append(ddls, domainDDLs...)
+
+	sequenceDDLs, err := d.sequences()
+	if err != nil {
+		return "", err
+	}
+	ddls = append(ddls, sequenceDDLs...)
 
 	functionDDLs, err := d.functions()
 	if err != nil {
@@ -786,6 +793,169 @@ func (d *PostgresDatabase) types() ([]string, error) {
 			))
 		}
 	}
+	return ddls, nil
+}
+
+// serialSequenceName returns the name PostgreSQL gives the sequence of a serial column on
+// that table, which is what `serial` in a schema file asks for.
+//
+// This mirrors makeObjectName() in PostgreSQL's src/backend/commands/indexcmds.c: the name
+// is "<table>_<column>_seq", and when that does not fit in NAMEDATALEN the two names -- not
+// the "_seq" label -- are shortened, the longer one first, until it does.
+//
+// It is needed because the name is part of the schema. A column renamed after it was created
+// keeps its sequence under the old column's name, so folding such a column into `serial`
+// would drop a name the database still uses, and a GRANT or a DEFAULT written against it
+// would break on a database rebuilt from the export.
+func serialSequenceName(table, column string) string {
+	const nameDataLen = 64 // NAMEDATALEN in PostgreSQL
+	const label = "seq"
+	// "_seq", plus the "_" that joins the table and the column.
+	overhead := len(label) + 1 + 1
+	availChars := nameDataLen - 1 - overhead
+
+	tableChars, columnChars := len(table), len(column)
+	for tableChars+columnChars > availChars {
+		if tableChars > columnChars {
+			tableChars--
+		} else {
+			columnChars--
+		}
+	}
+	return clipIdentifier(table, tableChars) + "_" + clipIdentifier(column, columnChars) + "_" + label
+}
+
+// clipIdentifier cuts s to at most n bytes without splitting a character, the way
+// PostgreSQL's pg_mbcliplen does for a multibyte encoding.
+func clipIdentifier(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+// sequences returns the CREATE SEQUENCE statements of the sequences that a schema file has
+// to declare by name. A sequence that carries the name serialSequenceName gives it is left
+// out: the serial or IDENTITY column that created it already declares it, and emitting it
+// here as well would declare the same object twice.
+//
+// A sequence whose name differs from that -- a column renamed after creation leaves one
+// behind -- is emitted by name. Without this, the export of such a table does not describe
+// it: see the comment on serialSequenceName. OWNED BY is not part of what is emitted, so
+// the column keeps the sequence by naming it in its DEFAULT and not through pg_depend: the
+// comment on the statement below says why, and what that costs.
+//
+// Ownership is read from pg_depend, the same place getColumnsForTables reads it from, with
+// the direction reversed: there the question is whether the sequence behind a column's
+// default belongs to that column, here it is whether any column at all claims this
+// sequence. deptype 'a' covers serial, 'i' covers IDENTITY.
+//
+// IDENTITY is always left out, whatever its sequence is called. The sequence of an IDENTITY
+// column cannot be declared separately -- GENERATED AS IDENTITY names no sequence and
+// CREATE SEQUENCE cannot create one that an IDENTITY column would adopt -- so emitting it
+// would produce a schema file that does not apply.
+func (d *PostgresDatabase) sequences() ([]string, error) {
+	rows, err := d.db.Query(`
+		SELECT n.nspname AS sequence_schema,
+		       c.relname AS sequence_name,
+		       format_type(s.seqtypid, NULL) AS data_type,
+		       s.seqstart,
+		       s.seqincrement,
+		       s.seqmin,
+		       s.seqmax,
+		       s.seqcache,
+		       s.seqcycle,
+		       obj_description(c.oid, 'pg_class') AS sequence_comment,
+		       owner.table_name,
+		       owner.column_name,
+		       owner.deptype
+		  FROM pg_class c
+		  JOIN pg_namespace n ON n.oid = c.relnamespace
+		  JOIN pg_sequence s ON s.seqrelid = c.oid
+		  LEFT JOIN (
+		    SELECT dep.objid AS sequence_oid,
+		           tc.relname AS table_name,
+		           a.attname AS column_name,
+		           dep.deptype
+		      FROM pg_depend dep
+		      JOIN pg_class tc ON tc.oid = dep.refobjid
+		      JOIN pg_attribute a ON a.attrelid = dep.refobjid AND a.attnum = dep.refobjsubid
+		     WHERE dep.classid = 'pg_class'::regclass
+		       AND dep.refclassid = 'pg_class'::regclass
+		       AND dep.deptype IN ('a', 'i')
+		  ) owner ON owner.sequence_oid = c.oid
+		 WHERE c.relkind = 'S'
+		   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+		   AND n.nspname NOT LIKE 'pg_toast%'
+		   AND n.nspname NOT LIKE 'pg_temp%'
+		 ORDER BY n.nspname, c.relname
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var ddls []string
+	for rows.Next() {
+		var schema, name, dataType string
+		var start, increment, min, max, cache int64
+		var cycle bool
+		var comment, ownerTable, ownerColumn, ownerDeptype sql.NullString
+		if err := rows.Scan(&schema, &name, &dataType, &start, &increment, &min, &max, &cache, &cycle, &comment, &ownerTable, &ownerColumn, &ownerDeptype); err != nil {
+			return nil, err
+		}
+		// An IDENTITY column's sequence cannot be declared on its own, whatever it is
+		// called, and a sequence under the name a serial column gives it is already
+		// declared by that column. Everything else has to be declared by name.
+		if ownerDeptype.String == "i" {
+			continue
+		}
+		if ownerTable.Valid && name == serialSequenceName(ownerTable.String, ownerColumn.String) {
+			continue
+		}
+		if d.config.TargetSchema != nil && !slices.Contains(d.config.TargetSchema, schema) {
+			continue
+		}
+
+		var ddl strings.Builder
+		ddl.WriteString(fmt.Sprintf("CREATE SEQUENCE %s.%s", d.quoteIdentifierIfNeeded(schema), d.quoteIdentifierIfNeeded(name)))
+		// Every option is written out, as pg_dump does: a value left out would read as the
+		// default for the type, which is not what the sequence necessarily has.
+		ddl.WriteString(fmt.Sprintf(" AS %s", dataType))
+		ddl.WriteString(fmt.Sprintf(" START WITH %d", start))
+		ddl.WriteString(fmt.Sprintf(" INCREMENT BY %d", increment))
+		ddl.WriteString(fmt.Sprintf(" MINVALUE %d", min))
+		ddl.WriteString(fmt.Sprintf(" MAXVALUE %d", max))
+		ddl.WriteString(fmt.Sprintf(" CACHE %d", cache))
+		if cycle {
+			ddl.WriteString(" CYCLE")
+		} else {
+			ddl.WriteString(" NO CYCLE")
+		}
+		// OWNED BY is deliberately not written, even for a sequence a column owns. The
+		// ownership cannot be declared in one statement together with the column that needs
+		// the sequence: CREATE SEQUENCE ... OWNED BY requires the table, and the table's
+		// DEFAULT nextval() requires the sequence. pg_dump breaks that circle with a third
+		// statement, ALTER SEQUENCE ... OWNED BY, which psqldef does not parse. So the
+		// export round-trips the sequence's name -- which is what the schema needs, since a
+		// GRANT or a DEFAULT names it -- but not the pg_depend entry behind it.
+		ddl.WriteString(";")
+		ddls = append(ddls, ddl.String())
+
+		if comment.Valid {
+			ddls = append(ddls, fmt.Sprintf(
+				"COMMENT ON SEQUENCE %s.%s IS %s;",
+				d.quoteIdentifierIfNeeded(schema), d.quoteIdentifierIfNeeded(name), schemaLib.StringConstant(comment.String),
+			))
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
 	return ddls, nil
 }
 
@@ -1579,7 +1749,23 @@ func (d *PostgresDatabase) getColumnsForTables(tableNames []string) (map[string]
 	  CASE WHEN f.attcollation <> t.typcollation THEN
 	    CASE WHEN cn.nspname = 'pg_catalog' THEN quote_ident(co.collname)
 	    ELSE quote_ident(cn.nspname) || '.' || quote_ident(co.collname) END
-	  END
+	  END,
+	  -- owned_sequence_name: the name of the sequence this column owns (serial: 'a',
+	  -- IDENTITY: 'i'), or NULL when it owns none. A column defaulting to a sequence it
+	  -- does not own is NOT a serial column.
+	  -- The pg_class join keeps this to sequences on purpose: an index on the column
+	  -- carries an auto dependency on it as well, and would otherwise pass for one.
+	  (
+	    SELECT seq.relname FROM pg_depend dep
+	     JOIN pg_class seq ON seq.oid = dep.objid AND seq.relkind = 'S'
+	     WHERE dep.classid = 'pg_class'::regclass
+	       AND dep.refclassid = 'pg_class'::regclass
+	       AND dep.refobjid = c.oid
+	       AND dep.refobjsubid = f.attnum
+	       AND dep.deptype IN ('a', 'i')
+	  ),
+	  -- The table name on its own, which is what a serial column's sequence is named after
+	  c.relname
 	FROM pg_attribute f
 	JOIN pg_class c ON c.oid = f.attrelid JOIN pg_type t ON t.oid = f.atttypid
 	LEFT JOIN pg_namespace tn ON tn.oid = t.typnamespace
@@ -1603,8 +1789,9 @@ func (d *PostgresDatabase) getColumnsForTables(tableNames []string) (map[string]
 	for rows.Next() {
 		col := column{}
 		var tableName, colName, isNullable, dataType, formattedDataType string
-		var colDefault, idGen, collation *string
-		err = rows.Scan(&tableName, &colName, &colDefault, &isNullable, &dataType, &formattedDataType, &idGen, &collation)
+		var colDefault, idGen, collation, ownedSequence *string
+		var relName string
+		err = rows.Scan(&tableName, &colName, &colDefault, &isNullable, &dataType, &formattedDataType, &idGen, &collation, &ownedSequence, &relName)
 		if err != nil {
 			return nil, err
 		}
@@ -1612,8 +1799,14 @@ func (d *PostgresDatabase) getColumnsForTables(tableNames []string) (map[string]
 		if colDefault != nil {
 			col.Default = *colDefault
 		}
-		if colDefault != nil && strings.HasPrefix(*colDefault, "nextval(") {
-			col.IsAutoIncrement = true
+		if colDefault != nil && strings.HasPrefix(*colDefault, "nextval(") && ownedSequence != nil {
+			// Fold the column into serial only when its sequence carries the name a serial
+			// column on this table would be given. A column renamed after it was created
+			// keeps the old name on its sequence, and folding would drop that name from the
+			// schema -- see serialSequenceName. Such a column is written out in full, as
+			// the type plus a DEFAULT nextval() naming the sequence, and sequences() emits
+			// the sequence itself.
+			col.IsAutoIncrement = *ownedSequence == serialSequenceName(relName, col.Name)
 		}
 		col.Nullable = isNullable == "YES"
 		col.dataType = dataType
