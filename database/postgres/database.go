@@ -1042,7 +1042,6 @@ type TableDDLComponents struct {
 	ForeignDefs        []string
 	ExclusionDefs      []string
 	RLSDefs            []string
-	StatisticsDefs     []string
 	PolicyDefs         []string
 	Comments           []string
 	CheckConstraints   []CheckConstraint
@@ -1072,7 +1071,6 @@ func (d *PostgresDatabase) exportTableDDL(table string, cache *TableDDLComponent
 	components.IndexDefs = cache.indexDefs[table]
 	components.ForeignDefs = cache.foreignDefs[table]
 	components.RLSDefs = cache.rlsDefs[table]
-	components.StatisticsDefs = cache.statisticsDefs[table]
 	components.PolicyDefs = cache.policyDefs[table]
 	components.CheckConstraints = cache.checkConstraints[table]
 	components.UniqueConstraints = cache.uniqueConstraints[table]
@@ -1151,8 +1149,12 @@ func (d *PostgresDatabase) buildExportTableDDL(components TableDDLComponents) st
 	for _, v := range components.RLSDefs {
 		fmt.Fprintf(&queryBuilder, "%s;\n", v)
 	}
-	for _, v := range components.StatisticsDefs {
-		fmt.Fprintf(&queryBuilder, "%s;\n", v)
+	for _, col := range components.Columns {
+		if col.StatisticsTarget != nil {
+			// ONLY, as pg_dump writes it: the partitions and the inheritance children keep their own target
+			fmt.Fprintf(&queryBuilder, "ALTER TABLE ONLY %s.%s ALTER COLUMN %s SET STATISTICS %d;\n",
+				d.quoteIdentifierIfNeeded(schema), d.quoteIdentifierIfNeeded(table), d.quoteIdentifierIfNeeded(col.Name), *col.StatisticsTarget)
+		}
 	}
 	for _, v := range components.PolicyDefs {
 		fmt.Fprintf(&queryBuilder, "%s;\n", v)
@@ -1180,6 +1182,7 @@ type column struct {
 	IsAutoIncrement    bool
 	IdentityGeneration string
 	Collation          string
+	StatisticsTarget   *int // nil is the system default
 }
 
 func (c *column) GetDataType() string {
@@ -1474,7 +1477,6 @@ type TableDDLComponentsCache struct {
 	indexDefs         map[string][]string
 	foreignDefs       map[string][]string
 	rlsDefs           map[string][]string
-	statisticsDefs    map[string][]string
 	policyDefs        map[string][]string
 	checkConstraints  map[string][]CheckConstraint
 	uniqueConstraints map[string]map[string]string
@@ -1491,7 +1493,6 @@ func (d *PostgresDatabase) buildTableDDLComponentsCache(tableNames []string) (*T
 		indexDefs:         make(map[string][]string),
 		foreignDefs:       make(map[string][]string),
 		rlsDefs:           make(map[string][]string),
-		statisticsDefs:    make(map[string][]string),
 		policyDefs:        make(map[string][]string),
 		checkConstraints:  make(map[string][]CheckConstraint),
 		uniqueConstraints: make(map[string]map[string]string),
@@ -1525,10 +1526,6 @@ func (d *PostgresDatabase) buildTableDDLComponentsCache(tableNames []string) (*T
 		return nil, err
 	}
 	cache.rlsDefs, err = d.getRowLevelSecurityDefsForTables(tableNames)
-	if err != nil {
-		return nil, err
-	}
-	cache.statisticsDefs, err = d.getStatisticsDefsForTables(tableNames)
 	if err != nil {
 		return nil, err
 	}
@@ -1590,7 +1587,9 @@ func (d *PostgresDatabase) getColumnsForTables(tableNames []string) (map[string]
 	  CASE WHEN f.attcollation <> t.typcollation THEN
 	    CASE WHEN cn.nspname = 'pg_catalog' THEN quote_ident(co.collname)
 	    ELSE quote_ident(cn.nspname) || '.' || quote_ident(co.collname) END
-	  END
+	  END,
+	  -- The system default is -1 until PostgreSQL 16 and NULL from 17
+	  CASE WHEN f.attstattarget >= 0 THEN f.attstattarget END
 	FROM pg_attribute f
 	JOIN pg_class c ON c.oid = f.attrelid JOIN pg_type t ON t.oid = f.atttypid
 	LEFT JOIN pg_namespace tn ON tn.oid = t.typnamespace
@@ -1615,7 +1614,7 @@ func (d *PostgresDatabase) getColumnsForTables(tableNames []string) (map[string]
 		col := column{}
 		var tableName, colName, isNullable, dataType, formattedDataType string
 		var colDefault, idGen, collation *string
-		err = rows.Scan(&tableName, &colName, &colDefault, &isNullable, &dataType, &formattedDataType, &idGen, &collation)
+		err = rows.Scan(&tableName, &colName, &colDefault, &isNullable, &dataType, &formattedDataType, &idGen, &collation, &col.StatisticsTarget)
 		if err != nil {
 			return nil, err
 		}
@@ -1939,45 +1938,6 @@ func (d *PostgresDatabase) getRowLevelSecurityDefsForTables(tableNames []string)
 		if forceRowSecurity {
 			result[qualifiedTableName] = append(result[qualifiedTableName], fmt.Sprintf("ALTER TABLE %s FORCE ROW LEVEL SECURITY;", escapedTableName))
 		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return result, nil
-}
-
-// getStatisticsDefsForTables returns ALTER TABLE ONLY ... ALTER COLUMN ... SET STATISTICS for the
-// columns that do not use the system default, which attstattarget holds as -1 until PostgreSQL
-// 16 and as NULL from 17.
-func (d *PostgresDatabase) getStatisticsDefsForTables(tableNames []string) (map[string][]string, error) {
-	const query = `
-		SELECT nsp.nspname || '.' || cls.relname AS qualified_table_name, nsp.nspname, cls.relname, att.attname, att.attstattarget
-		FROM pg_attribute att
-		INNER JOIN pg_class cls ON cls.oid = att.attrelid
-		INNER JOIN pg_namespace nsp ON nsp.oid = cls.relnamespace
-		WHERE nsp.nspname || '.' || cls.relname = ANY($1::text[])
-		  AND att.attnum > 0
-		  AND NOT att.attisdropped
-		  AND att.attstattarget >= 0
-		ORDER BY att.attrelid, att.attnum
-	`
-	rows, err := d.db.Query(query, pq.Array(tableNames))
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	result := make(map[string][]string, len(tableNames))
-	for rows.Next() {
-		var qualifiedTableName, schemaName, tableName, columnName string
-		var target int
-		if err := rows.Scan(&qualifiedTableName, &schemaName, &tableName, &columnName, &target); err != nil {
-			return nil, err
-		}
-		result[qualifiedTableName] = append(result[qualifiedTableName], fmt.Sprintf(
-			"ALTER TABLE ONLY %s.%s ALTER COLUMN %s SET STATISTICS %d",
-			d.quoteIdentifierIfNeeded(schemaName), d.quoteIdentifierIfNeeded(tableName), d.quoteIdentifierIfNeeded(columnName), target,
-		))
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
