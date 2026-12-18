@@ -299,3 +299,24 @@ RenamedIndexWhoseDefinitionAlsoChangedIsHeldBackWithoutEnableDrop:
     -- Skipped: DROP INDEX public.old_idx;
     -- Skipped: CREATE INDEX new_idx ON public.t USING btree (a) INCLUDE (b);
   down: ""
+
+RenameColumnKeepsStatisticsTarget:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      username text
+    );
+    ALTER TABLE users ALTER COLUMN username SET STATISTICS 1000;
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      user_name text -- @renamed from=username
+    );
+    ALTER TABLE users ALTER COLUMN user_name SET STATISTICS 1000;
+  up: |
+    ALTER TABLE public.users RENAME COLUMN username TO user_name;
+  down: |
+    ALTER TABLE public.users ADD COLUMN username text;
+    ALTER TABLE ONLY public.users ALTER COLUMN username SET STATISTICS 1000;
+    ALTER TABLE public.users DROP COLUMN user_name;

@@ -1349,6 +1349,54 @@ func TestPsqldefConfigIncludesSkipTables(t *testing.T) {
 	assert.Equal(t, nothingModified, apply)
 }
 
+func TestPsqldefSkipTablesAlsoSkipsExportedStatisticsTarget(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+        CREATE TABLE users (id bigint PRIMARY KEY);
+        CREATE TABLE users_10 (id bigint PRIMARY KEY, name text);
+        ALTER TABLE users_10 ALTER COLUMN name SET STATISTICS 1000;
+    `)
+
+	tu.WriteFile("schema.sql", `
+        CREATE TABLE users (id bigint PRIMARY KEY);
+    `)
+
+	tu.WriteFile("config.yml", "skip_tables: |\n  public\\.users_10\n")
+
+	apply := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--config", "config.yml")...)
+	assert.Equal(t, nothingModified, apply)
+}
+
+func TestPsqldefStatisticsTargetIsNotSetOnPartitions(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+        CREATE TABLE logs (id bigint NOT NULL, message text) PARTITION BY RANGE (id);
+        CREATE TABLE logs_1 PARTITION OF logs FOR VALUES FROM (0) TO (100);
+        ALTER TABLE logs_1 ALTER COLUMN message SET STATISTICS 500;
+    `)
+
+	tu.WriteFile("schema.sql", `
+        CREATE TABLE logs (id bigint NOT NULL, message text) PARTITION BY RANGE (id);
+        CREATE TABLE logs_1 PARTITION OF logs FOR VALUES FROM (0) TO (100);
+        ALTER TABLE logs ALTER COLUMN message SET STATISTICS 1000;
+    `)
+
+	tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...)
+
+	targets, err := pgQuery(testDatabaseName, `
+		SELECT attrelid::regclass, attstattarget
+		FROM pg_attribute
+		WHERE attrelid IN ('logs'::regclass, 'logs_1'::regclass)
+		AND attname = 'message'
+		ORDER BY attrelid`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Equal(t, "logs\t1000\nlogs_1\t500\n", targets)
+}
+
 func TestPsqldefSkipTablesAlsoSkipsExportedOwner(t *testing.T) {
 	resetTestDatabase()
 
