@@ -1149,6 +1149,13 @@ func (d *PostgresDatabase) buildExportTableDDL(components TableDDLComponents) st
 	for _, v := range components.RLSDefs {
 		fmt.Fprintf(&queryBuilder, "%s;\n", v)
 	}
+	for _, col := range components.Columns {
+		if col.StatisticsTarget != nil {
+			// ONLY, as pg_dump writes it: the partitions and the inheritance children keep their own target
+			fmt.Fprintf(&queryBuilder, "ALTER TABLE ONLY %s.%s ALTER COLUMN %s SET STATISTICS %d;\n",
+				d.quoteIdentifierIfNeeded(schema), d.quoteIdentifierIfNeeded(table), d.quoteIdentifierIfNeeded(col.Name), *col.StatisticsTarget)
+		}
+	}
 	for _, v := range components.PolicyDefs {
 		fmt.Fprintf(&queryBuilder, "%s;\n", v)
 	}
@@ -1175,6 +1182,7 @@ type column struct {
 	IsAutoIncrement    bool
 	IdentityGeneration string
 	Collation          string
+	StatisticsTarget   *int // nil is the system default
 }
 
 func (c *column) GetDataType() string {
@@ -1579,7 +1587,9 @@ func (d *PostgresDatabase) getColumnsForTables(tableNames []string) (map[string]
 	  CASE WHEN f.attcollation <> t.typcollation THEN
 	    CASE WHEN cn.nspname = 'pg_catalog' THEN quote_ident(co.collname)
 	    ELSE quote_ident(cn.nspname) || '.' || quote_ident(co.collname) END
-	  END
+	  END,
+	  -- The system default is -1 until PostgreSQL 16 and NULL from 17
+	  CASE WHEN f.attstattarget >= 0 THEN f.attstattarget END
 	FROM pg_attribute f
 	JOIN pg_class c ON c.oid = f.attrelid JOIN pg_type t ON t.oid = f.atttypid
 	LEFT JOIN pg_namespace tn ON tn.oid = t.typnamespace
@@ -1604,7 +1614,7 @@ func (d *PostgresDatabase) getColumnsForTables(tableNames []string) (map[string]
 		col := column{}
 		var tableName, colName, isNullable, dataType, formattedDataType string
 		var colDefault, idGen, collation *string
-		err = rows.Scan(&tableName, &colName, &colDefault, &isNullable, &dataType, &formattedDataType, &idGen, &collation)
+		err = rows.Scan(&tableName, &colName, &colDefault, &isNullable, &dataType, &formattedDataType, &idGen, &collation, &col.StatisticsTarget)
 		if err != nil {
 			return nil, err
 		}

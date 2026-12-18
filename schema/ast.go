@@ -167,6 +167,14 @@ type SetTableOwner struct {
 	owner     string
 }
 
+// SetColumnStatistics represents PostgreSQL ALTER TABLE ... ALTER COLUMN ... SET STATISTICS
+type SetColumnStatistics struct {
+	statement string
+	tableName QualifiedName
+	column    Ident
+	target    *int // nil: the system default
+}
+
 type GrantPrivilege struct {
 	statement       string
 	tableName       QualifiedName
@@ -271,8 +279,24 @@ type Column struct {
 	sequence                   *Sequence
 	generated                  *Generated
 	renamedFrom                Ident // Previous column name if renamed via @renamed annotation
+	statisticsTarget           *int  // for Postgres SET STATISTICS; nil is the system default
 	// TODO: keyopt
 	// XXX: zerofill?
+}
+
+const (
+	// defaultStatisticsTarget is how SET STATISTICS spells the system default.
+	defaultStatisticsTarget = -1
+	// maxStatisticsTarget is the largest statistics target PostgreSQL keeps.
+	maxStatisticsTarget = 10000
+)
+
+// statisticsTargetValue returns the statistics target of the column as SET STATISTICS takes it.
+func (c *Column) statisticsTargetValue() int {
+	if c.statisticsTarget == nil {
+		return defaultStatisticsTarget
+	}
+	return *c.statisticsTarget
 }
 
 type Index struct {
@@ -640,6 +664,10 @@ func (s *SetTableOwner) Statement() string {
 }
 
 func (s *SetRowLevelSecurity) Statement() string {
+	return s.statement
+}
+
+func (s *SetColumnStatistics) Statement() string {
 	return s.statement
 }
 
