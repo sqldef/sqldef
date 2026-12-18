@@ -1390,7 +1390,7 @@ func TestPsqldefStatisticsTargetIsNotSetOnPartitions(t *testing.T) {
 		FROM pg_attribute
 		WHERE attrelid IN ('logs'::regclass, 'logs_1'::regclass)
 		AND attname = 'message'
-		ORDER BY attrelid`)
+		ORDER BY attrelid::regclass::text`)
 	if err != nil {
 		t.Fatal(err)
 	}

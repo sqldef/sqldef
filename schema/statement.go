@@ -176,6 +176,7 @@ func (s inputAlterTableStatement) Destructive() bool {
 // from setting the same target on the partitions and the inheritance children of the table.
 // Going back to the system default discards a setting, so enable_drop gates it like a removal.
 type setColumnStatisticsStatement struct {
+	statementDefaults
 	d      dialect
 	table  QualifiedName
 	column Ident
@@ -187,7 +188,6 @@ func (s setColumnStatisticsStatement) Render() string {
 }
 
 func (s setColumnStatisticsStatement) Destructive() bool { return s.target == defaultStatisticsTarget }
-func (setColumnStatisticsStatement) Skipped() bool       { return false }
 
 // createIndexStatement is a CREATE INDEX the generator builds from the index.
 type createIndexStatement struct {

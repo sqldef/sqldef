@@ -357,7 +357,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 					} else {
 						// Old table not found, create as new table
 						interDDLs = append(interDDLs, rawStatement(desired.statement))
-						interDDLs = append(interDDLs, g.generateDDLsForStatisticsTargets(nil, &desired.table)...)
+						interDDLs = append(interDDLs, g.generateDDLsForStatisticsTargets(nil, desired.table.name)...)
 						table := desired.table // copy table
 						g.currentTables = append(g.currentTables, &table)
 						g.claimCreatedTablePostgresIndexes(table)
@@ -365,7 +365,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 				} else {
 					// Table not found and no rename, create table.
 					interDDLs = append(interDDLs, rawStatement(desired.statement))
-					interDDLs = append(interDDLs, g.generateDDLsForStatisticsTargets(nil, &desired.table)...)
+					interDDLs = append(interDDLs, g.generateDDLsForStatisticsTargets(nil, desired.table.name)...)
 					table := desired.table // copy table
 					g.currentTables = append(g.currentTables, &table)
 					g.claimCreatedTablePostgresIndexes(table)
@@ -432,8 +432,8 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 			}
 			interDDLs = append(interDDLs, rlsDDLs...)
 		case *SetColumnStatistics:
-			// aggregateDDLsToSchema has already folded this into the column, and the columns
-			// of a table are diffed with the table.
+			// aggregateDDLsToSchema has already folded this into the column in desiredTables,
+			// and the columns of a table are diffed with the table.
 		case *View:
 			ddls, err := g.generateDDLsForCreateView(desired)
 			if err != nil {
@@ -1481,7 +1481,7 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 		}
 	}
 	if g.mode == GeneratorModePostgres {
-		ddls = append(ddls, g.generateDDLsForStatisticsTargets(&currentTable, &desired.table)...)
+		ddls = append(ddls, g.generateDDLsForStatisticsTargets(&currentTable, desired.table.name)...)
 
 		checkDDLs, err := g.generatePostgresCheckDDLs(&currentTable, &desired.table)
 		if err != nil {
@@ -2239,8 +2239,12 @@ func (g *Generator) generateDDLsForCreatePolicy(tableName QualifiedName, desired
 }
 
 // generateDDLsForStatisticsTargets brings the statistics targets of the columns to the ones
-// desired declares. current is nil for a table that is being created.
-func (g *Generator) generateDDLsForStatisticsTargets(current *Table, desired *Table) []statement {
+// declared for the desired table. current is nil for a table that is being created.
+func (g *Generator) generateDDLsForStatisticsTargets(current *Table, desiredName QualifiedName) []statement {
+	if g.mode != GeneratorModePostgres {
+		return nil
+	}
+	desired := g.findTableByName(g.desiredTables, desiredName)
 	var ddls []statement
 	for _, desiredColumn := range getSortedColumns(desired.columns) {
 		currentTarget := defaultStatisticsTarget
@@ -7866,6 +7870,11 @@ func FilterObjects(ddls []DDL, config database.GeneratorConfig, mode GeneratorMo
 			if dropped[normalizeNameKey(stmt.tableName, "", GeneratorModePostgres, config.LegacyIgnoreQuotes, 0)] {
 				continue
 			}
+		case *SetColumnStatistics:
+			// A statistics target goes with its table the same way.
+			if dropped[normalizeNameKey(stmt.tableName, "", GeneratorModePostgres, config.LegacyIgnoreQuotes, 0)] {
+				continue
+			}
 		case *Trigger:
 			// A trigger belongs to its table, so a schema that leaves the table out leaves the
 			// trigger out too and the trigger reads as obsolete. enable_drop holds the DROP TRIGGER
@@ -8009,8 +8018,6 @@ func FilterTables(ddls []DDL, config database.GeneratorConfig) []DDL {
 			tables = append(tables, stmt.tableName.RawString())
 			tables = append(tables, stmt.foreignKey.referenceTableName.RawString())
 		case *AddIndex:
-			tables = append(tables, stmt.tableName.RawString())
-		case *SetColumnStatistics:
 			tables = append(tables, stmt.tableName.RawString())
 		}
 

@@ -884,6 +884,43 @@ DefaultColumnStatisticsTargetIsNoOp:
   up: ""
   down: ""
 
+SetColumnStatisticsTargetWithoutColumnKeyword:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+    ALTER TABLE users ALTER name SET STATISTICS 1000;
+  up: |
+    ALTER TABLE ONLY public.users ALTER COLUMN name SET STATISTICS 1000;
+  down: |
+    ALTER TABLE ONLY public.users ALTER COLUMN name SET STATISTICS -1;
+
+ResetColumnStatisticsTargetWithDefaultKeyword:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+    ALTER TABLE users ALTER COLUMN name SET STATISTICS 1000;
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+    ALTER TABLE users ALTER COLUMN name SET STATISTICS DEFAULT;
+  up: |
+    ALTER TABLE ONLY public.users ALTER COLUMN name SET STATISTICS -1;
+  down: |
+    ALTER TABLE ONLY public.users ALTER COLUMN name SET STATISTICS 1000;
+
 ColumnStatisticsTargetAboveMaximumIsLoweredToMaximum:
   legacy_ignore_quotes: false
   current: |

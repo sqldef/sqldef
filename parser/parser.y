@@ -175,14 +175,17 @@ func newSetColumnStatistics(mode ParserMode, table TableName, column Ident, keyw
   if mode != ParserModePostgres {
     return nil, fmt.Errorf("ALTER COLUMN ... SET STATISTICS is supported only by PostgreSQL")
   }
-  value, err := strconv.Atoi(target)
+  value, err := strconv.ParseInt(target, 10, 32)
   if err != nil {
     return nil, fmt.Errorf("invalid statistics target '%s'", target)
+  }
+  if value < -1 {
+    return nil, fmt.Errorf("statistics target %d is too low", value)
   }
   return &DDL{
     Action: SetColumnStatistics,
     Table: table,
-    ColumnStatistics: &ColumnStatistics{Column: column, Target: value},
+    ColumnStatistics: &ColumnStatistics{Column: column, Target: int(value)},
   }, nil
 }
 
@@ -559,7 +562,7 @@ func newTableFunctionExpr(expr *FuncExpr, withOrdinality BoolVal, as Ident, colu
 %type <expr> where_expression_opt exclude_where_opt
 %type <expr> condition
 %type <boolVal> boolean_value
-%type <str> int_value
+%type <str> int_value statistics_target
 %type <str> compare extract_field interval_unit
 %type <ins> insert_data
 %type <expr> value value_expression typed_literal
@@ -2518,8 +2521,8 @@ alter_statement:
   {
     $$ = &DDL{Action: SetTableOwner, IfExists: true, Table: $7, OwnerRole: $10}
   }
-/* For PostgreSQL: ALTER TABLE [ONLY] name ALTER COLUMN column SET STATISTICS integer */
-| ALTER ignore_opt TABLE table_name ALTER COLUMN reserved_sql_id SET ID int_value
+/* For PostgreSQL: ALTER TABLE [ONLY] name ALTER [COLUMN] column SET STATISTICS { integer | DEFAULT } */
+| ALTER ignore_opt TABLE table_name ALTER column_opt reserved_sql_id SET ID statistics_target
   {
     ddl, err := newSetColumnStatistics(yylex.(*Tokenizer).mode, $4, $7, $9, $10)
     if err != nil {
@@ -2527,7 +2530,7 @@ alter_statement:
     }
     $$ = ddl
   }
-| ALTER ignore_opt TABLE ONLY table_name ALTER COLUMN reserved_sql_id SET ID int_value
+| ALTER ignore_opt TABLE ONLY table_name ALTER column_opt reserved_sql_id SET ID statistics_target
   {
     ddl, err := newSetColumnStatistics(yylex.(*Tokenizer).mode, $5, $8, $10, $11)
     if err != nil {
@@ -8486,6 +8489,19 @@ int_value:
 | '-' INTEGRAL
   {
     $$ = "-" + $2
+  }
+
+column_opt:
+  {}
+| COLUMN
+  {}
+
+/* DEFAULT is the system default, which every supported PostgreSQL version also spells -1 */
+statistics_target:
+  int_value
+| DEFAULT
+  {
+    $$ = "-1"
   }
 
 group_by_opt:
