@@ -165,6 +165,27 @@ func abortParse(yylex yyLexer, err string) int {
   return 1
 }
 
+// newSetColumnStatistics builds ALTER TABLE ... ALTER COLUMN ... SET STATISTICS, which only
+// PostgreSQL has. STATISTICS arrives as an identifier instead of a keyword token, so that a
+// table or a column can still be named statistics.
+func newSetColumnStatistics(mode ParserMode, table TableName, column Ident, keyword Ident, target string) (*DDL, error) {
+  if keyword.Quoted || !strings.EqualFold(keyword.Name, "statistics") {
+    return nil, fmt.Errorf("syntax error around '%s'", keyword.Name)
+  }
+  if mode != ParserModePostgres {
+    return nil, fmt.Errorf("ALTER COLUMN ... SET STATISTICS is supported only by PostgreSQL")
+  }
+  value, err := strconv.Atoi(target)
+  if err != nil {
+    return nil, fmt.Errorf("invalid statistics target '%s'", target)
+  }
+  return &DDL{
+    Action: SetColumnStatistics,
+    Table: table,
+    ColumnStatistics: &ColumnStatistics{Column: column, Target: value},
+  }, nil
+}
+
 func newTableFunctionExpr(expr *FuncExpr, withOrdinality BoolVal, as Ident, columns Columns, lateral bool) (*AliasedTableExpr, error) {
   if as.IsEmpty() && columns != nil {
     return nil, fmt.Errorf("a column alias list requires a table alias")
@@ -2496,6 +2517,23 @@ alter_statement:
 | ALTER ignore_opt MATERIALIZED VIEW IF EXISTS table_name OWNER TO grantee
   {
     $$ = &DDL{Action: SetTableOwner, IfExists: true, Table: $7, OwnerRole: $10}
+  }
+/* For PostgreSQL: ALTER TABLE [ONLY] name ALTER COLUMN column SET STATISTICS integer */
+| ALTER ignore_opt TABLE table_name ALTER COLUMN reserved_sql_id SET ID int_value
+  {
+    ddl, err := newSetColumnStatistics(yylex.(*Tokenizer).mode, $4, $7, $9, $10)
+    if err != nil {
+      return abortParse(yylex, err.Error())
+    }
+    $$ = ddl
+  }
+| ALTER ignore_opt TABLE ONLY table_name ALTER COLUMN reserved_sql_id SET ID int_value
+  {
+    ddl, err := newSetColumnStatistics(yylex.(*Tokenizer).mode, $5, $8, $10, $11)
+    if err != nil {
+      return abortParse(yylex, err.Error())
+    }
+    $$ = ddl
   }
 | ALTER ignore_opt TABLE table_name ENABLE ROW LEVEL SECURITY
   {

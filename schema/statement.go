@@ -172,6 +172,23 @@ func (s inputAlterTableStatement) Destructive() bool {
 	return false
 }
 
+// setColumnStatisticsStatement sets the statistics target of a column. ONLY keeps PostgreSQL
+// from setting the same target on the partitions and the inheritance children of the table.
+// Going back to the system default discards a setting, so enable_drop gates it like a removal.
+type setColumnStatisticsStatement struct {
+	d      dialect
+	table  QualifiedName
+	column Ident
+	target int
+}
+
+func (s setColumnStatisticsStatement) Render() string {
+	return fmt.Sprintf("ALTER TABLE ONLY %s ALTER COLUMN %s SET STATISTICS %d", s.d.escapeQualifiedName(s.table), s.d.escapeSQLIdent(s.column), s.target)
+}
+
+func (s setColumnStatisticsStatement) Destructive() bool { return s.target == defaultStatisticsTarget }
+func (setColumnStatisticsStatement) Skipped() bool       { return false }
+
 // createIndexStatement is a CREATE INDEX the generator builds from the index.
 type createIndexStatement struct {
 	statementDefaults
