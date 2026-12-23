@@ -1,3 +1,11 @@
+## [v3.11.32](https://github.com/sqldef/sqldef/compare/v3.11.31...v3.11.32) - 2026-12-23
+
+- psqldef: let manage.function reach the schemas target_schema names by @dip-daiki-ogikubo in https://github.com/sqldef/sqldef/pull/1432
+- psqldef: ignore an unsupported check_function_bodies in session setup by @draftcode in https://github.com/sqldef/sqldef/pull/1442
+- psqldef: read columns, primary keys and schemas from pg_catalog to export without privileges by @tomocrafter in https://github.com/sqldef/sqldef/pull/1449
+- build(deps): bump golang from 1.27.2-alpine to 1.27.4-alpine in the docker group by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1469
+- build(deps): bump the github-actions group with 4 updates by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1471
+
 ## [v3.11.31](https://github.com/sqldef/sqldef/compare/v3.11.30...v3.11.31) - 2026-11-26
 
 - psqldef: resolve expression types to compare PostgreSQL's implicit casts by @gfx in https://github.com/sqldef/sqldef/pull/1447
