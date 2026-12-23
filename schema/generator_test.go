@@ -657,7 +657,7 @@ func TestNormalizeViewDefinition(t *testing.T) {
 			name:     "PostgreSQL: normalize table prefix with COLLATE",
 			mode:     GeneratorModePostgres,
 			input:    `select users.id, (users.name COLLATE "ja-JP-x-icu") as name from users`,
-			expected: `select id, (name collate "ja-jp-x-icu") from users`,
+			expected: `select id, name collate "ja-jp-x-icu" from users`,
 		},
 		{
 			name:     "PostgreSQL: normalize multiple table prefixes",
@@ -669,25 +669,25 @@ func TestNormalizeViewDefinition(t *testing.T) {
 			name:     "PostgreSQL: normalize with lowercase collate",
 			mode:     GeneratorModePostgres,
 			input:    `select users.id, (users.name collate "ja-JP-x-icu") as name from users`,
-			expected: `select id, (name collate "ja-jp-x-icu") from users`,
+			expected: `select id, name collate "ja-jp-x-icu" from users`,
 		},
 		{
 			name:     "PostgreSQL: normalize spaces",
 			mode:     GeneratorModePostgres,
 			input:    `select   users.id,    (users.name   COLLATE   "ja-JP-x-icu")   as   name   from   users`,
-			expected: `select id, (name collate "ja-jp-x-icu") from users`,
+			expected: `select id, name collate "ja-jp-x-icu" from users`,
 		},
 		{
 			name:     "PostgreSQL: normalize with joins",
 			mode:     GeneratorModePostgres,
 			input:    `select u.id, (u.name COLLATE "en_US") as name from users u join orders o on u.id = o.user_id`,
-			expected: `select id, (name collate "en_us") from users as u join orders as o on u.id = o.user_id`,
+			expected: `select id, name collate "en_us" from users as u join orders as o on u.id = o.user_id`,
 		},
 		{
 			name:     "PostgreSQL: preserve column names without prefixes",
 			mode:     GeneratorModePostgres,
 			input:    `select id, (name COLLATE "ja-JP-x-icu") as name from users`,
-			expected: `select id, (name collate "ja-jp-x-icu") from users`,
+			expected: `select id, name collate "ja-jp-x-icu" from users`,
 		},
 		{
 			name:     "PostgreSQL: normalize ARRAY in function calls",
@@ -705,7 +705,7 @@ func TestNormalizeViewDefinition(t *testing.T) {
 			name:     "PostgreSQL: unwrap redundant set operand parentheses",
 			mode:     GeneratorModePostgres,
 			input:    `(SELECT 1 AS id) UNION ALL (SELECT 2 AS id)`,
-			expected: `select 1 as id union all select 2 as id`,
+			expected: `select 1 as id union all select 2`,
 		},
 		{
 			name:     "PostgreSQL: preserve ordered limited set operand parentheses",
@@ -717,7 +717,7 @@ func TestNormalizeViewDefinition(t *testing.T) {
 			name:     "PostgreSQL: preserve grouped set operation parentheses",
 			mode:     GeneratorModePostgres,
 			input:    `SELECT 1 AS id EXCEPT ((SELECT 2 AS id) UNION SELECT 3 AS id)`,
-			expected: `select 1 as id except (select 2 as id union select 3 as id)`,
+			expected: `select 1 as id except (select 2 union select 3)`,
 		},
 		{
 			name:     "PostgreSQL: strip an alias equal to the default output name",
@@ -1443,6 +1443,27 @@ func TestIsManagedFunction(t *testing.T) {
 
 	// Default schema but no rule matches → not managed.
 	assert.False(t, isManagedFunction(config, "public", "public", "other_fn"))
+
+	// target_schema moves the scope to the schemas it names, so current_schema()
+	// no longer decides which functions the rules reach.
+	scoped := config
+	scoped.TargetSchema = []string{"s2"}
+	assert.True(t, isManagedFunction(scoped, "public", "s2", "app_touch"))
+	assert.False(t, isManagedFunction(scoped, "public", "public", "app_touch"))
+
+	// An unqualified function belongs to the default schema, which target_schema
+	// does not name here -- and does name in the second case.
+	assert.False(t, isManagedFunction(scoped, "public", "", "app_touch"))
+	assert.True(t, isManagedFunction(scoped, "s2", "", "app_touch"))
+
+	// Every schema target_schema names is reached; others are not.
+	multi := config
+	multi.TargetSchema = []string{"s2", "s3"}
+	assert.True(t, isManagedFunction(multi, "public", "s3", "app_touch"))
+	assert.False(t, isManagedFunction(multi, "public", "s4", "app_touch"))
+
+	// A rule still has to match the name inside target_schema.
+	assert.False(t, isManagedFunction(scoped, "public", "s2", "other_fn"))
 }
 
 func TestInsertOrReplaceIntoCreateFunction(t *testing.T) {

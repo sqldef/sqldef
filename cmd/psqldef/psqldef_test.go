@@ -391,7 +391,7 @@ func TestPsqldefCreateView(t *testing.T) {
 			assertApplyOutput(t, createUsers+createPosts+createView, nothingModified)
 
 			createView = fmt.Sprintf("CREATE VIEW %s.view_user_posts AS SELECT p.id from (%s p INNER JOIN %s u ON ((p.user_id = u.id))) WHERE (p.is_deleted = FALSE);\n", tc.Schema, posts, users)
-			assertApplyOutput(t, createUsers+createPosts+createView, wrapWithTransaction(fmt.Sprintf(`CREATE OR REPLACE VIEW "%s"."view_user_posts" AS select p.id from (%s as p join %s as u on ((p.user_id = u.id))) where (p.is_deleted = false);`+"\n", tc.Schema, posts, users)))
+			assertApplyOutput(t, createUsers+createPosts+createView, wrapWithTransaction(fmt.Sprintf(`CREATE OR REPLACE VIEW "%s"."view_user_posts" AS SELECT p.id from (%s p INNER JOIN %s u ON ((p.user_id = u.id))) WHERE (p.is_deleted = FALSE);`+"\n", tc.Schema, posts, users)))
 			assertApplyOutput(t, createUsers+createPosts+createView, nothingModified)
 
 			assertApplyOutput(t, createUsers+createPosts, applyPrefix+fmt.Sprintf(`-- Skipped: DROP VIEW "%s"."view_user_posts";`, tc.Schema)+"\n")
@@ -844,6 +844,59 @@ func TestPsqldefExportManageOwner(t *testing.T) {
 	})
 }
 
+// information_schema hides what the connecting role has no privilege on, though pg_catalog still lists it:
+// columns of a table it has no privilege on, primary keys of a table it can only SELECT, and a schema it has no USAGE on.
+func TestPsqldefExportWithoutPrivileges(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+		DROP ROLE IF EXISTS test_unprivileged_owner;
+		DROP ROLE IF EXISTS test_unprivileged_user;
+		CREATE ROLE test_unprivileged_owner;
+		CREATE ROLE test_unprivileged_user LOGIN;
+		CREATE SCHEMA private AUTHORIZATION test_unprivileged_owner;
+		CREATE TABLE private.users (
+		  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+		  name varchar(20) NOT NULL DEFAULT 'none',
+		  tags text[]
+		);
+		CREATE TABLE posts (
+		  user_id bigint,
+		  seq integer,
+		  PRIMARY KEY (user_id, seq)
+		);
+		ALTER TABLE private.users OWNER TO test_unprivileged_owner;
+		ALTER TABLE posts OWNER TO test_unprivileged_owner;
+		GRANT SELECT ON posts TO test_unprivileged_user;
+	`)
+	t.Cleanup(func() {
+		resetTestDatabase()
+		mustPgExec(testDatabaseName, `
+			DROP ROLE IF EXISTS test_unprivileged_owner;
+			DROP ROLE IF EXISTS test_unprivileged_user;
+		`)
+	})
+
+	actual := tu.MustExecute(t, "./psqldef", psqldefArgs("-U", "test_unprivileged_user", testDatabaseName, "--export")...)
+	assert.Equal(t, tu.StripHeredoc(`
+		CREATE SCHEMA "private";
+
+		CREATE TABLE "private"."users" (
+		    "id" bigint NOT NULL GENERATED ALWAYS AS IDENTITY,
+		    "name" character varying(20) NOT NULL DEFAULT 'none'::character varying,
+		    "tags" text[],
+		    CONSTRAINT "users_pkey" PRIMARY KEY ("id")
+		);
+
+		CREATE TABLE "public"."posts" (
+		    "user_id" bigint NOT NULL,
+		    "seq" integer NOT NULL,
+		    CONSTRAINT "posts_pkey" PRIMARY KEY ("user_id", "seq")
+		);
+		`,
+	), actual)
+}
+
 func TestPsqldefManageOwnerWithCurrentFile(t *testing.T) {
 	tu.WriteFile("current.sql", "CREATE TABLE users (id bigint);\n")
 	tu.WriteFile("schema.sql", "CREATE TABLE users (id bigint);\nALTER TABLE users OWNER TO app_owner;\n")
@@ -1283,6 +1336,49 @@ func TestPsqldefConfigIncludesTargetSchema(t *testing.T) {
 
 	apply = tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--config", "config.yml")...)
 	assert.Equal(t, nothingModified, apply)
+}
+
+// TestPsqldefManageFunctionWithTargetSchema covers manage.function together with
+// target_schema. The rules reach the schemas target_schema names, so a function
+// living there is diffed even though current_schema() is public. Without that the
+// two scopes do not intersect on a database whose functions live in the schema
+// target_schema names, and manage.function manages nothing while the apply still
+// succeeds.
+func TestPsqldefManageFunctionWithTargetSchema(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+		CREATE SCHEMA schema_a;
+		CREATE FUNCTION schema_a.app_touch() RETURNS integer AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;
+		CREATE FUNCTION schema_a.app_stale() RETURNS integer AS $$ BEGIN RETURN 2; END; $$ LANGUAGE plpgsql;
+		CREATE FUNCTION schema_a.other_fn() RETURNS integer AS $$ BEGIN RETURN 3; END; $$ LANGUAGE plpgsql;
+		CREATE FUNCTION public.app_outside() RETURNS integer AS $$ BEGIN RETURN 4; END; $$ LANGUAGE plpgsql;
+	`)
+
+	config := "target_schema: schema_a\nmanage: {function: [{target: app_.*}]}"
+
+	// Both app_ functions in schema_a are managed. other_fn is in that schema but
+	// matches no rule, and app_outside matches a rule but lives in public, which
+	// target_schema does not name.
+	export := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export", "--config-inline", config)...)
+	assert.Contains(t, export, "app_touch")
+	assert.Contains(t, export, "app_stale")
+	assert.NotContains(t, export, "other_fn")
+	assert.NotContains(t, export, "app_outside")
+
+	// A managed function missing from desired is a drop candidate, and the DROP is
+	// held back without drop:true on the rule. The unmanaged functions stay out of
+	// the diff either way.
+	tu.WriteFile("schema.sql", tu.StripHeredoc(`
+		CREATE SCHEMA schema_a;
+		CREATE FUNCTION schema_a.app_touch() RETURNS integer AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;
+		`,
+	))
+
+	dryRun := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--dry-run", "--file", "schema.sql", "--config-inline", config)...)
+	assert.Contains(t, dryRun, `-- Skipped: DROP FUNCTION "schema_a"."app_stale";`)
+	assert.NotContains(t, dryRun, "other_fn")
+	assert.NotContains(t, dryRun, "app_outside")
 }
 
 func TestPsqldefConfigIncludesTargetSchemaWithViews(t *testing.T) {

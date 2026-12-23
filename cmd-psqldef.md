@@ -343,6 +343,10 @@ Remove the `ENABLE ROW LEVEL SECURITY` line to DISABLE ROW LEVEL SECURITY, and t
 
 Remove the line to DROP VIEW.
 
+psqldef writes a view it replaces or creates again as the desired schema writes it. With the default `legacy_ignore_quotes: true`, only the name of the view is quoted. When `CREATE OR REPLACE VIEW` cannot make a change, such as removing a column, the view and the views that depend on it are dropped and created again.
+
+PostgreSQL does not change the type of a column that a view or materialized view reads. With `--enable-drop`, psqldef drops the views that select from the table and read the column, in their FROM, joins or subqueries, and the views that depend on them, before `ALTER TABLE ... ALTER COLUMN ... TYPE`, and creates them again after it. A materialized view is filled again when it is created, unless the desired schema creates it `WITH NO DATA`, which leaves it empty until `REFRESH MATERIALIZED VIEW`. Privileges on those views of roles that psqldef does not manage are not restored. Without `--enable-drop`, or when a view reads the column through a function or from a partition or inheritance child of the table, the change fails as PostgreSQL reports it.
+
 #### Functions in FROM
 
 A view can use functions in FROM, such as `unnest(...)`, with `LATERAL` and `WITH ORDINALITY`. psqldef assumes such a function returns one column named after its alias. For a function that returns a composite type, several columns, or a column with its own name, write the column alias list in full, as PostgreSQL stores it. Otherwise the view is replaced on every run:
@@ -606,7 +610,7 @@ manage:
       drop: true  # allows DROP FUNCTION for these functions
 ```
 
-Rules are evaluated in order; the first match wins. `target` is a regular expression matched against the function name, anchored with `^...$` (empty matches all). `manage.function` is scoped to the default schema: functions in other schemas match no rule and are left untouched (schema-qualified rules are not implemented yet). Functions matching no rule are left completely untouched: their definitions in the desired schema are ignored, and their existing definitions are excluded from the diff and `--export`.
+Rules are evaluated in order; the first match wins. `target` is a regular expression matched against the function name, anchored with `^...$` (empty matches all). `manage.function` is scoped by schema before a rule is matched. Without `target_schema` the rules reach the default schema only — `current_schema()`, taken from the connection's `search_path`. With `target_schema` set they reach exactly the schemas it names, and the default schema is out of scope unless `target_schema` names it as well. A function written with no schema qualifier belongs to the default schema either way. Functions in a schema the rules do not reach match no rule and are left untouched (schema-qualified rules are not implemented yet). Functions matching no rule are left completely untouched: their definitions in the desired schema are ignored, and their existing definitions are excluded from the diff and `--export`.
 
 `drop` (default `false`) controls whether `DROP FUNCTION` is emitted for a managed function that is missing from the desired schema. As with `manage.privilege`, the rule's `drop` decides alone, independent of the global `enable_drop`: a function matched by a `drop: true` rule can be dropped even when `enable_drop` is `false`, while otherwise the drop is commented out as `-- Skipped: ...`.
 
