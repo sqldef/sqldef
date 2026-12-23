@@ -615,7 +615,7 @@ manage:
       drop: true  # allows DROP SEQUENCE for tmp_* only
 ```
 
-A rule's `target` is a regexp anchored with `^...$` and matched against the sequence name; the first matching rule wins. A sequence no rule matches is excluded from the diff entirely, on both the desired and the current side, so it is neither created, altered nor dropped. The comment of an unmanaged sequence is excluded with it: a comment belongs to the object it describes.
+A rule's `target` is a regexp anchored with `^...$` and matched against the sequence name; the first matching rule wins. `manage.sequence` is scoped by schema the same way `manage.function` is: without `target_schema` the rules reach the default schema only, and with `target_schema` set they reach exactly the schemas it names. A sequence no rule matches is excluded from the diff entirely, on both the desired and the current side, so it is neither created, altered nor dropped. The comment of an unmanaged sequence is excluded with it: a comment belongs to the object it describes.
 
 `drop: true` allows `DROP SEQUENCE` for the sequences a rule matches, independently of `--enable-drop`. Without it the drop is reported as skipped.
 

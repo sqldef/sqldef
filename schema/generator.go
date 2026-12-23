@@ -8340,10 +8340,9 @@ func FilterFunctions(ddls []DDL, config database.GeneratorConfig, defaultSchema 
 // unmanaged sequence takes no part in the diff (allow-list model). With manage.sequence
 // unset every sequence is managed, which is the behavior without this setting.
 //
-// A rule's target is matched against the sequence name alone and manage.sequence is scoped
-// to the default schema, as manage.function is: a rule carrying no schema field means the
-// default schema in the manage: RFC. Sequences in other schemas are left alone, and
-// schema-qualified rules are not implemented yet.
+// A rule's target is matched against the sequence name alone, and manage.sequence is scoped
+// by schema the same way manage.function is: see inManagedSchema. Sequences in a schema the
+// rules do not reach are left alone, and schema-qualified rules are not implemented yet.
 //
 // The comment of an unmanaged sequence is dropped here as well. A comment belongs to the
 // object it describes, and keeping it would compare a comment whose sequence is out of
@@ -8414,11 +8413,25 @@ func sequenceDefaultBounds(current, desired *Sequence) (int, int) {
 }
 
 func isManagedSequence(config database.GeneratorConfig, defaultSchema, schema, name string) bool {
-	if schema != "" && schema != defaultSchema {
+	if !inManagedSchema(config, defaultSchema, schema) {
 		return false
 	}
 	_, matched := matchManageObjectRule(*config.ManageSequences, name)
 	return matched
+}
+
+// inManagedSchema reports whether a manage.* rule can reach an object in schema: the
+// schemas target_schema names when it is set, and the default schema otherwise. An empty
+// schema means the default. manage.function and manage.sequence share it, so that a config
+// naming the schema it manages does not end up managing functions there but no sequences.
+func inManagedSchema(config database.GeneratorConfig, defaultSchema, schema string) bool {
+	if schema == "" {
+		schema = defaultSchema
+	}
+	if len(config.TargetSchema) > 0 {
+		return slices.Contains(config.TargetSchema, schema)
+	}
+	return schema == defaultSchema
 }
 
 // isManagedFunction reports whether a function is managed by manage.function: it
@@ -8433,14 +8446,7 @@ func isManagedSequence(config database.GeneratorConfig, defaultSchema, schema, n
 // manage.function at all stops every function being diffed, and the apply still
 // succeeds.
 func isManagedFunction(config database.GeneratorConfig, defaultSchema, schema, name string) bool {
-	if schema == "" {
-		schema = defaultSchema
-	}
-	if len(config.TargetSchema) > 0 {
-		if !slices.Contains(config.TargetSchema, schema) {
-			return false
-		}
-	} else if schema != defaultSchema {
+	if !inManagedSchema(config, defaultSchema, schema) {
 		return false
 	}
 	_, matched := matchManageObjectRule(*config.ManageFunctions, name)
