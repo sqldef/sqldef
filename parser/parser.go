@@ -15863,12 +15863,16 @@ yydefault:
 	case 1274:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		{
-			yyVAL.str = yyDollar[1].ident.Name
+			if yyDollar[1].ident.Quoted {
+				yyVAL.str = yyDollar[1].ident.Name
+			} else {
+				yyVAL.str = strings.ToLower(yyDollar[1].ident.Name)
+			}
 		}
 	case 1275:
 		yyDollar = yyS[yypt-1 : yypt+1]
 		{
-			yyVAL.str = yyDollar[1].str
+			yyVAL.str = strings.ToLower(yyDollar[1].str)
 		}
 	case 1276:
 		yyDollar = yyS[yypt-1 : yypt+1]
