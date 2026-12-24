@@ -1,3 +1,40 @@
+## [v3.12.0](https://github.com/sqldef/sqldef/compare/v3.11.32...v3.12.0) - 2026-12-24
+
+### Upgrade notes
+
+- **mysqldef**: Release binaries are now built with Go 1.27, which no longer supports the TLS key exchanges that MySQL 5.7 offers. `GODEBUG=tlsrsakex=1` has no effect anymore; use `--ssl-mode=DISABLED` on a network you trust. (https://github.com/sqldef/sqldef/pull/1490)
+- **psqldef**: On PostgreSQL 14 and later, `EXTRACT` and `date_part` in views are compared as different expressions, so a difference that used to be hidden may show up and recreate the view. On PostgreSQL 13 and earlier, `--export` writes `date_part(...)` for `EXTRACT` in views. (https://github.com/sqldef/sqldef/pull/1491)
+- **psqldef**: Sequences are now managed. A `serial` column whose sequence has another name than `serial` gives it, as after renaming the column, is exported as an integer column and a `CREATE SEQUENCE`. Applying such an export to a database where the sequence has its usual name may need `setval()`; see "Managing Sequences" in `cmd-psqldef.md`. (https://github.com/sqldef/sqldef/pull/1484)
+- **psqldef**: `--export` now writes `COMMENT ON SCHEMA`. (https://github.com/sqldef/sqldef/pull/1489)
+
+### Changes
+
+- docs: add supported-mutations.md matrix by @infogulch in https://github.com/sqldef/sqldef/pull/1370
+- parser: reuse yacc parsers instead of allocating one per statement by @tomocrafter in https://github.com/sqldef/sqldef/pull/1453
+- psqldef: find constraint indexes with NOT EXISTS so index export scales by @tomocrafter in https://github.com/sqldef/sqldef/pull/1451
+- Parse each DDL once instead of twice by @tomocrafter in https://github.com/sqldef/sqldef/pull/1452
+- psqldef: send a query with parameters in one round trip by @tomocrafter in https://github.com/sqldef/sqldef/pull/1454
+- psqldef: exclude an unmanaged function's comment from the diff by @dip-daiki-ogikubo in https://github.com/sqldef/sqldef/pull/1457
+- mysqldef: parse NOW() with a precision argument by @modasserbillah in https://github.com/sqldef/sqldef/pull/1467
+- build(deps): bump the gomod group with 5 updates by @dependabot[bot] in https://github.com/sqldef/sqldef/pull/1470
+- psqldef: escape primary key columns in exported CREATE TABLE by @dhia-03 in https://github.com/sqldef/sqldef/pull/1477
+- parser: use neutral identifiers in the OWNER TO test by @dip-daiki-ogikubo in https://github.com/sqldef/sqldef/pull/1478
+- psqldef: send the statements of a transaction in one round trip by @tomocrafter in https://github.com/sqldef/sqldef/pull/1455
+- mssqldef: keep the referenced table's schema in exported foreign keys by @Neaj-Morshad-101 in https://github.com/sqldef/sqldef/pull/1481
+- psqldef: add clustered_primary_key for Aurora DSQL by @sorah in https://github.com/sqldef/sqldef/pull/1476
+- psqldef: support ALTER COLUMN SET STATISTICS by @ssig33 in https://github.com/sqldef/sqldef/pull/1479
+- parser: accept the SQLite3 datetime() function by @ybai08 in https://github.com/sqldef/sqldef/pull/1420
+- psqldef: accept TRUNCATE triggers and export a schema that parses by @gfx in https://github.com/sqldef/sqldef/pull/1485
+- parser: accept CURRENT_USER as a column default by @gfx in https://github.com/sqldef/sqldef/pull/1486
+- psqldef: export schemas whose names start with pg by @gfx in https://github.com/sqldef/sqldef/pull/1487
+- psqldef: parse named and DEFERRABLE column-level UNIQUE constraints by @chinmayajha in https://github.com/sqldef/sqldef/pull/1440
+- psqldef: manage table storage parameters and keep index options in the pgquery parser by @gfx in https://github.com/sqldef/sqldef/pull/1483
+- psqldef: manage sequences, and export serial only for the sequence it creates by @gfx in https://github.com/sqldef/sqldef/pull/1484
+- build: use the latest patch release of Go 1.27, and test MySQL 5.7 without TLS by @gfx in https://github.com/sqldef/sqldef/pull/1490
+- psqldef: manage COMMENT ON SCHEMA by @gfx in https://github.com/sqldef/sqldef/pull/1489
+- psqldef: compare EXTRACT and date_part in views by server version by @gfx in https://github.com/sqldef/sqldef/pull/1491
+- mysqldef: ignore redundant parentheses in CHECK and generated column expressions by @Neaj-Morshad-101 in https://github.com/sqldef/sqldef/pull/1488
+
 ## [v3.11.32](https://github.com/sqldef/sqldef/compare/v3.11.31...v3.11.32) - 2026-12-23
 
 - psqldef: let manage.function reach the schemas target_schema names by @dip-daiki-ogikubo in https://github.com/sqldef/sqldef/pull/1432
