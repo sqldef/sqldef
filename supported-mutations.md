@@ -114,7 +114,7 @@ Each cell shows the **status** and the **strategy sqldef uses**:
 | Create/change sequence | ❌<sup>[5](#obj-5)</sup> | `n/a`<sup>[5](#obj-5)</sup> | ❌<sup>[5](#obj-5)</sup> | `n/a` |
 | Create/drop schema | ⚠️ `alter`<sup>[6](#obj-6)</sup> | `n/a` | ❌<sup>[6](#obj-6)</sup> | `n/a` |
 | Add/drop partition | ⚠️ `alter`<sup>[7](#obj-7)</sup> | ⚠️ `alter`<sup>[8](#obj-8)</sup> | ❌<sup>[9](#obj-9)</sup> | `n/a` |
-| Change table options | ❌<sup>[10](#obj-10)</sup> | ❌<sup>[11](#obj-11)</sup> | `n/a` | `n/a` |
+| Change table options | ⚠️ `alter`<sup>[10](#obj-10)</sup> | ❌<sup>[11](#obj-11)</sup> | `n/a` | `n/a` |
 | Change privileges | ✅ `alter`<sup>[12](#obj-12)</sup> | ❌<sup>[13](#obj-13)</sup> | ❌<sup>[13](#obj-13)</sup> | `n/a` |
 
 1. <a id="obj-1"></a>PostgreSQL has no `ALTER TYPE ... DROP VALUE` (requires creating a new type, migrating columns, and dropping the old type); `psqldef` skips removed enum values. ([#1466](https://github.com/sqldef/sqldef/discussions/1466))
@@ -126,7 +126,7 @@ Each cell shows the **status** and the **strategy sqldef uses**:
 7. <a id="obj-7"></a>`psqldef` creates and drops `PARTITION OF` child tables, but does not alter partition bounds and `--export` omits `PARTITION BY`. ([#1465](https://github.com/sqldef/sqldef/discussions/1465))
 8. <a id="obj-8"></a>`mysqldef` supports `ADD PARTITION` and `DROP PARTITION` for `RANGE` / `LIST` on already-partitioned tables; adding/removing partitioning or `REORGANIZE PARTITION` is not supported.
 9. <a id="obj-9"></a>SQL Server partition functions and partition schemes are not supported.
-10. <a id="obj-10"></a>PostgreSQL table storage parameters (`WITH (...)`, PR [#1423](https://github.com/sqldef/sqldef/pull/1423)) and `UNLOGGED` ([#1464](https://github.com/sqldef/sqldef/discussions/1464)) are not managed.
+10. <a id="obj-10"></a>`psqldef` manages table storage parameters (`WITH (...)`) with `ALTER TABLE ... SET` / `RESET`; `UNLOGGED` ([#1464](https://github.com/sqldef/sqldef/discussions/1464)) is not managed.
 11. <a id="obj-11"></a>`mysqldef` does not alter `ENGINE`, table `DEFAULT CHARSET`/`COLLATE`, or `ROW_FORMAT` ([#644](https://github.com/sqldef/sqldef/discussions/644)); TiDB table options (`SHARD_ROW_ID_BITS`, `PRE_SPLIT_REGIONS`, `AUTO_ID_CACHE`) are managed.
 12. <a id="obj-12"></a>Manages [`GRANT`](https://www.postgresql.org/docs/current/sql-grant.html) / [`REVOKE`](https://www.postgresql.org/docs/current/sql-revoke.html) for roles configured via `manage.privilege` (or deprecated `managed_roles`; see [psqldef](./cmd-psqldef.md#managing-privileges)).
 13. <a id="obj-13"></a>`mysqldef` and `mssqldef` do not export or manage privileges (`GRANT` / `REVOKE`).
