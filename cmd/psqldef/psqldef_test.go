@@ -2028,6 +2028,15 @@ func TestParseOptionsDisableDdlTransactionFlagOverridesConfig(t *testing.T) {
 	assert.True(t, options.Config.DisableDdlTransaction)
 }
 
+func TestParseOptionsKeepsLegacyIgnoreQuotesOfAnEarlierConfig(t *testing.T) {
+	_, options := parseOptions([]string{"testdb", "--export", "--config-inline", "legacy_ignore_quotes: false", "--config-inline", "enable_drop: true"})
+	assert.False(t, options.Config.LegacyIgnoreQuotes)
+	assert.True(t, options.Config.EnableDrop)
+
+	_, options = parseOptions([]string{"testdb", "--export", "--config-inline", "legacy_ignore_quotes: false", "--config-inline", "legacy_ignore_quotes: true"})
+	assert.True(t, options.Config.LegacyIgnoreQuotes)
+}
+
 func TestPsqldefTransactionBoundariesWithConcurrentIndex(t *testing.T) {
 	resetTestDatabase()
 
