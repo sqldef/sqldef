@@ -1091,6 +1091,11 @@ func (p PostgresParser) parseCommentStmt(stmt *pgquery.CommentStmt) (parser.Stat
 		if err != nil {
 			return nil, err
 		}
+	case *pgquery.Node_String_:
+		if stmt.Objtype != pgquery.ObjectType_OBJECT_SCHEMA {
+			return nil, fmt.Errorf("unsupported object type in parseCommentStmt: %s", stmt.Objtype)
+		}
+		object = []parser.Ident{database.NewIdentWithQuoteDetected(node.String_.Sval)}
 	default:
 		return nil, fmt.Errorf("unknown node in parseColumnStmt: %#v", node)
 	}

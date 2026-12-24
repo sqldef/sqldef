@@ -932,6 +932,11 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 			continue
 		}
 
+		// Schema files written before these comments were managed cannot have declared them
+		if currentComment.comment.ObjectType == "OBJECT_SCHEMA" {
+			continue
+		}
+
 		if g.isCommentOnHeldBackIndex(currentComment) {
 			slog.Debug("Skipping comment cleanup for held back index",
 				"object", currentComment.comment.Object)
@@ -8020,7 +8025,17 @@ func FilterOwners(ddls []DDL, config database.GeneratorConfig) []DDL {
 	})
 }
 
-// FilterSchemas drops CREATE SCHEMA for names outside TargetSchema.
+// FilterInitialSchemaComment drops the comment that PostgreSQL gives the public schema of every new
+// database, which would only be noise in an exported schema file.
+func FilterInitialSchemaComment(ddls []DDL) []DDL {
+	return slices.DeleteFunc(slices.Clone(ddls), func(ddl DDL) bool {
+		comment, ok := ddl.(*Comment)
+		return ok && comment.comment.ObjectType == "OBJECT_SCHEMA" &&
+			comment.comment.Object[0].Name == "public" && comment.comment.Comment == "standard public schema"
+	})
+}
+
+// FilterSchemas drops CREATE SCHEMA and COMMENT ON SCHEMA for names outside TargetSchema.
 // Export already omits those schemas. A desired file that still declares one
 // would try to create a schema that already exists.
 func FilterSchemas(ddls []DDL, config database.GeneratorConfig) []DDL {
@@ -8031,6 +8046,13 @@ func FilterSchemas(ddls []DDL, config database.GeneratorConfig) []DDL {
 	for _, ddl := range ddls {
 		schema, ok := ddl.(*Schema)
 		if ok && !slices.Contains(config.TargetSchema, schema.schema.Name) {
+			continue
+		}
+		comment, ok := ddl.(*Comment)
+		if ok && comment.comment.ObjectType == "OBJECT_SCHEMA" && !slices.ContainsFunc(config.TargetSchema, func(target string) bool {
+			return normalizeIdentKey(comment.comment.Object[0], GeneratorModePostgres, config.LegacyIgnoreQuotes, 0) ==
+				normalizeIdentKey(parser.NewIdent(target, true), GeneratorModePostgres, config.LegacyIgnoreQuotes, 0)
+		}) {
 			continue
 		}
 		filtered = append(filtered, ddl)
