@@ -444,3 +444,58 @@ ChangeCheckConstraintCaseExprResult:
     ALTER TABLE users DROP CONSTRAINT `users_num_check`;
     ALTER TABLE users ADD CONSTRAINT users_num_check CHECK (case when num > 0 then 1 else 0 end = 1);
   min_version: '8.0.16'
+AddCheckConstraintsWithOperators:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE products (
+      id bigint NOT NULL PRIMARY KEY,
+      price int,
+      qty int
+    );
+  desired: |
+    CREATE TABLE products (
+      id bigint NOT NULL PRIMARY KEY,
+      price int,
+      qty int,
+      CONSTRAINT products_check1 CHECK (price > 0 OR qty = 0),
+      CONSTRAINT products_check2 CHECK (price * qty < 1000000),
+      CONSTRAINT products_check3 CHECK (price + qty BETWEEN 1 AND 100),
+      CONSTRAINT products_check4 CHECK (price - (qty - 1) IN (1, 2)),
+      CONSTRAINT products_check5 CHECK (price % 2 IS NOT NULL)
+    );
+  up: |
+    ALTER TABLE products ADD CONSTRAINT products_check1 CHECK (price > 0 or qty = 0);
+    ALTER TABLE products ADD CONSTRAINT products_check2 CHECK (price * qty < 1000000);
+    ALTER TABLE products ADD CONSTRAINT products_check3 CHECK (price + qty between 1 and 100);
+    ALTER TABLE products ADD CONSTRAINT products_check4 CHECK (price - (qty - 1) in (1, 2));
+    ALTER TABLE products ADD CONSTRAINT products_check5 CHECK (price % 2 is not null);
+  down: |
+    ALTER TABLE `products` DROP CONSTRAINT `products_check1`;
+    ALTER TABLE `products` DROP CONSTRAINT `products_check2`;
+    ALTER TABLE `products` DROP CONSTRAINT `products_check3`;
+    ALTER TABLE `products` DROP CONSTRAINT `products_check4`;
+    ALTER TABLE `products` DROP CONSTRAINT `products_check5`;
+  min_version: '8.0.16'
+ChangeCheckConstraintOperatorGrouping:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE products (
+      id bigint NOT NULL PRIMARY KEY,
+      price int,
+      qty int,
+      CONSTRAINT products_check CHECK ((price + qty) * 2 < 100)
+    );
+  desired: |
+    CREATE TABLE products (
+      id bigint NOT NULL PRIMARY KEY,
+      price int,
+      qty int,
+      CONSTRAINT products_check CHECK (price + qty * 2 < 100)
+    );
+  up: |
+    ALTER TABLE products DROP CONSTRAINT `products_check`;
+    ALTER TABLE products ADD CONSTRAINT products_check CHECK (price + qty * 2 < 100);
+  down: |
+    ALTER TABLE products DROP CONSTRAINT `products_check`;
+    ALTER TABLE products ADD CONSTRAINT products_check CHECK ((price + qty) * 2 < 100);
+  min_version: '8.0.16'

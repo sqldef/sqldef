@@ -10,7 +10,6 @@ CreateTableGeneratedAlwaysAs80:
     );
   min_version: '8.0'
 CreateTableGeneratedAlwaysAsChangeExpr80:
-  flavor: "!mariadb"
   current: |
     CREATE TABLE `test_table` (
       id int(11) NOT NULL AUTO_INCREMENT,
@@ -435,3 +434,22 @@ GeneratedColumnWithSubstringOfCastAsChar:
       num int,
       num_prefix varchar(20) AS (SUBSTRING(CAST(num AS CHAR), 1, 2))
     );
+AddGeneratedColumnWithOperators:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE products (
+      id bigint NOT NULL PRIMARY KEY,
+      price int,
+      qty int
+    );
+  desired: |
+    CREATE TABLE products (
+      id bigint NOT NULL PRIMARY KEY,
+      price int,
+      qty int,
+      total int AS (price + qty * 2)
+    );
+  up: |
+    ALTER TABLE products ADD COLUMN total int GENERATED ALWAYS AS (price + qty * 2) VIRTUAL AFTER qty;
+  down: |
+    ALTER TABLE products DROP COLUMN `total`;
