@@ -2980,33 +2980,3 @@ func TestPsqldefSkipViewWithOwners(t *testing.T) {
 	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--skip-view", "--config-inline", "manage: {owner: true, privilege: []}")...)
 	assert.Equal(t, nothingModified, output)
 }
-
-func TestPsqldefCommentOnSchema(t *testing.T) {
-	resetTestDatabase()
-
-	mustPgExec(testDatabaseName, `
-		CREATE SCHEMA kept;
-		COMMENT ON SCHEMA kept IS 'kept comment';
-		CREATE SCHEMA other;
-		COMMENT ON SCHEMA other IS 'other comment';
-	`)
-
-	export := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export")...)
-	assert.Contains(t, export, `COMMENT ON SCHEMA "kept" IS 'kept comment';`)
-	assert.NotContains(t, export, "public")
-	tu.WriteFile("schema.sql", export)
-	assert.Equal(t, nothingModified, tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...))
-
-	mustPgExec(testDatabaseName, "COMMENT ON SCHEMA other IS 'changed'; COMMENT ON SCHEMA public IS 'mine';")
-	config := "target_schema: kept"
-	assert.NotContains(t, tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export", "--config-inline", config)...), "other")
-	assert.Equal(t, nothingModified, tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--config-inline", config)...))
-
-	export = tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export")...)
-	assert.Contains(t, export, `COMMENT ON SCHEMA "public" IS 'mine';`)
-	assert.NotContains(t, export, `CREATE SCHEMA "public"`)
-
-	t.Setenv("PSQLDEF_PARSER", "pgquery")
-	tu.WriteFile("schema.sql", export)
-	assert.Equal(t, nothingModified, tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...))
-}

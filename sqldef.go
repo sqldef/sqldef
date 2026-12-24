@@ -108,6 +108,10 @@ func Run(generatorMode schema.GeneratorMode, db database.Database, sqlParser dat
 			ddls = schema.FilterExtensions(ddls, options.Config)
 			ddls = schema.FilterFunctions(ddls, options.Config, defaultSchema)
 			ddls = schema.FilterSequences(ddls, options.Config, defaultSchema)
+			ddls = schema.FilterInitialSchemaComment(ddls)
+			if len(ddls) == 0 {
+				fmt.Printf("-- No table exists --\n")
+			}
 			for i, ddl := range ddls {
 				if i > 0 {
 					fmt.Println()

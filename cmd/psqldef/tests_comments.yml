@@ -665,9 +665,13 @@ UndeclaredCommentOnSchemaIsLeftAlone:
   up: ""
   down: ""
 
-InitialCommentOnPublicSchema:
+CommentOnPublicSchema:
   legacy_ignore_quotes: false
+  current: |
+    COMMENT ON SCHEMA public IS NULL;
   desired: |
+    COMMENT ON SCHEMA PUBLIC IS 'standard public schema';
+  up: |
     COMMENT ON SCHEMA public IS 'standard public schema';
-  up: ""
-  down: ""
+  down: |
+    COMMENT ON SCHEMA public IS NULL;

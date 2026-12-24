@@ -729,10 +729,8 @@ func (d *PostgresDatabase) schemas() ([]string, error) {
 		if d.config.TargetSchema != nil && !slices.Contains(d.config.TargetSchema, name) {
 			continue
 		}
-		if name == "public" {
-			// Every database has this schema, with this comment
-			comment.Valid = comment.Valid && comment.String != schemaLib.PublicSchemaComment
-		} else {
+		// Every database has the public schema
+		if name != "public" {
 			ddls = append(ddls, fmt.Sprintf("CREATE SCHEMA %s;", d.quoteIdentifierIfNeeded(name)))
 		}
 		if comment.Valid {
