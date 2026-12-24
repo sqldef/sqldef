@@ -1019,6 +1019,40 @@ comment_statement:
       },
     }
   }
+| COMMENT_KEYWORD ON SEQUENCE table_name IS STRING
+  {
+    var obj []Ident
+    if !$4.Schema.IsEmpty() {
+      obj = []Ident{$4.Schema, $4.Name}
+    } else {
+      obj = []Ident{$4.Name}
+    }
+    $$ = &DDL{
+      Action: CommentOn,
+      Comment: &Comment{
+        ObjectType: "OBJECT_SEQUENCE",
+        Object: obj,
+        Comment: $6,
+      },
+    }
+  }
+| COMMENT_KEYWORD ON SEQUENCE table_name IS NULL
+  {
+    var obj []Ident
+    if !$4.Schema.IsEmpty() {
+      obj = []Ident{$4.Schema, $4.Name}
+    } else {
+      obj = []Ident{$4.Name}
+    }
+    $$ = &DDL{
+      Action: CommentOn,
+      Comment: &Comment{
+        ObjectType: "OBJECT_SEQUENCE",
+        Object: obj,
+        Comment: "",
+      },
+    }
+  }
 | COMMENT_KEYWORD ON TRIGGER sql_id ON table_name IS STRING
   {
     // Build Object as []Ident: [trigger, schema, table] or [trigger, table]
@@ -1704,6 +1738,23 @@ create_statement:
     }
   }
 /* For PostgreSQL */
+| CREATE SEQUENCE object_name sequence_opt
+  {
+    $4.Name = $3
+    $$ = &DDL{
+      Action: CreateSequence,
+      SequenceDef: $4,
+    }
+  }
+| CREATE SEQUENCE IF NOT EXISTS object_name sequence_opt
+  {
+    $7.Name = $6
+    $7.IfNotExists = true
+    $$ = &DDL{
+      Action: CreateSequence,
+      SequenceDef: $7,
+    }
+  }
 | CREATE TYPE object_name AS column_type
   {
     $$ = &DDL{
@@ -4646,6 +4697,11 @@ sequence_opt:
 | sequence_opt CYCLE
   {
     $1.Cycle = NewBoolVal(true)
+    $$ = $1
+  }
+| sequence_opt AS column_type
+  {
+    $1.Type = $3.Type
     $$ = $1
   }
 | sequence_opt OWNED BY NONE
