@@ -6812,6 +6812,11 @@ func (g *Generator) areSameCheckExprs(exprA, exprB parser.Expr) bool {
 		}
 		return parser.SameForComparison(normalizedA, normalizedB, opts)
 	}
+	if g.mode == GeneratorModeMysql {
+		// MySQL adds parentheses to a stored expression and MariaDB removes redundant ones,
+		// so only the grouping is compared
+		normalizedA, normalizedB = canonicalParens(normalizedA), canonicalParens(normalizedB)
+	}
 	return parser.String(normalizedA) == parser.String(normalizedB)
 }
 
