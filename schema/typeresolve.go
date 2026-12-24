@@ -870,7 +870,29 @@ func (g *Generator) exprForms(expr parser.Expr) typedForms[parser.Expr] {
 // typedViews returns the definitions of two views with the casts that resolving their types
 // implies, for comparing them
 func (g *Generator) typedViews(a, b parser.SelectStatement) (parser.SelectStatement, parser.SelectStatement) {
-	return typedPair(g.viewForms(a), g.viewForms(b))
+	a, b = typedPair(g.viewForms(a), g.viewForms(b))
+	if g.config.PostgresDatePartIsExtractAlias {
+		return extractAsDatePart(a), extractAsDatePart(b)
+	}
+	return a, b
+}
+
+// extractAsDatePart rewrites EXTRACT(field FROM source) to date_part('field', source), as PostgreSQL
+// before 14 does when it parses a view
+func extractAsDatePart(definition parser.SelectStatement) parser.SelectStatement {
+	var rewrite func(expr parser.Expr) parser.Expr
+	rewrite = func(expr parser.Expr) parser.Expr {
+		expr = mapChildExprs(expr, rewrite)
+		extract, ok := expr.(*parser.ExtractExpr)
+		if !ok {
+			return expr
+		}
+		return &parser.FuncExpr{Name: parser.NewIdent("date_part", false), Exprs: parser.SelectExprs{
+			&parser.AliasedExpr{Expr: parser.NewStrVal(strings.ToLower(extract.Field))},
+			&parser.AliasedExpr{Expr: extract.Source},
+		}}
+	}
+	return copyTree(reflect.ValueOf(&definition).Elem(), replaceExprs(rewrite)).Interface().(parser.SelectStatement)
 }
 
 func (g *Generator) viewForms(definition parser.SelectStatement) typedForms[parser.SelectStatement] {

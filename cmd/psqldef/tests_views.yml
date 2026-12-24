@@ -560,6 +560,327 @@ ViewWithGroupByAndHaving:
     CREATE VIEW tag_counts AS
     SELECT tag, COUNT(*) AS count
     FROM taggings GROUP BY tag HAVING COUNT(*) > 1;
+ExtractAndDatePartEquivalentBeforePostgres14:
+  max_version: "13"
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      created_at timestamp
+    );
+    CREATE VIEW event_years AS
+      SELECT
+        EXTRACT(year FROM created_at) AS event_year,
+        EXTRACT(month FROM created_at) AS event_month
+      FROM events;
+  desired: |
+    CREATE TABLE events (
+      created_at timestamp
+    );
+    CREATE VIEW event_years AS
+      SELECT
+        date_part('year', created_at) AS event_year,
+        pg_catalog.date_part('month', created_at) AS event_month
+      FROM events;
+  up: ""
+  down: ""
+ExtractAndDatePartEquivalentInWindowAndWithinGroupBeforePostgres14:
+  max_version: "13"
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      created_at timestamp
+    );
+    CREATE VIEW event_windows AS
+      SELECT row_number() OVER (
+        PARTITION BY EXTRACT(month FROM created_at)
+        ORDER BY EXTRACT(year FROM created_at)
+      ) AS row_num
+      FROM events;
+    CREATE VIEW event_percentiles AS
+      SELECT percentile_cont(0.5) WITHIN GROUP (
+        ORDER BY EXTRACT(epoch FROM created_at)
+      ) AS median_epoch
+      FROM events;
+  desired: |
+    CREATE TABLE events (
+      created_at timestamp
+    );
+    CREATE VIEW event_windows AS
+      SELECT row_number() OVER (
+        PARTITION BY date_part('month', created_at)
+        ORDER BY date_part('year', created_at)
+      ) AS row_num
+      FROM events;
+    CREATE VIEW event_percentiles AS
+      SELECT percentile_cont(0.5) WITHIN GROUP (
+        ORDER BY date_part('epoch', created_at)
+      ) AS median_epoch
+      FROM events;
+  up: ""
+  down: ""
+ExtractAndDatePartDifferFromPostgres14:
+  min_version: "14"
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      created_at timestamp
+    );
+    CREATE VIEW event_years AS
+      SELECT EXTRACT(year FROM created_at) AS event_year
+      FROM events;
+  desired: |
+    CREATE TABLE events (
+      created_at timestamp
+    );
+    CREATE VIEW event_years AS
+      SELECT date_part('year', created_at) AS event_year
+      FROM events;
+  up: |
+    DROP VIEW public.event_years;
+    CREATE VIEW event_years AS
+      SELECT date_part('year', created_at) AS event_year
+      FROM events;
+  down: |
+    DROP VIEW public.event_years;
+    CREATE VIEW event_years AS
+      SELECT EXTRACT(year FROM created_at) AS event_year
+      FROM events;
+ViewColumnAdditionWithExtractUsesReplace:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      created_at timestamp,
+      amount int
+    );
+    CREATE VIEW event_years AS
+      SELECT EXTRACT(year FROM created_at) AS event_year
+      FROM events;
+  desired: |
+    CREATE TABLE events (
+      created_at timestamp,
+      amount int
+    );
+    CREATE VIEW event_years AS
+      SELECT EXTRACT(year FROM created_at) AS event_year, amount AS event_amount
+      FROM events;
+  up: |
+    CREATE OR REPLACE VIEW event_years AS
+      SELECT EXTRACT(year FROM created_at) AS event_year, amount AS event_amount
+      FROM events;
+  down: |
+    DROP VIEW public.event_years;
+    CREATE VIEW event_years AS
+      SELECT EXTRACT(year FROM created_at) AS event_year
+      FROM events;
+ViewWithOrderedSetAggregateOverIntColumnIsIdempotent:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      amount int
+    );
+    CREATE VIEW event_medians AS
+      SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY amount) AS median
+      FROM events;
+  desired: |
+    CREATE TABLE events (
+      amount int
+    );
+    CREATE VIEW event_medians AS
+      SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY amount) AS median
+      FROM events;
+  up: ""
+  down: ""
+ViewWithPercentileContOverNumericColumnIsIdempotent:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE events (
+      amount numeric
+    );
+    CREATE VIEW event_medians AS
+      SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY amount) AS median
+      FROM events;
+ViewWithOrderedSetAggregatesOverArithmeticExpressionsIsIdempotent:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE events (
+      amount int
+    );
+    CREATE VIEW event_medians AS
+      SELECT
+        percentile_cont(0.5) WITHIN GROUP (ORDER BY amount + 0.5) AS continuous_median,
+        percentile_disc(0.5) WITHIN GROUP (ORDER BY amount + 0.5) AS discrete_median,
+        percentile_cont(0.5) WITHIN GROUP (ORDER BY CAST(amount + 0.5 AS numeric(10, 0))) AS rounded_median
+      FROM events;
+ViewWithExtractInWindowAndWithinGroupIsIdempotent:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE events (
+      created_at timestamp
+    );
+    CREATE VIEW event_windows AS
+      SELECT row_number() OVER (
+        PARTITION BY EXTRACT(month FROM created_at)
+        ORDER BY EXTRACT(year FROM created_at)
+      ) AS row_num
+      FROM events;
+    CREATE VIEW event_medians AS
+      SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY EXTRACT(epoch FROM created_at)) AS median
+      FROM events;
+ViewWindowPartitionParenthesesAreEquivalent:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      created_at timestamp,
+      amount int
+    );
+    CREATE VIEW event_totals AS
+      SELECT sum(amount) OVER (PARTITION BY created_at) AS running_total
+      FROM events;
+  desired: |
+    CREATE TABLE events (
+      created_at timestamp,
+      amount int
+    );
+    CREATE VIEW event_totals AS
+      SELECT sum(amount) OVER (PARTITION BY (created_at)) AS running_total
+      FROM events;
+  up: ""
+  down: ""
+ViewExtractSourceParenthesesAreEquivalent:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      created_at timestamp
+    );
+    CREATE VIEW event_years AS
+      SELECT EXTRACT(year FROM created_at) AS event_year
+      FROM events;
+  desired: |
+    CREATE TABLE events (
+      created_at timestamp
+    );
+    CREATE VIEW event_years AS
+      SELECT EXTRACT(year FROM (created_at)) AS event_year
+      FROM events;
+  up: ""
+  down: ""
+ViewWithPercentileContArithmeticChangeIsDetected:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      amount int
+    );
+    CREATE VIEW event_medians AS
+      SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY amount + 0.5) AS median
+      FROM events;
+  desired: |
+    CREATE TABLE events (
+      amount int
+    );
+    CREATE VIEW event_medians AS
+      SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY amount + 1.5) AS median
+      FROM events;
+  up: |
+    CREATE OR REPLACE VIEW event_medians AS
+      SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY amount + 1.5) AS median
+      FROM events;
+  down: |
+    CREATE OR REPLACE VIEW event_medians AS
+      SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY amount + 0.5) AS median
+      FROM events;
+ViewWithinGroupOrderByChangeIsDetected:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      amount double precision,
+      weight double precision
+    );
+    CREATE VIEW event_medians AS
+      SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY amount) AS median
+      FROM events;
+  desired: |
+    CREATE TABLE events (
+      amount double precision,
+      weight double precision
+    );
+    CREATE VIEW event_medians AS
+      SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY weight) AS median
+      FROM events;
+  up: |
+    CREATE OR REPLACE VIEW event_medians AS
+      SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY weight) AS median
+      FROM events;
+  down: |
+    CREATE OR REPLACE VIEW event_medians AS
+      SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY amount) AS median
+      FROM events;
+ViewWithPercentileContInnerCastChangeIsDetected:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      amount numeric
+    );
+    CREATE VIEW event_medians AS
+      SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY amount) AS median
+      FROM events;
+  desired: |
+    CREATE TABLE events (
+      amount numeric
+    );
+    CREATE VIEW event_medians AS
+      SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY amount::numeric(10, 0)) AS median
+      FROM events;
+  up: |
+    CREATE OR REPLACE VIEW event_medians AS
+      SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY amount::numeric(10, 0)) AS median
+      FROM events;
+  down: |
+    CREATE OR REPLACE VIEW event_medians AS
+      SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY amount) AS median
+      FROM events;
+ViewWithHypotheticalSetAggregateOverMixedTypesIsIdempotent:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE events (
+      amount int
+    );
+    CREATE VIEW event_ranks AS
+      SELECT rank(5.5) WITHIN GROUP (ORDER BY amount) AS event_rank
+      FROM events;
+ViewWithHypotheticalSetAggregateCastChangeIsDetected:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      amount numeric
+    );
+    CREATE VIEW event_ranks AS
+      SELECT rank(1) WITHIN GROUP (ORDER BY amount) AS event_rank
+      FROM events;
+  desired: |
+    CREATE TABLE events (
+      amount numeric
+    );
+    CREATE VIEW event_ranks AS
+      SELECT rank(1) WITHIN GROUP (ORDER BY amount::double precision) AS event_rank
+      FROM events;
+  up: |
+    CREATE OR REPLACE VIEW event_ranks AS
+      SELECT rank(1) WITHIN GROUP (ORDER BY amount::double precision) AS event_rank
+      FROM events;
+  down: |
+    CREATE OR REPLACE VIEW event_ranks AS
+      SELECT rank(1) WITHIN GROUP (ORDER BY amount) AS event_rank
+      FROM events;
+ViewWithUnaliasedExtractAndDatePartIsIdempotent:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE events (
+      created_at timestamp
+    );
+    CREATE VIEW event_extracts AS
+      SELECT EXTRACT(year FROM created_at) FROM events;
+    CREATE VIEW event_date_parts AS
+      SELECT date_part('year', created_at) FROM events;
 ExtractInMaterializedView:
   desired: |
     CREATE TABLE events (
