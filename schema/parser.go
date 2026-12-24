@@ -186,6 +186,13 @@ func parseDDL(mode GeneratorMode, ddl string, stmt parser.Statement, defaultSche
 				force:     stmt.Action == parser.ForceRowLevelSecurity || stmt.Action == parser.NoForceRowLevelSecurity,
 				value:     stmt.Action == parser.EnableRowLevelSecurity || stmt.Action == parser.ForceRowLevelSecurity,
 			}, nil
+		} else if stmt.Action == parser.SetColumnStatistics {
+			return &SetColumnStatistics{
+				statement: ddl,
+				tableName: normalizeQualifiedName(mode, stmt.Table, defaultSchema),
+				column:    stmt.ColumnStatistics.Column,
+				target:    storedStatisticsTarget(stmt.ColumnStatistics.Target),
+			}, nil
 		} else if stmt.Action == parser.CreateView {
 			columns := []string{}
 			if expr, ok := stmt.View.Definition.(*parser.Select); ok {
@@ -1782,4 +1789,15 @@ func foldUnquotedRole(role parser.Ident) string {
 		return role.Name
 	}
 	return strings.ToLower(role.Name)
+}
+
+// storedStatisticsTarget returns a declared statistics target as PostgreSQL stores it, so that
+// it compares equal to the exported one: PostgreSQL lowers a target above the maximum to the
+// maximum with a warning instead of an error.
+func storedStatisticsTarget(target int) *int {
+	if target == defaultStatisticsTarget {
+		return nil
+	}
+	target = min(target, maxStatisticsTarget)
+	return &target
 }

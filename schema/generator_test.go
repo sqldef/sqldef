@@ -1902,6 +1902,15 @@ func TestFilterObjectsOwnerIdentity(t *testing.T) {
 	}
 }
 
+func TestFilterObjectsStatisticsTargetFollowsCaseFoldedTable(t *testing.T) {
+	sql := `CREATE TABLE "Users" (id bigint, name text); ALTER TABLE users ALTER COLUMN name SET STATISTICS 1000;`
+	config := database.GeneratorConfig{LegacyIgnoreQuotes: true, SkipTables: []string{`public\.Users`}}
+
+	ddls, err := ParseDDLs(GeneratorModePostgres, database.NewParser(parser.ParserModePostgres), sql, "public")
+	assert.NoError(t, err)
+	assert.Empty(t, FilterObjects(ddls, config, GeneratorModePostgres, "public"))
+}
+
 func TestFilterPrivilegesMergesGranteesOnce(t *testing.T) {
 	sql := `
 		GRANT SELECT ON TABLE users TO app_user, readonly_user WITH GRANT OPTION;

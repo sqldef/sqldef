@@ -919,6 +919,14 @@ type DDL struct {
 	Schema        *Schema
 	Grant         *Grant
 	OwnerRole     Ident // for SetTableOwner (ALTER TABLE ... OWNER TO)
+	// for SetColumnStatistics (ALTER TABLE ... ALTER COLUMN ... SET STATISTICS)
+	ColumnStatistics *ColumnStatistics
+}
+
+// ColumnStatistics is the statistics target ANALYZE uses for a PostgreSQL column.
+type ColumnStatistics struct {
+	Column Ident
+	Target int
 }
 
 // PartitionOfSpec represents PostgreSQL CREATE TABLE ... PARTITION OF syntax
@@ -970,6 +978,7 @@ const (
 	NoForceRowLevelSecurity
 	SetTableOwner
 	SetSequenceOwner
+	SetColumnStatistics
 )
 
 // View types

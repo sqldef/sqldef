@@ -1281,7 +1281,7 @@ func (d *PostgresDatabase) buildExportTableDDL(components TableDDLComponents) st
 			lastIdx := len(components.PrimaryKeyCols) - 1
 			var quotedCols []string
 			for i, col := range components.PrimaryKeyCols {
-				quoted := fmt.Sprintf("\"%s\"", col)
+				quoted := forceQuoteIdentifier(col)
 				if i == lastIdx {
 					quoted += " WITHOUT OVERLAPS"
 				}
@@ -1289,10 +1289,10 @@ func (d *PostgresDatabase) buildExportTableDDL(components TableDDLComponents) st
 			}
 			fmt.Fprintf(&queryBuilder, "CONSTRAINT %s PRIMARY KEY (%s)", d.quoteIdentifierIfNeeded(components.PrimaryKeyName), strings.Join(quotedCols, ", "))
 		} else {
-			fmt.Fprintf(&queryBuilder, "CONSTRAINT %s PRIMARY KEY (\"%s\")", d.quoteIdentifierIfNeeded(components.PrimaryKeyName), strings.Join(components.PrimaryKeyCols, "\", \""))
+			fmt.Fprintf(&queryBuilder, "CONSTRAINT %s PRIMARY KEY (%s)", d.quoteIdentifierIfNeeded(components.PrimaryKeyName), strings.Join(util.TransformSlice(components.PrimaryKeyCols, forceQuoteIdentifier), ", "))
 		}
 		if len(components.PrimaryKeyIncluded) > 0 {
-			fmt.Fprintf(&queryBuilder, " INCLUDE (\"%s\")", strings.Join(components.PrimaryKeyIncluded, "\", \""))
+			fmt.Fprintf(&queryBuilder, " INCLUDE (%s)", strings.Join(util.TransformSlice(components.PrimaryKeyIncluded, forceQuoteIdentifier), ", "))
 		}
 	}
 
@@ -1313,6 +1313,13 @@ func (d *PostgresDatabase) buildExportTableDDL(components TableDDLComponents) st
 	}
 	for _, v := range components.RLSDefs {
 		fmt.Fprintf(&queryBuilder, "%s;\n", v)
+	}
+	for _, col := range components.Columns {
+		if col.StatisticsTarget != nil {
+			// ONLY, as pg_dump writes it: the partitions and the inheritance children keep their own target
+			fmt.Fprintf(&queryBuilder, "ALTER TABLE ONLY %s.%s ALTER COLUMN %s SET STATISTICS %d;\n",
+				d.quoteIdentifierIfNeeded(schema), d.quoteIdentifierIfNeeded(table), d.quoteIdentifierIfNeeded(col.Name), *col.StatisticsTarget)
+		}
 	}
 	for _, v := range components.PolicyDefs {
 		fmt.Fprintf(&queryBuilder, "%s;\n", v)
@@ -1340,6 +1347,7 @@ type column struct {
 	IsAutoIncrement    bool
 	IdentityGeneration string
 	Collation          string
+	StatisticsTarget   *int // nil is the system default
 }
 
 func (c *column) GetDataType() string {
@@ -1501,6 +1509,9 @@ func postgresBuildDSN(config database.Config) string {
 	}
 
 	options := url.Values{}
+	// lib/pq otherwise sends a query with parameters in two round trips, one to describe the
+	// statement and one to run it. This also sends []byte parameters as binary; psqldef passes none.
+	options.Set("binary_parameters", "yes")
 
 	if config.Socket == "" {
 		dsn.Host = fmt.Sprintf("%s:%d", config.Host, config.Port)
@@ -1770,7 +1781,9 @@ func (d *PostgresDatabase) getColumnsForTables(tableNames []string) (map[string]
 	     LIMIT 1
 	  ),
 	  -- The table name on its own, which is what a serial column's sequence is named after
-	  c.relname
+	  c.relname,
+	  -- The system default is -1 until PostgreSQL 16 and NULL from 17
+	  CASE WHEN f.attstattarget >= 0 THEN f.attstattarget END
 	FROM pg_attribute f
 	JOIN pg_class c ON c.oid = f.attrelid JOIN pg_type t ON t.oid = f.atttypid
 	LEFT JOIN pg_namespace tn ON tn.oid = t.typnamespace
@@ -1795,7 +1808,7 @@ func (d *PostgresDatabase) getColumnsForTables(tableNames []string) (map[string]
 		var tableName, colName, isNullable, dataType, formattedDataType string
 		var colDefault, idGen, collation, ownedSequence *string
 		var relName string
-		err = rows.Scan(&tableName, &colName, &colDefault, &isNullable, &dataType, &formattedDataType, &idGen, &collation, &ownedSequence, &relName)
+		err = rows.Scan(&tableName, &colName, &colDefault, &isNullable, &dataType, &formattedDataType, &idGen, &collation, &ownedSequence, &relName, &col.StatisticsTarget)
 		if err != nil {
 			return nil, err
 		}
@@ -1920,9 +1933,10 @@ func (d *PostgresDatabase) getIndexDefsForTables(tableNames []string) (map[strin
 	SELECT schemaname || '.' || tablename AS qualified_table_name, indexName, indexdef
 	FROM   pg_indexes
 	WHERE  schemaname || '.' || tablename = ANY($1::text[])
-	AND    indexName NOT IN (
-	    SELECT name FROM exclude_constraints
-	    WHERE  qualified_table_name = schemaname || '.' || tablename
+	AND    NOT EXISTS (
+	    SELECT 1 FROM exclude_constraints
+	    WHERE  name = indexName
+	    AND    qualified_table_name = schemaname || '.' || tablename
 	)
 	ORDER BY schemaname, tablename, indexdef
 	`

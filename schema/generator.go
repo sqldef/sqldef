@@ -375,6 +375,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 					} else {
 						// Old table not found, create as new table
 						interDDLs = append(interDDLs, rawStatement(desired.statement))
+						interDDLs = append(interDDLs, g.generateDDLsForStatisticsTargets(nil, desired.table.name)...)
 						table := desired.table // copy table
 						g.currentTables = append(g.currentTables, &table)
 						g.claimCreatedTablePostgresIndexes(table)
@@ -382,6 +383,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 				} else {
 					// Table not found and no rename, create table.
 					interDDLs = append(interDDLs, rawStatement(desired.statement))
+					interDDLs = append(interDDLs, g.generateDDLsForStatisticsTargets(nil, desired.table.name)...)
 					table := desired.table // copy table
 					g.currentTables = append(g.currentTables, &table)
 					g.claimCreatedTablePostgresIndexes(table)
@@ -451,6 +453,9 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 				return nil, err
 			}
 			interDDLs = append(interDDLs, rlsDDLs...)
+		case *SetColumnStatistics:
+			// aggregateDDLsToSchema has already folded this into the column in desiredTables,
+			// and the columns of a table are diffed with the table.
 		case *View:
 			ddls, err := g.generateDDLsForCreateView(desired)
 			if err != nil {
@@ -1516,6 +1521,8 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 		}
 	}
 	if g.mode == GeneratorModePostgres {
+		ddls = append(ddls, g.generateDDLsForStatisticsTargets(&currentTable, desired.table.name)...)
+
 		checkDDLs, err := g.generatePostgresCheckDDLs(&currentTable, &desired.table)
 		if err != nil {
 			return nil, nil, err
@@ -1525,6 +1532,12 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 
 	currentPrimaryKey := currentTable.PrimaryKey()
 	desiredPrimaryKey := desired.table.PrimaryKey()
+	// Aurora DSQL forces a clustered primary key that implicitly includes every other column.
+	if g.config.ClusteredPrimaryKey && currentPrimaryKey != nil && desiredPrimaryKey != nil && len(desiredPrimaryKey.included) == 0 {
+		withoutIncluded := *currentPrimaryKey
+		withoutIncluded.included = nil
+		currentPrimaryKey = &withoutIncluded
+	}
 
 	primaryKeysChanged := !g.areSamePrimaryKeys(currentTable.columns, currentPrimaryKey, desiredPrimaryKey)
 
@@ -2269,6 +2282,33 @@ func (g *Generator) generateDDLsForCreatePolicy(tableName QualifiedName, desired
 	}
 
 	return ddls, nil
+}
+
+// generateDDLsForStatisticsTargets brings the statistics targets of the columns to the ones
+// declared for the desired table. current is nil for a table that is being created.
+func (g *Generator) generateDDLsForStatisticsTargets(current *Table, desiredName QualifiedName) []statement {
+	if g.mode != GeneratorModePostgres {
+		return nil
+	}
+	desired := g.findTableByName(g.desiredTables, desiredName)
+	var ddls []statement
+	for _, desiredColumn := range getSortedColumns(desired.columns) {
+		currentTarget := defaultStatisticsTarget
+		if current != nil {
+			currentColumn := g.findColumnByName(current.columns, desiredColumn.name)
+			if currentColumn == nil && !desiredColumn.renamedFrom.IsEmpty() {
+				// PostgreSQL keeps the target of a column through RENAME COLUMN.
+				currentColumn = g.findColumnByName(current.columns, desiredColumn.renamedFrom)
+			}
+			if currentColumn != nil {
+				currentTarget = currentColumn.statisticsTargetValue()
+			}
+		}
+		if desiredTarget := desiredColumn.statisticsTargetValue(); desiredTarget != currentTarget {
+			ddls = append(ddls, setColumnStatisticsStatement{d: g.dialect, table: desired.name, column: desiredColumn.name, target: desiredTarget})
+		}
+	}
+	return ddls
 }
 
 func (g *Generator) generateDDLsForSetRowLevelSecurity(desired *SetRowLevelSecurity) ([]statement, error) {
@@ -4782,6 +4822,20 @@ func aggregateDDLsToSchema(ddls []DDL, mode GeneratorMode, defaultSchema string,
 			} else if !stmt.ifExists {
 				return nil, fmt.Errorf("ALTER TABLE ... OWNER TO performed before CREATE TABLE: %s", ddl.Statement())
 			}
+		case *SetColumnStatistics:
+			table := findTableQuoteAware(aggregated.Tables, stmt.tableName, defaultSchema, mode, legacyIgnoreQuotes, mysqlLowerCaseTableNames)
+			if table == nil {
+				if findPartitionOfQuoteAware(aggregated.PartitionOfs, stmt.tableName, defaultSchema, mode, legacyIgnoreQuotes, mysqlLowerCaseTableNames) != nil {
+					return nil, fmt.Errorf("ALTER TABLE ... ALTER COLUMN ... SET STATISTICS is not supported for a partition: %s", ddl.Statement())
+				}
+				return nil, fmt.Errorf("ALTER TABLE ... ALTER COLUMN ... SET STATISTICS performed before CREATE TABLE: %s", ddl.Statement())
+			}
+			column := findColumnQuoteAware(table.columns, stmt.column, mode, legacyIgnoreQuotes)
+			if column == nil {
+				return nil, fmt.Errorf("ALTER TABLE ... ALTER COLUMN ... SET STATISTICS performed for a column that is not in CREATE TABLE: %s", ddl.Statement())
+			}
+
+			column.statisticsTarget = stmt.target
 		case *SetRowLevelSecurity:
 			table := findTableQuoteAware(aggregated.Tables, stmt.tableName, defaultSchema, mode, legacyIgnoreQuotes, mysqlLowerCaseTableNames)
 			if table == nil {
@@ -5282,8 +5336,13 @@ func findViewQuoteAware(views []*View, name QualifiedName, defaultSchema string,
 
 // findColumnByName finds a column using quote-aware comparison
 func (g *Generator) findColumnByName(columns map[string]*Column, name Ident) *Column {
+	return findColumnQuoteAware(columns, name, g.mode, g.legacyIgnoreQuotes)
+}
+
+// findColumnQuoteAware finds a column using quote-aware comparison without requiring a Generator.
+func findColumnQuoteAware(columns map[string]*Column, name Ident, mode GeneratorMode, legacyIgnoreQuotes bool) *Column {
 	for _, column := range util.CanonicalMapIter(columns) {
-		if g.identsEqual(column.name, name) {
+		if identsEqual(column.name, name, mode, legacyIgnoreQuotes) {
 			return column
 		}
 	}
@@ -7982,6 +8041,11 @@ func FilterObjects(ddls []DDL, config database.GeneratorConfig, mode GeneratorMo
 			if dropped[normalizeNameKey(stmt.tableName, "", GeneratorModePostgres, config.LegacyIgnoreQuotes, 0)] {
 				continue
 			}
+		case *SetColumnStatistics:
+			// A statistics target goes with its table the same way.
+			if dropped[normalizeNameKey(stmt.tableName, "", GeneratorModePostgres, config.LegacyIgnoreQuotes, 0)] {
+				continue
+			}
 		case *Trigger:
 			// A trigger belongs to its table, so a schema that leaves the table out leaves the
 			// trigger out too and the trigger reads as obsolete. enable_drop holds the DROP TRIGGER
@@ -8370,7 +8434,10 @@ func FilterFunctions(ddls []DDL, config database.GeneratorConfig, defaultSchema 
 				continue
 			}
 		case *Comment:
-			if strings.EqualFold(stmt.comment.ObjectType, "FUNCTION") && len(stmt.comment.Object) > 0 {
+			// The parser writes the object type as OBJECT_FUNCTION, the form every other
+			// comparison in this package uses. Matching it against "FUNCTION" never held,
+			// so no comment was ever excluded here.
+			if stmt.comment.ObjectType == "OBJECT_FUNCTION" && len(stmt.comment.Object) > 0 {
 				schema := ""
 				if len(stmt.comment.Object) >= 2 {
 					schema = stmt.comment.Object[len(stmt.comment.Object)-2].Name
