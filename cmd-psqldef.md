@@ -204,7 +204,7 @@ Some can also be used in the input schema.sql file.
 - Constraints: PRIMARY KEY, FOREIGN KEY, CHECK, UNIQUE, EXCLUDE, ADD CONSTRAINT, DROP CONSTRAINT, INCLUDE, NULLS NOT DISTINCT
 - Indexes: CREATE INDEX, CREATE UNIQUE INDEX, DROP INDEX, ALTER INDEX RENAME TO, CREATE INDEX CONCURRENTLY, INCLUDE, WHERE, COLLATE, operator classes, ASC/DESC, NULLS FIRST/LAST, NULLS NOT DISTINCT
 - Views: CREATE VIEW, CREATE OR REPLACE VIEW, DROP VIEW, CREATE MATERIALIZED VIEW, DROP MATERIALIZED VIEW
-- Schemas: CREATE SCHEMA
+- Schemas: CREATE SCHEMA, COMMENT ON SCHEMA. A comment that the schema file does not mention is left alone; write `COMMENT ON SCHEMA name IS NULL` to remove it. `--export` leaves out the comment `standard public schema`, which every new database has
 - Extensions: CREATE EXTENSION, CREATE EXTENSION IF NOT EXISTS, DROP EXTENSION
 - Types: CREATE TYPE, ENUM, ALTER TYPE ADD VALUE
 - Privileges: GRANT, REVOKE (with managed_roles configuration)

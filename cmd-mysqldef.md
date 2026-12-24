@@ -35,6 +35,8 @@ Application Options:
       --version                     Show version information
 ```
 
+MySQL 5.7 offers only TLS key exchanges that Go no longer supports, so connecting to it fails with `tls: handshake failure`. Use `--ssl-mode=DISABLED` there, on a network you trust: the connection is not encrypted.
+
 ## Synopsis
 
 ```shell

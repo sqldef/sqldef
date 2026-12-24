@@ -2418,6 +2418,8 @@ func normalizeCommentObject(comment *parser.Comment, mode GeneratorMode, default
 	case "OBJECT_TABLE", "OBJECT_INDEX", "OBJECT_VIEW", "OBJECT_TYPE", "OBJECT_DOMAIN", "OBJECT_FUNCTION", "OBJECT_SEQUENCE":
 		// These types need [schema, name]
 		needsSchema = len(comment.Object) == 1
+	case "OBJECT_SCHEMA":
+		return comment.Object
 	case "OBJECT_COLUMN":
 		// COLUMN comments need [schema, table, column]
 		needsSchema = len(comment.Object) == 2

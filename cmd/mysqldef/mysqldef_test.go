@@ -56,6 +56,10 @@ func getMySQLArgs(dbName ...string) []string {
 		args = append(args, "-P", strconv.Itoa(port))
 	}
 
+	if sslMode := os.Getenv("MYSQL_SSL_MODE"); sslMode != "" {
+		args = append(args, "--ssl-mode", sslMode)
+	}
+
 	if len(dbName) > 0 {
 		args = append(args, dbName[0])
 	}
