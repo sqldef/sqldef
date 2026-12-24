@@ -1273,6 +1273,70 @@ func TestPsqldefBeforeApply(t *testing.T) {
 	assert.Equal(t, "dummy_owner_role\n", owner)
 }
 
+func TestPsqldefApplyStopsAtFailingStatement(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+		CREATE TABLE users (id bigint PRIMARY KEY, name text);
+		INSERT INTO users VALUES (1, NULL);
+	`)
+	tu.WriteFile("schema.sql", tu.StripHeredoc(`
+		CREATE TABLE tags (id bigint PRIMARY KEY);
+		CREATE TABLE users (id bigint PRIMARY KEY, name text NOT NULL, email text);
+		`,
+	))
+
+	out, err := tu.Execute("./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...)
+	assert.Error(t, err)
+	printed, logged, _ := strings.Cut(out, "ROLLBACK;\n")
+	assert.Equal(t, applyPrefix+tu.StripHeredoc(`
+		BEGIN;
+		CREATE TABLE tags (id bigint PRIMARY KEY);
+		ALTER TABLE "public"."users" ALTER COLUMN "name" SET NOT NULL;
+		`,
+	), printed)
+	assert.Contains(t, logged, `column "name" of relation "users" contains null values`)
+
+	tables, err := pgQuery(testDatabaseName, "SELECT string_agg(table_name || '.' || column_name, ',' ORDER BY table_name, ordinal_position) FROM information_schema.columns WHERE table_schema = 'public'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Equal(t, "users.id,users.name\n", tables)
+}
+
+func TestPsqldefBeforeApplyWhenStatementFails(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+		DROP ROLE IF EXISTS test_before_apply_role;
+		CREATE ROLE test_before_apply_role;
+		GRANT CREATE ON SCHEMA public TO test_before_apply_role;
+		CREATE TABLE users (id bigint PRIMARY KEY);
+	`)
+	t.Cleanup(func() {
+		resetTestDatabase()
+		mustPgExec(testDatabaseName, "DROP ROLE IF EXISTS test_before_apply_role;")
+	})
+	tu.WriteFile("schema.sql", tu.StripHeredoc(`
+		CREATE TABLE tags (id bigint PRIMARY KEY);
+		CREATE TABLE users (id bigint PRIMARY KEY, email text);
+		`,
+	))
+
+	beforeApply := "SET ROLE test_before_apply_role;"
+	out, err := tu.Execute("./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--before-apply", beforeApply)...)
+	assert.Error(t, err)
+	printed, logged, _ := strings.Cut(out, "ROLLBACK;\n")
+	assert.Equal(t, applyPrefix+tu.StripHeredoc(`
+		BEGIN;
+		SET ROLE test_before_apply_role;
+		CREATE TABLE tags (id bigint PRIMARY KEY);
+		ALTER TABLE "public"."users" ADD COLUMN "email" text;
+		`,
+	), printed)
+	assert.Contains(t, logged, "must be owner of table users")
+}
+
 func TestPsqldefConfigIncludesTargetTables(t *testing.T) {
 	resetTestDatabase()
 
@@ -1443,6 +1507,54 @@ func TestPsqldefConfigIncludesSkipTables(t *testing.T) {
 
 	apply := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--config", "config.yml")...)
 	assert.Equal(t, nothingModified, apply)
+}
+
+func TestPsqldefSkipTablesAlsoSkipsExportedStatisticsTarget(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+        CREATE TABLE users (id bigint PRIMARY KEY);
+        CREATE TABLE users_10 (id bigint PRIMARY KEY, name text);
+        ALTER TABLE users_10 ALTER COLUMN name SET STATISTICS 1000;
+    `)
+
+	tu.WriteFile("schema.sql", `
+        CREATE TABLE users (id bigint PRIMARY KEY);
+    `)
+
+	tu.WriteFile("config.yml", "skip_tables: |\n  public\\.users_10\n")
+
+	apply := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--config", "config.yml")...)
+	assert.Equal(t, nothingModified, apply)
+}
+
+func TestPsqldefStatisticsTargetIsNotSetOnPartitions(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+        CREATE TABLE logs (id bigint NOT NULL, message text) PARTITION BY RANGE (id);
+        CREATE TABLE logs_1 PARTITION OF logs FOR VALUES FROM (0) TO (100);
+        ALTER TABLE logs_1 ALTER COLUMN message SET STATISTICS 500;
+    `)
+
+	tu.WriteFile("schema.sql", `
+        CREATE TABLE logs (id bigint NOT NULL, message text) PARTITION BY RANGE (id);
+        CREATE TABLE logs_1 PARTITION OF logs FOR VALUES FROM (0) TO (100);
+        ALTER TABLE logs ALTER COLUMN message SET STATISTICS 1000;
+    `)
+
+	tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...)
+
+	targets, err := pgQuery(testDatabaseName, `
+		SELECT attrelid::regclass, attstattarget
+		FROM pg_attribute
+		WHERE attrelid IN ('logs'::regclass, 'logs_1'::regclass)
+		AND attname = 'message'
+		ORDER BY attrelid::regclass::text`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Equal(t, "logs\t1000\nlogs_1\t500\n", targets)
 }
 
 func TestPsqldefSkipTablesAlsoSkipsExportedOwner(t *testing.T) {

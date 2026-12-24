@@ -468,3 +468,19 @@ ForeignKeyDependenciesPrimaryKeyChangeMixedCase:
     ALTER TABLE [dbo].[Items] ADD CONSTRAINT [Items_PKey] PRIMARY KEY NONCLUSTERED ([item_id]);
     ALTER TABLE [dbo].[item_prices] ADD CONSTRAINT [Prices_Item_FK] FOREIGN KEY ([item_id]) REFERENCES [dbo].[items] ([item_id]);
     ALTER TABLE [dbo].[item_prices] DROP COLUMN [supplier_id];
+ForeignKeyReferencesTableInNonDefaultSchema:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE FOO.customers (
+      id int PRIMARY KEY
+    );
+    CREATE TABLE FOO.orders (
+      id int PRIMARY KEY,
+      customer_id int,
+      CONSTRAINT fk_orders_customer FOREIGN KEY (customer_id) REFERENCES FOO.customers (id)
+    );
+    CREATE TABLE dbo.invoices (
+      id int PRIMARY KEY,
+      customer_id int,
+      CONSTRAINT fk_invoices_customer FOREIGN KEY (customer_id) REFERENCES FOO.customers (id)
+    );

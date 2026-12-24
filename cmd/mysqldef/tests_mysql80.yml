@@ -72,6 +72,31 @@ UUIDToBin:
       PRIMARY KEY (id)
     );
   min_version: '8.0'
+CreateTableWithNowPrecisionDefault:
+  flavor: "!mariadb"
+  desired: |
+    CREATE TABLE users (
+      created_at datetime(6) NOT NULL DEFAULT (now(6)),
+      updated_at datetime(6) NOT NULL DEFAULT (now(6)) ON UPDATE CURRENT_TIMESTAMP(6)
+    );
+  min_version: '8.0.13'
+  legacy_ignore_quotes: false
+ChangeColumnNowPrecisionDefault:
+  flavor: "!mariadb"
+  current: |
+    CREATE TABLE users (
+      created_at datetime(6) NOT NULL DEFAULT (now(6))
+    );
+  desired: |
+    CREATE TABLE users (
+      created_at datetime(6) NOT NULL DEFAULT (now(3))
+    );
+  up: |
+    ALTER TABLE users CHANGE COLUMN `created_at` created_at datetime(6) NOT NULL DEFAULT(now(3));
+  down: |
+    ALTER TABLE users CHANGE COLUMN `created_at` created_at datetime(6) NOT NULL DEFAULT(now(6));
+  min_version: '8.0.13'
+  legacy_ignore_quotes: false
 MysqlViewUsingWindowFuncOnlyOver:
   flavor: "!mariadb"
   current: |
