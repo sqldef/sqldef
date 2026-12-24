@@ -9,10 +9,12 @@ import (
 	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/sqldef/sqldef/v3"
 	"github.com/sqldef/sqldef/v3/database"
@@ -439,6 +441,12 @@ func TestParseOptionsKeepsLegacyIgnoreQuotesOfAnEarlierConfig(t *testing.T) {
 
 	_, options = parseOptions([]string{"testdb", "--export", "--config-inline", "legacy_ignore_quotes: false", "--config-inline", "legacy_ignore_quotes: true"})
 	assert.True(t, options.Config.LegacyIgnoreQuotes)
+
+	config := filepath.Join(t.TempDir(), "config.yml")
+	require.NoError(t, os.WriteFile(config, []byte("enable_drop: true\n"), 0o600))
+	_, options = parseOptions([]string{"testdb", "--export", "--config-inline", "legacy_ignore_quotes: false", "--config", config})
+	assert.False(t, options.Config.LegacyIgnoreQuotes)
+	assert.True(t, options.Config.EnableDrop)
 }
 
 func TestMain(m *testing.M) {
