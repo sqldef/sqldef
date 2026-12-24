@@ -941,6 +941,65 @@ ExtractAndDatePartDifferInCommonTableExpressionFromPostgres14:
   down: |
     DROP VIEW public.v;
     CREATE VIEW v AS WITH q AS (SELECT date_part('year', created_at) AS y FROM events) SELECT q.y FROM q;
+ExtractAndDatePartExchangedInSubquery:
+  min_version: "14"
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      id int,
+      created_at timestamp
+    );
+    CREATE VIEW v AS SELECT s.a, s.b FROM (SELECT date_part('year', created_at) AS a, EXTRACT(month FROM created_at) AS b FROM events) s;
+  desired: |
+    CREATE TABLE events (
+      id int,
+      created_at timestamp
+    );
+    CREATE VIEW v AS SELECT s.a, s.b FROM (SELECT EXTRACT(year FROM created_at) AS a, date_part('month', created_at) AS b FROM events) s;
+  up: |
+    DROP VIEW public.v;
+    CREATE VIEW v AS SELECT s.a, s.b FROM (SELECT EXTRACT(year FROM created_at) AS a, date_part('month', created_at) AS b FROM events) s;
+  down: |
+    DROP VIEW public.v;
+    CREATE VIEW v AS SELECT s.a, s.b FROM (SELECT date_part('year', created_at) AS a, EXTRACT(month FROM created_at) AS b FROM events) s;
+ExtractAndDatePartDifferInSubqueryConditionUsesReplace:
+  min_version: "14"
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      id int,
+      created_at timestamp
+    );
+    CREATE VIEW v AS SELECT s.id FROM (SELECT id FROM events WHERE date_part('year', created_at) = 2020) s;
+  desired: |
+    CREATE TABLE events (
+      id int,
+      created_at timestamp
+    );
+    CREATE VIEW v AS SELECT s.id FROM (SELECT id FROM events WHERE EXTRACT(year FROM created_at) = 2020) s;
+  up: |
+    CREATE OR REPLACE VIEW v AS SELECT s.id FROM (SELECT id FROM events WHERE EXTRACT(year FROM created_at) = 2020) s;
+  down: |
+    CREATE OR REPLACE VIEW v AS SELECT s.id FROM (SELECT id FROM events WHERE date_part('year', created_at) = 2020) s;
+CastExtractAndDatePartDifferInSubqueryUsesReplace:
+  min_version: "14"
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      id int,
+      created_at timestamp
+    );
+    CREATE VIEW v AS SELECT s.y FROM (SELECT date_part('year', created_at)::int AS y FROM events) s;
+  desired: |
+    CREATE TABLE events (
+      id int,
+      created_at timestamp
+    );
+    CREATE VIEW v AS SELECT s.y FROM (SELECT EXTRACT(year FROM created_at)::int AS y FROM events) s;
+  up: |
+    CREATE OR REPLACE VIEW v AS SELECT s.y FROM (SELECT EXTRACT(year FROM created_at)::int AS y FROM events) s;
+  down: |
+    CREATE OR REPLACE VIEW v AS SELECT s.y FROM (SELECT date_part('year', created_at)::int AS y FROM events) s;
 ViewWithQuotedExtractFieldIsIdempotent:
   legacy_ignore_quotes: false
   desired: |
