@@ -285,3 +285,68 @@ RenameAndWidenSerial:
   down: |
     ALTER TABLE public.a ADD COLUMN id serial NOT NULL;
     ALTER TABLE public.a DROP COLUMN a_id;
+
+TableDefaultingToSequenceOfLaterSerial:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE archive (id bigint NOT NULL DEFAULT nextval('orders_id_seq'::regclass));
+    CREATE TABLE orders (id bigserial NOT NULL);
+  up: |
+    CREATE TABLE orders (id bigserial NOT NULL);
+    CREATE TABLE archive (id bigint NOT NULL DEFAULT nextval('orders_id_seq'::regclass));
+  down: |
+    DROP TABLE public.archive;
+    DROP TABLE public.orders;
+
+SequenceTypeAlias:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE SEQUENCE a AS integer;
+    CREATE SEQUENCE b AS bigint;
+  desired: |
+    CREATE SEQUENCE a AS int;
+    CREATE SEQUENCE b AS int8;
+  up: ""
+  down: ""
+
+DroppedSequenceTakesItsPrivileges:
+  legacy_ignore_quotes: false
+  manage:
+    sequence:
+      - drop: true
+    privilege:
+      - target: readonly_user
+        drop: true
+  current: |
+    CREATE SEQUENCE app_seq;
+    GRANT USAGE ON SEQUENCE app_seq TO readonly_user;
+  desired: ""
+  up: |
+    DROP SEQUENCE public.app_seq;
+  down: |
+    CREATE SEQUENCE app_seq;
+    GRANT USAGE ON SEQUENCE public.app_seq TO "readonly_user";
+
+LateBoundNextvalKeepsItsSequence:
+  legacy_ignore_quotes: false
+  manage:
+    sequence:
+      - drop: true
+  current: |
+    CREATE SEQUENCE app_seq;
+    CREATE TABLE a (id bigint DEFAULT nextval(('app_seq'::text)::regclass));
+  desired: |
+    CREATE TABLE a (id bigint DEFAULT nextval(('app_seq'::text)::regclass));
+  up: ""
+  down: ""
+
+SerialBecomesNullableNextval:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE a (id bigserial NOT NULL);
+  desired: |
+    CREATE SEQUENCE a_id_seq;
+    CREATE TABLE a (id bigint DEFAULT nextval('a_id_seq'));
+  up: |
+    ALTER TABLE public.a ALTER COLUMN id DROP NOT NULL;
+  down: ""

@@ -529,13 +529,13 @@ type Sequence struct {
 	Name        string
 	IfNotExists bool
 	Type        string
-	IncrementBy *int
-	MinValue    *int
+	IncrementBy *int64
+	MinValue    *int64
 	NoMinValue  bool
-	MaxValue    *int
+	MaxValue    *int64
 	NoMaxValue  bool
-	StartWith   *int
-	Cache       *int
+	StartWith   *int64
+	Cache       *int64
 	Cycle       bool
 	NoCycle     bool
 	OwnedBy     string

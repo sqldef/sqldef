@@ -636,6 +636,8 @@ A rule's `target` is a regexp anchored with `^...$` and matched against the sequ
 
 Without `manage.sequence`, psqldef creates and alters the sequences the schema declares and leaves every other sequence alone, even with `--enable-drop`.
 
+The options of a sequence that a `serial` column owns are not compared. Declaring them with `CREATE SEQUENCE` for such a sequence logs a warning and changes nothing.
+
 A column declared as `serial` accepts whichever sequence it already draws from, so a schema that says `bigserial` for a column with a renamed or shared sequence has nothing to change. When such a column gets a wider type, its sequence is widened too; a narrower type leaves the sequence as it is, because another column may use it.
 
 The options of a sequence that already exists are brought in line with the declaration through a single `ALTER SEQUENCE`, since PostgreSQL takes them all in one statement. Only the options a declaration states are compared: `CREATE SEQUENCE s;` against a sequence someone gave a `MAXVALUE` to says nothing about that `MAXVALUE`, so it is left as it is. A schema file produced by `--export` states them all.

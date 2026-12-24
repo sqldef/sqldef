@@ -293,9 +293,39 @@ func SortTablesByDependencies(ddls []DDL, defaultSchema string, mode GeneratorMo
 		dependencies[key] = deps
 	}
 
+	// A serial column creates its sequence with its table, so a table whose DEFAULT names that
+	// sequence comes after it.
+	serialSequences := make(map[string]string)
+	if mode == GeneratorModePostgres {
+		fold := func(ident Ident) string {
+			if ident.Quoted {
+				return ident.Name
+			}
+			return parser.FoldASCII(ident.Name)
+		}
+		for i, ct := range createTables {
+			for _, col := range ct.table.columns {
+				if isPostgresSerialType(col.typeName) {
+					name := Ident{Name: SerialSequenceName(fold(ct.table.name.Name), fold(col.name)), Quoted: true}
+					serialSequences[normalize(QualifiedName{Schema: ct.table.name.Schema, Name: name})] = tableKeys[i]
+				}
+			}
+		}
+	}
+
 	for i, ct := range createTables {
 		key := tableKeys[i]
 		deps := dependencies[key]
+
+		if len(serialSequences) > 0 {
+			for _, col := range getSortedColumns(ct.table.columns) {
+				if sequence, ok := nextvalSequence(col.defaultDef); ok {
+					if owner, ok := serialSequences[normalize(parseRegclass(sequence))]; ok && owner != key {
+						deps = append(deps, owner)
+					}
+				}
+			}
+		}
 
 		for _, fk := range ct.table.foreignKeys {
 			if qualifiedNamesEqual(ct.table.name, fk.referenceTableName, defaultSchema, mode, legacyIgnoreQuotes, mysqlLowerCaseTableNames) {

@@ -856,7 +856,15 @@ func (d *PostgresDatabase) sequences() ([]string, error) {
 		      JOIN pg_attribute a ON a.attrelid = dep.refobjid AND a.attnum = dep.refobjsubid
 		     WHERE dep.classid = 'pg_class'::regclass
 		       AND dep.refclassid = 'pg_class'::regclass
-		       AND dep.deptype IN ('a', 'i')
+		       AND (dep.deptype = 'i' OR dep.deptype = 'a' AND EXISTS (
+		         SELECT 1 FROM pg_depend used
+		           JOIN pg_attrdef def ON def.oid = used.objid
+		          WHERE used.classid = 'pg_attrdef'::regclass
+		            AND used.refclassid = 'pg_class'::regclass
+		            AND used.refobjid = dep.objid
+		            AND def.adrelid = dep.refobjid
+		            AND def.adnum = dep.refobjsubid
+		       ))
 		  ) owner ON owner.sequence_oid = c.oid
 		 WHERE c.relkind = 'S'
 		   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
@@ -1728,9 +1736,9 @@ func (d *PostgresDatabase) getColumnsForTables(tableNames []string) (map[string]
 	    CASE WHEN cn.nspname = 'pg_catalog' THEN quote_ident(co.collname)
 	    ELSE quote_ident(cn.nspname) || '.' || quote_ident(co.collname) END
 	  END,
-	  -- owned_sequence_name: the name of the sequence this column owns (serial: 'a',
-	  -- IDENTITY: 'i'), or NULL when it owns none. A column defaulting to a sequence it
-	  -- does not own is NOT a serial column.
+	  -- owned_sequence_name: the name of the sequence this column both owns and defaults to,
+	  -- or NULL. A column may own other sequences, and defaulting to one it does not own
+	  -- does not make it a serial column.
 	  -- The pg_class join keeps this to sequences on purpose: an index on the column
 	  -- carries an auto dependency on it as well, and would otherwise pass for one.
 	  (
@@ -1740,7 +1748,16 @@ func (d *PostgresDatabase) getColumnsForTables(tableNames []string) (map[string]
 	       AND dep.refclassid = 'pg_class'::regclass
 	       AND dep.refobjid = c.oid
 	       AND dep.refobjsubid = f.attnum
-	       AND dep.deptype IN ('a', 'i')
+	       AND dep.deptype = 'a'
+	       AND EXISTS (
+	         SELECT 1 FROM pg_depend used
+	         WHERE used.classid = 'pg_attrdef'::regclass
+	           AND used.objid = d.oid
+	           AND used.refclassid = 'pg_class'::regclass
+	           AND used.refobjid = seq.oid
+	       )
+	     ORDER BY seq.relname
+	     LIMIT 1
 	  ),
 	  -- The table name on its own, which is what a serial column's sequence is named after
 	  c.relname

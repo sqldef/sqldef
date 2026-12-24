@@ -988,6 +988,14 @@ func parseIdentitySequence(opt *parser.IdentityOpt) *Sequence {
 	return parseSequenceOptions(opt.Sequence)
 }
 
+func parseSequenceValue(val *parser.SQLVal) *int64 {
+	value, err := strconv.ParseInt(val.Val, 10, 64)
+	if err != nil {
+		panic(fmt.Errorf("failed to convert %s to int: %w", val.Val, err))
+	}
+	return &value
+}
+
 // parseSequenceOptions converts the sequence options that CREATE SEQUENCE and an identity
 // column's IDENTITY (...) clause have in common. Name is left unset on purpose: only
 // CREATE SEQUENCE names a sequence, and CreateSequence carries that name.
@@ -1001,19 +1009,19 @@ func parseSequenceOptions(seqDef *parser.Sequence) *Sequence {
 		OwnedBy:     seqDef.OwnedBy,
 	}
 	if seqDef.IncrementBy != nil {
-		seq.IncrementBy = &parseValue(seqDef.IncrementBy).intVal
+		seq.IncrementBy = parseSequenceValue(seqDef.IncrementBy)
 	}
 	if seqDef.MinValue != nil {
-		seq.MinValue = &parseValue(seqDef.MinValue).intVal
+		seq.MinValue = parseSequenceValue(seqDef.MinValue)
 	}
 	if seqDef.MaxValue != nil {
-		seq.MaxValue = &parseValue(seqDef.MaxValue).intVal
+		seq.MaxValue = parseSequenceValue(seqDef.MaxValue)
 	}
 	if seqDef.StartWith != nil {
-		seq.StartWith = &parseValue(seqDef.StartWith).intVal
+		seq.StartWith = parseSequenceValue(seqDef.StartWith)
 	}
 	if seqDef.Cache != nil {
-		seq.Cache = &parseValue(seqDef.Cache).intVal
+		seq.Cache = parseSequenceValue(seqDef.Cache)
 	}
 	if seqDef.NoMinValue != nil {
 		seq.NoMinValue = true

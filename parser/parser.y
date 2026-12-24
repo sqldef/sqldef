@@ -1740,6 +1740,9 @@ create_statement:
 /* For PostgreSQL */
 | CREATE SEQUENCE object_name sequence_opt
   {
+    if yylex.(*Tokenizer).mode != ParserModePostgres {
+      return abortParse(yylex, "CREATE SEQUENCE is supported only by PostgreSQL")
+    }
     $4.Name = $3
     $$ = &DDL{
       Action: CreateSequence,
@@ -1748,6 +1751,9 @@ create_statement:
   }
 | CREATE SEQUENCE IF NOT EXISTS object_name sequence_opt
   {
+    if yylex.(*Tokenizer).mode != ParserModePostgres {
+      return abortParse(yylex, "CREATE SEQUENCE is supported only by PostgreSQL")
+    }
     $7.Name = $6
     $7.IfNotExists = true
     $$ = &DDL{

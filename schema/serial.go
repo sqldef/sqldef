@@ -63,8 +63,14 @@ func nextvalSequence(def *DefaultDefinition) (string, bool) {
 		return "", false
 	}
 	expr := arg.Expr
-	if cast, ok := expr.(*parser.CastExpr); ok {
-		expr = cast.Expr
+	for {
+		if cast, ok := expr.(*parser.CastExpr); ok {
+			expr = cast.Expr
+		} else if paren, ok := expr.(*parser.ParenExpr); ok {
+			expr = paren.Expr
+		} else {
+			break
+		}
 	}
 	val, ok := expr.(*parser.SQLVal)
 	if !ok || val.Type != parser.StrVal {
@@ -139,10 +145,20 @@ func (g *Generator) alignSerial(table QualifiedName, current, desired Column) (_
 		}
 	} else if isPostgresSerialType(current.typeName) {
 		if serial, sequence, ok := g.asSerial(desired); ok && g.isSerialSequence(parseRegclass(sequence), table, desired.name) {
-			return current, serial, ""
+			// serial implies NOT NULL when it is not written, but the export writes it, and an
+			// integer type does not imply it.
+			return withExplicitNotNull(current), withExplicitNotNull(serial), ""
 		}
 	}
 	return current, desired, ""
+}
+
+func withExplicitNotNull(column Column) Column {
+	if column.notNull == nil {
+		nullable := false
+		column.notNull = &nullable
+	}
+	return column
 }
 
 // isSerialSequence reports whether sequence is the one a serial column creates.
@@ -186,21 +202,51 @@ func (g *Generator) appendSerialTypeChange(ddls []statement, currentTable *Table
 
 // sequenceUser is a column of the current schema that draws from a sequence serial did not name.
 type sequenceUser struct {
-	table, column Ident
-	schema        Ident
-	sequence      QualifiedName
+	table    QualifiedName
+	column   Ident
+	sequence QualifiedName
+	managed  bool // false when target_tables or skip_tables leaves the table out
 }
 
-func (g *Generator) collectSequenceUsers() []sequenceUser {
+func collectSequenceUsers(ddls []DDL) []sequenceUser {
 	var users []sequenceUser
-	for _, table := range g.currentTables {
-		for _, column := range getSortedColumns(table.columns) {
+	for _, ddl := range ddls {
+		create, ok := ddl.(*CreateTable)
+		if !ok {
+			continue
+		}
+		for _, column := range getSortedColumns(create.table.columns) {
 			if sequence, ok := nextvalSequence(column.defaultDef); ok {
-				users = append(users, sequenceUser{table: table.name.Name, column: column.name, schema: table.name.Schema, sequence: parseRegclass(sequence)})
+				users = append(users, sequenceUser{table: create.table.name, column: column.name, sequence: parseRegclass(sequence)})
 			}
 		}
 	}
 	return users
+}
+
+// sequenceUsersFirst moves the tables that draw from the sequence of another table's serial column
+// ahead of the rest, because PostgreSQL refuses to drop that other table before them.
+func (g *Generator) sequenceUsersFirst(tables []*Table) []*Table {
+	usesSerialSequence := func(table *Table) bool {
+		return slices.ContainsFunc(g.sequenceUsers, func(user sequenceUser) bool {
+			return g.qualifiedNamesEqual(user.table, table.name) && g.findSerialSequence(user.sequence)
+		})
+	}
+	var users, others []*Table
+	for _, table := range tables {
+		if usesSerialSequence(table) {
+			users = append(users, table)
+		} else {
+			others = append(others, table)
+		}
+	}
+	return append(users, others...)
+}
+
+func (g *Generator) isPrivilegeOnDroppedSequence(priv *GrantPrivilege) bool {
+	return priv.objectType == "SEQUENCE" && slices.ContainsFunc(g.droppedSequences, func(name QualifiedName) bool {
+		return g.qualifiedNamesEqual(priv.tableName, name)
+	})
 }
 
 // dropSequence returns the DROP of a sequence the desired schema does not declare, or nil while a
@@ -210,6 +256,9 @@ func (g *Generator) dropSequence(sequence QualifiedName) statement {
 	for _, user := range g.sequenceUsers {
 		if !g.qualifiedNamesEqual(user.sequence, sequence) {
 			continue
+		}
+		if !user.managed {
+			return nil
 		}
 		column := g.findDesiredSequenceUser(user)
 		if column == nil {
@@ -231,11 +280,10 @@ func (g *Generator) dropSequence(sequence QualifiedName) statement {
 }
 
 func (g *Generator) findDesiredSequenceUser(user sequenceUser) *Column {
-	name := QualifiedName{Schema: user.schema, Name: user.table}
-	table := g.findTableByName(g.desiredTables, name)
+	table := g.findTableByName(g.desiredTables, user.table)
 	if table == nil {
 		for _, desired := range g.desiredTables {
-			if !desired.renamedFrom.IsEmpty() && g.qualifiedNamesEqual(g.normalizeOldObjectName(desired.renamedFrom, desired.name), name) {
+			if !desired.renamedFrom.IsEmpty() && g.qualifiedNamesEqual(g.normalizeOldObjectName(desired.renamedFrom, desired.name), user.table) {
 				table = desired
 				break
 			}

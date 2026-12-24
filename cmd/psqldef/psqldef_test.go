@@ -2920,3 +2920,41 @@ func TestPsqldefExportLeavesOutSequenceOfExtension(t *testing.T) {
 
 	assert.NotContains(t, tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export")...), "ext_seq")
 }
+
+func TestPsqldefColumnOwningAnotherSequence(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+		CREATE TABLE a (id bigserial NOT NULL);
+		CREATE SEQUENCE a_other_seq OWNED BY a.id;
+		CREATE TABLE b (id bigserial NOT NULL);
+		CREATE SEQUENCE shared_seq;
+		ALTER TABLE b ALTER COLUMN id SET DEFAULT nextval('shared_seq');
+	`)
+
+	export := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export")...)
+	assert.Contains(t, export, `"id" bigserial NOT NULL`)
+	assert.Contains(t, export, `"id" bigint NOT NULL DEFAULT nextval('shared_seq'::regclass)`)
+	assert.Contains(t, export, `CREATE SEQUENCE "public"."a_other_seq"`)
+	assert.Contains(t, export, `CREATE SEQUENCE "public"."b_id_seq"`)
+
+	tu.WriteFile("schema.sql", export)
+	assert.Equal(t, nothingModified, tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...))
+
+	resetTestDatabase()
+	tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...)
+	assert.Equal(t, export, tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export")...))
+}
+
+func TestPsqldefKeepsSequenceOfSkippedTable(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+		CREATE SEQUENCE shared_seq;
+		CREATE TABLE legacy (id bigint NOT NULL DEFAULT nextval('shared_seq'));
+	`)
+
+	tu.WriteFile("schema.sql", "")
+	config := "skip_tables: public.legacy\nenable_drop: true\nmanage: {sequence: [{drop: true}]}"
+	assert.Equal(t, nothingModified, tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--config-inline", config)...))
+}

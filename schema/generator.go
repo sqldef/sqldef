@@ -127,6 +127,7 @@ type Generator struct {
 	desiredSequences []*CreateSequence
 	currentSequences []*CreateSequence
 	sequenceUsers    []sequenceUser
+	droppedSequences []QualifiedName
 
 	desiredPartitionOfs []*CreatePartitionOf
 	currentPartitionOfs []*CreatePartitionOf
@@ -207,6 +208,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	if err != nil {
 		return nil, err
 	}
+	sequenceUsers := collectSequenceUsers(currentDDLs)
 	currentDDLs = FilterObjects(currentDDLs, config, mode, defaultSchema)
 	currentDDLs = FilterPrivileges(currentDDLs, config)
 	currentDDLs = FilterExtensions(currentDDLs, config)
@@ -279,8 +281,9 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	}
 	// Build index-to-table mapping before any tables are dropped
 	generator.buildIndexToTableMap()
-	if mode == GeneratorModePostgres {
-		generator.sequenceUsers = generator.collectSequenceUsers()
+	for _, user := range sequenceUsers {
+		user.managed = generator.findTableByName(generator.currentTables, user.table) != nil
+		generator.sequenceUsers = append(generator.sequenceUsers, user)
 	}
 	return generator.generateDDLs(desiredDDLs)
 }
@@ -849,6 +852,9 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 			}
 			if drop := g.dropSequence(currentSequence.name); drop != nil {
 				ddls = append(ddls, drop)
+				if !heldBack(g.config, drop) {
+					g.droppedSequences = append(g.droppedSequences, currentSequence.name)
+				}
 			}
 		}
 	}
@@ -955,7 +961,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 
 	if g.mode == GeneratorModePostgres {
 		for _, currentPriv := range g.currentPrivileges {
-			if g.isPrivilegeOnDroppedTable(currentPriv) {
+			if g.isPrivilegeOnDroppedTable(currentPriv) || g.isPrivilegeOnDroppedSequence(currentPriv) {
 				continue
 			}
 			// Check each grantee individually for orphaned privileges
@@ -3462,7 +3468,11 @@ func (g *Generator) generateDDLsForCreateSequence(desired *CreateSequence) ([]st
 		if options := sequenceOptionChanges(currentSequence.options, desired.options); len(options) > 0 {
 			ddls = append(ddls, alterSequenceOptionsStatement{d: g.dialect, sequence: desired.name, options: options})
 		}
-	} else if !g.findSerialSequence(desired.name) {
+	} else if g.findSerialSequence(desired.name) {
+		if options := sequenceOptionChanges(&Sequence{}, desired.options); len(options) > 0 {
+			slog.Warn("the options of a sequence that a serial column owns are not compared", "sequence", desired.name.RawString(), "options", strings.Join(options, " "))
+		}
+	} else {
 		ddls = append(ddls, inputStatement{statement: desired.statement})
 	}
 	if g.findSequenceByName(g.desiredSequences, desired.name) == nil {
@@ -3486,7 +3496,7 @@ func sequenceOptionChanges(current, desired *Sequence) []string {
 	}
 	var options []string
 
-	if desired.Type != "" && !strings.EqualFold(desired.Type, current.Type) {
+	if desired.Type != "" && normalizeTypeName(desired.Type, GeneratorModePostgres) != normalizeTypeName(current.Type, GeneratorModePostgres) {
 		options = append(options, "AS "+desired.Type)
 	}
 	if desired.StartWith != nil && (current.StartWith == nil || *desired.StartWith != *current.StartWith) {
@@ -8399,22 +8409,22 @@ func FilterSequences(ddls []DDL, config database.GeneratorConfig, defaultSchema 
 // its increment: counting up it starts at 1 and stops at the type's maximum, counting down
 // it starts at -1 and stops at the type's minimum.
 // https://www.postgresql.org/docs/current/sql-createsequence.html
-func sequenceDefaultBounds(current, desired *Sequence) (int, int) {
+func sequenceDefaultBounds(current, desired *Sequence) (int64, int64) {
 	typ := current.Type
 	if desired.Type != "" {
 		typ = desired.Type
 	}
-	var low, high int
-	switch strings.ToLower(typ) {
-	case "smallint", "int2":
+	var low, high int64
+	switch normalizeTypeName(typ, GeneratorModePostgres) {
+	case "smallint":
 		low, high = math.MinInt16, math.MaxInt16
-	case "integer", "int", "int4":
+	case "integer":
 		low, high = math.MinInt32, math.MaxInt32
 	default: // bigint, and whatever else PostgreSQL would have rejected
 		low, high = math.MinInt64, math.MaxInt64
 	}
 
-	increment := 1
+	increment := int64(1)
 	if current.IncrementBy != nil {
 		increment = *current.IncrementBy
 	}
@@ -8572,7 +8582,7 @@ func (g *Generator) generateDropTableDDLsWithDependencies(tablesToDrop []*Table)
 		}
 	}
 
-	for _, table := range sortedTablesToDrop {
+	for _, table := range g.sequenceUsersFirst(sortedTablesToDrop) {
 		ddls = append(ddls, dropObjectStatement{d: g.dialect, kind: "TABLE", name: table.name})
 	}
 	return ddls
