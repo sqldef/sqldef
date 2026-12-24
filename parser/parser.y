@@ -8200,11 +8200,15 @@ function_call_conflict:
 extract_field:
   sql_id
   {
-    $$ = $1.Name
+    if $1.Quoted {
+      $$ = $1.Name
+    } else {
+      $$ = strings.ToLower($1.Name)
+    }
   }
 | YEAR
   {
-    $$ = $1
+    $$ = strings.ToLower($1)
   }
 
 // YEAR is a reserved token; other units (day/hour/...) already lex as ID. Mirrors extract_field.

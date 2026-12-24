@@ -1113,6 +1113,9 @@ func normalizeExpr(expr parser.Expr, mode GeneratorMode) parser.Expr {
 		return &parser.Subquery{
 			Select: normalizeViewDefinition(e.Select, mode, nil),
 		}
+	case *parser.ExtractExpr:
+		// Only the comparison for PostgreSQL puts back the parentheses that normalization drops
+		return &parser.ExtractExpr{Field: e.Field, Source: canonicalParens(normalizeExpr(e.Source, mode))}
 	case *parser.ExistsExpr:
 		return &parser.ExistsExpr{Subquery: normalizeExpr(e.Subquery, mode).(*parser.Subquery)}
 	case *parser.ConvertExpr:
@@ -1886,6 +1889,8 @@ func figureColname(expr parser.Expr) (Ident, int) {
 	case *parser.AtTimeZoneExpr:
 		// timezone(zone, ts) is normalized into AT TIME ZONE, and PostgreSQL names both forms timezone
 		return parser.NewIdent("timezone", false), colnameStrong
+	case *parser.ExtractExpr:
+		return parser.NewIdent("extract", false), colnameStrong
 	case *parser.ArrayConstructor:
 		return parser.NewIdent("array", false), colnameStrong
 	case *parser.ExistsExpr:

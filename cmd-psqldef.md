@@ -172,6 +172,7 @@ In offline mode:
 - The tool compares two SQL files (current vs desired)
 - DDL statements are generated to show what would change
 - Changes are **always** shown in dry-run mode (not applied to any database)
+- The version of the server is unknown. PostgreSQL 13 and earlier store `EXTRACT(year FROM t)` in a view as `date_part('year', t)`, and `--export` writes that, so comparing such an export with a schema file that says `EXTRACT` shows a difference that a live comparison does not
 
 ### Basic Usage
 

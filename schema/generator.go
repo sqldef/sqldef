@@ -2534,11 +2534,85 @@ func (g *Generator) shouldDropAndCreateView(currentView *View, desiredView *View
 			return true
 		}
 
+		if swapsExtractForDatePart(currentTyped, desiredTyped) {
+			return true
+		}
+
 		// If all existing columns are identical and only a new column is added, use REPLACE; otherwise, execute DROP and CREATE.
 		return !reflect.DeepEqual(currentNormalized, desiredNormalized[:len(currentNormalized)])
 	}
 
 	return false
+}
+
+// swapsExtractForDatePart reports whether a column of a subquery or a common table expression of a
+// view changes from EXTRACT to date_part or back. The types of the two differ, and so may those of
+// the columns that the view reads from there.
+func swapsExtractForDatePart(current, desired parser.SelectStatement) bool {
+	currentCalls, desiredCalls := datePartCallsByColumn(current), datePartCallsByColumn(desired)
+	for name, calls := range currentCalls {
+		if desired, ok := desiredCalls[name]; ok && !slices.Equal(calls, desired) {
+			return true
+		}
+	}
+	return false
+}
+
+// datePartCallsByColumn returns which of EXTRACT and date_part the columns of the subqueries and the
+// common table expressions of a view call, by column name. A cast hides the type of a call.
+func datePartCallsByColumn(definition parser.SelectStatement) map[string][]string {
+	calls := map[string][]string{}
+	var visitCalls func(v reflect.Value, name string)
+	visitCalls = func(v reflect.Value, name string) {
+		v = unwrapInterface(v)
+		if !v.IsValid() || v.Kind() == reflect.Pointer && v.IsNil() {
+			return
+		}
+		switch node := v.Interface().(type) {
+		case *parser.CastExpr, *parser.ConvertExpr:
+			return
+		case *parser.ExtractExpr:
+			calls[name] = append(calls[name], "extract")
+		case *parser.FuncExpr:
+			if strings.EqualFold(node.Name.Name, "date_part") {
+				calls[name] = append(calls[name], "date_part")
+			}
+		}
+		visitChildren(v, func(child reflect.Value) { visitCalls(child, name) })
+	}
+	var visitQueries func(v reflect.Value)
+	visitQueries = func(v reflect.Value) {
+		v = unwrapInterface(v)
+		if !v.IsValid() || v.Kind() == reflect.Pointer && v.IsNil() {
+			return
+		}
+		query, ok := v.Interface().(*parser.Select)
+		if !ok {
+			visitChildren(v, visitQueries)
+			return
+		}
+		for _, selectExpr := range query.SelectExprs {
+			aliased, ok := selectExpr.(*parser.AliasedExpr)
+			if !ok {
+				continue
+			}
+			name := aliased.As
+			if name.IsEmpty() {
+				name, _ = selectExprOutputName(aliased.Expr, GeneratorModePostgres)
+			}
+			key := strings.ToLower(name.Name)
+			// A column without calls is a key too
+			calls[key] = slices.Clone(calls[key])
+			visitCalls(reflect.ValueOf(aliased.Expr), key)
+		}
+		visitQueries(reflect.ValueOf(query.From))
+		visitQueries(reflect.ValueOf(query.With))
+	}
+	if query, ok := definition.(*parser.Select); ok {
+		visitQueries(reflect.ValueOf(query.From))
+		visitQueries(reflect.ValueOf(query.With))
+	}
+	return calls
 }
 
 // recreatedView is a view that the recreation of a view it depends on dropped. Its CREATE comes
