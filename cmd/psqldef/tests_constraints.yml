@@ -2698,6 +2698,96 @@ ChangeIncludeColumnsOfPrimaryKey:
     ALTER TABLE public.t DROP CONSTRAINT t_pk;
     ALTER TABLE public.t ADD CONSTRAINT t_pk PRIMARY KEY (a) INCLUDE (b);
 
+ClusteredPrimaryKeyIgnoresUndeclaredIncludeColumns:
+  legacy_ignore_quotes: false
+  config:
+    clustered_primary_key: true
+  current: |
+    CREATE TABLE t (
+      a bigint NOT NULL,
+      b text,
+      c text,
+      CONSTRAINT t_pkey PRIMARY KEY (a) INCLUDE (b, c)
+    );
+  desired: |
+    CREATE TABLE t (
+      a bigint NOT NULL,
+      b text,
+      c text,
+      CONSTRAINT t_pkey PRIMARY KEY (a)
+    );
+  up: ""
+  down: ""
+
+ClusteredPrimaryKeyIgnoresUndeclaredIncludeColumnsOfCompositeKey:
+  legacy_ignore_quotes: false
+  config:
+    clustered_primary_key: true
+  current: |
+    CREATE TABLE t (
+      a bigint NOT NULL,
+      b bigint NOT NULL,
+      c text,
+      PRIMARY KEY (a, b) INCLUDE (c)
+    );
+  desired: |
+    CREATE TABLE t (
+      a bigint NOT NULL,
+      b bigint NOT NULL,
+      c text,
+      PRIMARY KEY (a, b)
+    );
+  up: ""
+  down: ""
+
+ClusteredPrimaryKeyComparesDeclaredIncludeColumns:
+  legacy_ignore_quotes: false
+  config:
+    clustered_primary_key: true
+  current: |
+    CREATE TABLE t (
+      a bigint NOT NULL,
+      b text,
+      c text,
+      CONSTRAINT t_pk PRIMARY KEY (a) INCLUDE (b)
+    );
+  desired: |
+    CREATE TABLE t (
+      a bigint NOT NULL,
+      b text,
+      c text,
+      CONSTRAINT t_pk PRIMARY KEY (a) INCLUDE (c)
+    );
+  up: |
+    ALTER TABLE public.t DROP CONSTRAINT t_pk;
+    ALTER TABLE public.t ADD CONSTRAINT t_pk PRIMARY KEY (a) INCLUDE (c);
+  down: |
+    ALTER TABLE public.t DROP CONSTRAINT t_pk;
+    ALTER TABLE public.t ADD CONSTRAINT t_pk PRIMARY KEY (a) INCLUDE (b);
+
+DropIncludeColumnsOfCompositePrimaryKey:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (
+      a bigint NOT NULL,
+      b bigint NOT NULL,
+      c text,
+      PRIMARY KEY (a, b) INCLUDE (c)
+    );
+  desired: |
+    CREATE TABLE t (
+      a bigint NOT NULL,
+      b bigint NOT NULL,
+      c text,
+      PRIMARY KEY (a, b)
+    );
+  up: |
+    ALTER TABLE public.t DROP CONSTRAINT t_pkey;
+    ALTER TABLE public.t ADD PRIMARY KEY (a, b);
+  down: |
+    ALTER TABLE public.t DROP CONSTRAINT t_pkey;
+    ALTER TABLE public.t ADD PRIMARY KEY (a, b) INCLUDE (c);
+
 AddUnnamedPrimaryKeyConstraint:
   legacy_ignore_quotes: false
   current: |

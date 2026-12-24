@@ -65,6 +65,7 @@ type GeneratorConfig struct {
 	ManagedRoles            []string // Roles whose privileges are managed by sqldef (empty means no privileges are managed)
 	EnableDrop              bool     // Whether to enable DROP/REVOKE operations
 	CreateIndexConcurrently bool     // Whether to add CONCURRENTLY to CREATE INDEX statements
+	ClusteredPrimaryKey     bool     // Whether primary keys are clustered and implicitly include every other column (Aurora DSQL)
 	DisableDdlTransaction   bool     // Do not use a transaction for DDL statements
 	BulkAlter               bool     // Bundle multiple ALTER TABLE actions on the same table into a single statement (MySQL only)
 	LegacyIgnoreQuotes      bool     // true = ignore quotes (legacy), false = preserve quotes
@@ -567,6 +568,9 @@ func MergeGeneratorConfig(base, override GeneratorConfig) GeneratorConfig {
 	if override.CreateIndexConcurrently {
 		result.CreateIndexConcurrently = override.CreateIndexConcurrently
 	}
+	if override.ClusteredPrimaryKey {
+		result.ClusteredPrimaryKey = override.ClusteredPrimaryKey
+	}
 	if override.DisableDdlTransaction {
 		result.DisableDdlTransaction = override.DisableDdlTransaction
 	}
@@ -591,6 +595,7 @@ func parseGeneratorConfigFromBytes(buf []byte, defaults GeneratorConfig) Generat
 		ManagedRoles            []string                   `yaml:"managed_roles"`
 		EnableDrop              bool                       `yaml:"enable_drop"`
 		CreateIndexConcurrently bool                       `yaml:"create_index_concurrently"`
+		ClusteredPrimaryKey     bool                       `yaml:"clustered_primary_key"`
 		DisableDdlTransaction   bool                       `yaml:"disable_ddl_transaction"`
 		BulkAlter               bool                       `yaml:"bulk_alter"`
 		LegacyIgnoreQuotes      *bool                      `yaml:"legacy_ignore_quotes"`
@@ -665,6 +670,7 @@ func parseGeneratorConfigFromBytes(buf []byte, defaults GeneratorConfig) Generat
 		ManagedRoles:            config.ManagedRoles,
 		EnableDrop:              config.EnableDrop,
 		CreateIndexConcurrently: config.CreateIndexConcurrently,
+		ClusteredPrimaryKey:     config.ClusteredPrimaryKey,
 		DisableDdlTransaction:   config.DisableDdlTransaction,
 		BulkAlter:               config.BulkAlter,
 		LegacyIgnoreQuotes:      legacyIgnoreQuotes,

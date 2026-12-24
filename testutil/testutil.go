@@ -40,6 +40,7 @@ type TestCase struct {
 	Offline            bool     `yaml:"offline"`
 	Config             struct { // Optional config settings for the test
 		CreateIndexConcurrently bool `yaml:"create_index_concurrently"`
+		ClusteredPrimaryKey     bool `yaml:"clustered_primary_key"`
 		DisableDdlTransaction   bool `yaml:"disable_ddl_transaction"`
 		BulkAlter               bool `yaml:"bulk_alter"`
 	} `yaml:"config"`
@@ -226,6 +227,7 @@ func RunTest(t *testing.T, db database.Database, test TestCase, mode schema.Gene
 		ManageOwner:             test.ManageOwner,
 		EnableDrop:              *test.EnableDrop,
 		CreateIndexConcurrently: test.Config.CreateIndexConcurrently,
+		ClusteredPrimaryKey:     test.Config.ClusteredPrimaryKey,
 		DisableDdlTransaction:   test.Config.DisableDdlTransaction,
 		BulkAlter:               test.Config.BulkAlter,
 		LegacyIgnoreQuotes:      legacyIgnoreQuotes,
