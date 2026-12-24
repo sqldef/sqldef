@@ -457,6 +457,13 @@ func (tc *typeContext) resolveNode(expr parser.Expr, scope columnScope) (parser.
 		return &parser.UnaryExpr{Operator: e.Operator, Expr: args[0]}, rt
 	case *parser.FuncExpr:
 		return tc.resolveFunc(e, scope)
+	case *parser.ExtractExpr:
+		resolved, t := tc.resolveFunc(&parser.FuncExpr{Name: parser.NewIdent("extract", false), Exprs: parser.SelectExprs{
+			&parser.AliasedExpr{Expr: parser.NewStrVal(e.Field)},
+			&parser.AliasedExpr{Expr: e.Source},
+		}}, scope)
+		source := resolved.(*parser.FuncExpr).Exprs[1].(*parser.AliasedExpr).Expr
+		return &parser.ExtractExpr{Field: e.Field, Source: source}, t
 	case *parser.Subquery:
 		return tc.resolveSubquery(e, scope)
 	case *parser.ExistsExpr:
@@ -870,11 +877,7 @@ func (g *Generator) exprForms(expr parser.Expr) typedForms[parser.Expr] {
 // typedViews returns the definitions of two views with the casts that resolving their types
 // implies, for comparing them
 func (g *Generator) typedViews(a, b parser.SelectStatement) (parser.SelectStatement, parser.SelectStatement) {
-	a, b = typedPair(g.viewForms(a), g.viewForms(b))
-	if g.config.PostgresDatePartIsExtractAlias {
-		return extractAsDatePart(a), extractAsDatePart(b)
-	}
-	return a, b
+	return typedPair(g.viewForms(a), g.viewForms(b))
 }
 
 // extractAsDatePart rewrites EXTRACT(field FROM source) to date_part('field', source), as PostgreSQL
@@ -888,7 +891,7 @@ func extractAsDatePart(definition parser.SelectStatement) parser.SelectStatement
 			return expr
 		}
 		return &parser.FuncExpr{Name: parser.NewIdent("date_part", false), Exprs: parser.SelectExprs{
-			&parser.AliasedExpr{Expr: parser.NewStrVal(strings.ToLower(extract.Field))},
+			&parser.AliasedExpr{Expr: parser.NewStrVal(extract.Field)},
 			&parser.AliasedExpr{Expr: extract.Source},
 		}}
 	}
@@ -940,11 +943,15 @@ func (tc *typeContext) viewColumns(view *View) ([]relationColumn, bool) {
 	tc.viewOutputs[view] = out
 	outerCollated, outerCTEs := tc.collated, tc.ctes
 	tc.collated, tc.ctes = false, nil
+	definition := view.definition
+	if tc.g.config.PostgresDatePartIsExtractAlias {
+		definition = extractAsDatePart(definition)
+	}
 	forms := resolveForms(tc, func() parser.SelectStatement {
-		return tc.resolveSelect(view.definition, nil, nil)
+		return tc.resolveSelect(definition, nil, nil)
 	})
 	tc.g.typedViewDefinitions[view.definition] = forms
-	out.columns, out.known = tc.outputColumns(view.definition, forms.marked, false)
+	out.columns, out.known = tc.outputColumns(definition, forms.marked, false)
 	// PostgreSQL cannot replace a view with columns of other collations, which only dropping it
 	// is sure to avoid
 	if tc.collated {

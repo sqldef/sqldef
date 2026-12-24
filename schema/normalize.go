@@ -1114,7 +1114,8 @@ func normalizeExpr(expr parser.Expr, mode GeneratorMode) parser.Expr {
 			Select: normalizeViewDefinition(e.Select, mode, nil),
 		}
 	case *parser.ExtractExpr:
-		return &parser.ExtractExpr{Field: strings.ToLower(e.Field), Source: normalizeExpr(e.Source, mode)}
+		// Only the comparison for PostgreSQL puts back the parentheses that normalization drops
+		return &parser.ExtractExpr{Field: e.Field, Source: canonicalParens(normalizeExpr(e.Source, mode))}
 	case *parser.ExistsExpr:
 		return &parser.ExistsExpr{Subquery: normalizeExpr(e.Subquery, mode).(*parser.Subquery)}
 	case *parser.ConvertExpr:
@@ -1278,19 +1279,7 @@ func normalizeFuncExpr(e *parser.FuncExpr, mode GeneratorMode, flattenArrays boo
 		Distinct:    e.Distinct,
 		Exprs:       normalizedExprs,
 		WithinGroup: withinGroup,
-		Over:        normalizeOver(e.Over, mode),
-	}
-}
-
-func normalizeOver(over *parser.OverExpr, mode GeneratorMode) *parser.OverExpr {
-	if over == nil {
-		return nil
-	}
-	return &parser.OverExpr{
-		PartitionBy: util.TransformSlice(over.PartitionBy, func(partition *parser.Partition) *parser.Partition {
-			return &parser.Partition{Expr: normalizeExpr(partition.Expr, mode)}
-		}),
-		OrderBy: normalizeOrderBy(over.OrderBy, mode),
+		Over:        e.Over,
 	}
 }
 

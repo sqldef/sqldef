@@ -881,6 +881,74 @@ ViewWithUnaliasedExtractAndDatePartIsIdempotent:
       SELECT EXTRACT(year FROM created_at) FROM events;
     CREATE VIEW event_date_parts AS
       SELECT date_part('year', created_at) FROM events;
+ViewWindowOrderByCastChangeIsDetected:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      id int,
+      created_at timestamp
+    );
+    CREATE VIEW v AS SELECT row_number() OVER (ORDER BY id) AS e FROM events;
+  desired: |
+    CREATE TABLE events (
+      id int,
+      created_at timestamp
+    );
+    CREATE VIEW v AS SELECT row_number() OVER (ORDER BY id::text) AS e FROM events;
+  up: |
+    CREATE OR REPLACE VIEW v AS SELECT row_number() OVER (ORDER BY id::text) AS e FROM events;
+  down: |
+    CREATE OR REPLACE VIEW v AS SELECT row_number() OVER (ORDER BY id) AS e FROM events;
+ExtractAndDatePartDifferInSubqueryFromPostgres14:
+  min_version: "14"
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      id int,
+      created_at timestamp
+    );
+    CREATE VIEW v AS SELECT s.y FROM (SELECT date_part('year', created_at) AS y FROM events) s;
+  desired: |
+    CREATE TABLE events (
+      id int,
+      created_at timestamp
+    );
+    CREATE VIEW v AS SELECT s.y FROM (SELECT EXTRACT(year FROM created_at) AS y FROM events) s;
+  up: |
+    DROP VIEW public.v;
+    CREATE VIEW v AS SELECT s.y FROM (SELECT EXTRACT(year FROM created_at) AS y FROM events) s;
+  down: |
+    DROP VIEW public.v;
+    CREATE VIEW v AS SELECT s.y FROM (SELECT date_part('year', created_at) AS y FROM events) s;
+ExtractAndDatePartDifferInCommonTableExpressionFromPostgres14:
+  min_version: "14"
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      id int,
+      created_at timestamp
+    );
+    CREATE VIEW v AS WITH q AS (SELECT date_part('year', created_at) AS y FROM events) SELECT q.y FROM q;
+  desired: |
+    CREATE TABLE events (
+      id int,
+      created_at timestamp
+    );
+    CREATE VIEW v AS WITH q AS (SELECT EXTRACT(year FROM created_at) AS y FROM events) SELECT q.y FROM q;
+  up: |
+    DROP VIEW public.v;
+    CREATE VIEW v AS WITH q AS (SELECT EXTRACT(year FROM created_at) AS y FROM events) SELECT q.y FROM q;
+  down: |
+    DROP VIEW public.v;
+    CREATE VIEW v AS WITH q AS (SELECT date_part('year', created_at) AS y FROM events) SELECT q.y FROM q;
+ViewWithQuotedExtractFieldIsIdempotent:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE events (
+      id int,
+      created_at timestamp
+    );
+    CREATE VIEW v AS SELECT EXTRACT("YEAR" FROM created_at) AS a, EXTRACT(YEAR FROM created_at) AS b, EXTRACT(Month FROM created_at::date) AS c FROM events;
 ExtractInMaterializedView:
   desired: |
     CREATE TABLE events (

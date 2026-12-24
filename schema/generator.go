@@ -2529,11 +2529,50 @@ func (g *Generator) shouldDropAndCreateView(currentView *View, desiredView *View
 			return true
 		}
 
+		if swapsExtractForDatePart(currentTyped, desiredTyped) {
+			return true
+		}
+
 		// If all existing columns are identical and only a new column is added, use REPLACE; otherwise, execute DROP and CREATE.
 		return !reflect.DeepEqual(currentNormalized, desiredNormalized[:len(currentNormalized)])
 	}
 
 	return false
+}
+
+// swapsExtractForDatePart reports whether the subqueries or the common table expressions of a view
+// change from EXTRACT to date_part or back. The types of the two differ, and so may those of the
+// columns that the view reads from there.
+func swapsExtractForDatePart(current, desired parser.SelectStatement) bool {
+	count := func(definition parser.SelectStatement) (extracts, dateParts int) {
+		query, ok := definition.(*parser.Select)
+		if !ok {
+			return 0, 0
+		}
+		var visit func(v reflect.Value)
+		visit = func(v reflect.Value) {
+			v = unwrapInterface(v)
+			if !v.IsValid() || v.Kind() == reflect.Pointer && v.IsNil() {
+				return
+			}
+			switch node := v.Interface().(type) {
+			case *parser.ExtractExpr:
+				extracts++
+			case *parser.FuncExpr:
+				if strings.EqualFold(node.Name.Name, "date_part") {
+					dateParts++
+				}
+			}
+			visitChildren(v, visit)
+		}
+		visit(reflect.ValueOf(query.From))
+		visit(reflect.ValueOf(query.With))
+		return extracts, dateParts
+	}
+	currentExtracts, currentDateParts := count(current)
+	desiredExtracts, desiredDateParts := count(desired)
+	return currentExtracts < desiredExtracts && currentDateParts > desiredDateParts ||
+		currentExtracts > desiredExtracts && currentDateParts < desiredDateParts
 }
 
 // recreatedView is a view that the recreation of a view it depends on dropped. Its CREATE comes

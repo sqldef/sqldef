@@ -814,6 +814,17 @@ func (p PostgresParser) parseExpr(stmt *pgquery.Node) (parser.Expr, error) {
 			return nil, fmt.Errorf("unexpected number of funcname: %#v", node.FuncCall.Funcname)
 		}
 
+		// EXTRACT(field FROM source) is parsed into a call to pg_catalog.extract
+		if tableName == "pg_catalog" && funcName == "extract" && len(exprs) == 2 {
+			field, fieldOK := exprs[0].(*parser.AliasedExpr)
+			source, sourceOK := exprs[1].(*parser.AliasedExpr)
+			if fieldOK && sourceOK {
+				if literal, ok := field.Expr.(*parser.SQLVal); ok && literal.Type == parser.StrVal {
+					return &parser.ExtractExpr{Field: literal.Val, Source: source.Expr}, nil
+				}
+			}
+		}
+
 		return &parser.FuncExpr{
 			Qualifier: database.NewIdentWithQuoteDetected(tableName),
 			Name:      database.NewIdentWithQuoteDetected(funcName),
