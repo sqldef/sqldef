@@ -665,7 +665,7 @@ func newTableFunctionExpr(expr *FuncExpr, withOrdinality BoolVal, as Ident, colu
 %type <sequence> sequence_opt
 %type <boolVal> clustered_opt not_for_replication_opt
 %type <defaultExpression> default_definition
-%type <expr> default_value_expression
+%type <expr> default_value_expression current_user_default
 %type <optVal> srid_definition srid_val
 %type <optVal> on_off
 %type <optVal> index_distance_option_value
@@ -4422,6 +4422,22 @@ default_definition:
   DEFAULT default_value_expression
   {
     $$ = DefaultExpression{Expr: $2}
+  }
+| DEFAULT current_user_default
+  {
+    $$ = DefaultExpression{Expr: $2}
+  }
+
+// Apart from default_value_expression, which also takes parentheses: the expression in them already
+// covers CURRENT_USER, and a second way to read it there would be a reduce/reduce conflict.
+current_user_default:
+  CURRENT_USER
+  {
+    $$ = &ColName{Name: NewIdent($1, false)}
+  }
+| CURRENT_USER TYPECAST simple_convert_type array_opt
+  {
+    $$ = &CastExpr{Expr: &ColName{Name: NewIdent($1, false)}, Type: arrayCastType($3, $4)}
   }
 
 // Shared leaf so the supported <type> '<value>' forms can't drift between the
