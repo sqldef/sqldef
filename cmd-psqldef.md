@@ -620,9 +620,12 @@ psqldef never drops a sequence. One that the schema file does not declare is lef
 
 These are not covered:
 
-- `OWNED BY` a column. `CREATE SEQUENCE ... OWNED BY table.column` is an error, and `--export` does not write which column owns a sequence. PostgreSQL drops an owned sequence along with its column; psqldef detaches it first only when the schema declares the sequence and the column was a `serial` one that still used it.
+- `OWNED BY` a column. `CREATE SEQUENCE ... OWNED BY table.column` is an error, and `--export` does not write which column owns a sequence. PostgreSQL drops an owned sequence along with its column; psqldef detaches it first when the schema declares the sequence and no other column draws from it.
 - The sequences of `IDENTITY` columns, because `GENERATED AS IDENTITY` names no sequence. A renamed `IDENTITY` column's sequence name is not preserved.
 - `COMMENT ON SEQUENCE` for the sequence of a `serial` or `IDENTITY` column, which is an error.
+- Carrying values over. A `serial` column whose schema names a sequence that does not exist yet, as in an export from a database where the column was renamed, moves to a new sequence that starts from its `START` value. psqldef logs a warning; set the value with `setval()`.
+- Options that exclude the current value of a sequence, such as raising `MINVALUE` above it. PostgreSQL refuses them, and psqldef does not restart a sequence.
+- A `search_path` of several schemas. PostgreSQL writes a sequence in any of them without its schema, so such an export needs the same `search_path` where it is applied.
 
 A sequence is created before the tables, because a column's `DEFAULT nextval()` needs it to exist already. With `manage.owner`, its owner is managed with `ALTER SEQUENCE ... OWNER TO`.
 
@@ -638,7 +641,7 @@ A rule's `target` is a regexp anchored with `^...$` and matched against the sequ
 
 Unlike other `manage` rules, one for a sequence cannot set `drop: true`.
 
-The options of a sequence that a `serial` column owns are not compared. Declaring them with `CREATE SEQUENCE` for such a sequence logs a warning and changes nothing.
+Declaring the sequence that a `serial` column creates is an error. When the column is written as an integer type with `DEFAULT nextval()` instead, the sequence can be declared, but while the column owns it the options are not compared: they log a warning and change nothing.
 
 A column declared as `serial` accepts whichever sequence it already draws from, so a schema that says `bigserial` for a column with a renamed or shared sequence has nothing to change. When such a column gets a wider type, its sequence is widened too, unless `manage.sequence` excludes it or `CREATE SEQUENCE` declares its type; a narrower type leaves the sequence as it is, because another column may use it.
 

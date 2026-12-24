@@ -503,3 +503,41 @@ SequenceOwner:
     ALTER SEQUENCE s OWNER TO readonly_user;
     ALTER SEQUENCE s2 OWNER TO readonly_user;
   down: ""
+
+RenamedSerialColumnDroppedWithoutItsSequence:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE SEQUENCE a_id_seq;
+    CREATE TABLE a (old_id bigint NOT NULL DEFAULT nextval('a_id_seq'), n integer);
+  desired: |
+    CREATE SEQUENCE a_id_seq;
+    CREATE TABLE a (n integer);
+  up: |
+    ALTER SEQUENCE public.a_id_seq OWNED BY NONE;
+    ALTER TABLE public.a DROP COLUMN old_id;
+  down: |
+    ALTER TABLE public.a ADD COLUMN old_id bigint NOT NULL DEFAULT nextval('a_id_seq');
+
+CommentOnSequenceThatOutlivesItsSerialColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE a (id bigserial NOT NULL);
+  desired: |
+    CREATE SEQUENCE a_id_seq;
+    COMMENT ON SEQUENCE a_id_seq IS 'c';
+    CREATE TABLE b (id bigint NOT NULL DEFAULT nextval('a_id_seq'));
+  up: |
+    ALTER SEQUENCE public.a_id_seq OWNED BY NONE;
+    CREATE TABLE b (id bigint NOT NULL DEFAULT nextval('a_id_seq'));
+    COMMENT ON SEQUENCE public.a_id_seq IS 'c';
+    DROP TABLE public.a;
+  down: |
+    CREATE TABLE a (id bigserial NOT NULL);
+    DROP TABLE public.b;
+
+SerialColumnAndItsSequenceDeclared:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE SEQUENCE a_id_seq;
+    CREATE TABLE a (id serial NOT NULL);
+  error: "CREATE SEQUENCE public.a_id_seq declares the sequence that the serial column public.a.id creates"

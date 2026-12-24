@@ -3,6 +3,7 @@ package schema
 import (
 	"cmp"
 	"fmt"
+	"log/slog"
 	"reflect"
 	"slices"
 	"strings"
@@ -204,6 +205,11 @@ func (g *Generator) alignSerial(table QualifiedName, current, desired Column) (_
 		// integer type does not imply it.
 		return withExplicitNotNull(current), withExplicitNotNull(serial), sequence
 	}
+	for _, desiredSequence := range sequencesInDefault(desired.defaultDef) {
+		if g.findSequenceByName(g.currentSequences, desiredSequence) == nil && !g.isSerialSequence(desiredSequence) {
+			slog.Warn("a serial column moves to a new sequence, which does not continue from the values already used; set it with setval()", "table", table.RawString(), "column", desired.name.Name, "from", sequence.RawString(), "to", desiredSequence.RawString())
+		}
+	}
 	current.typeName = getSerialUnderlyingType(current.typeName)
 	current.typeIdent = parser.NewIdent(current.typeName, false)
 	return current, desired, sequence
@@ -327,13 +333,27 @@ func (g *Generator) sequenceDropDependencies(dropped map[string]*Table, dependen
 	}
 }
 
-// losesOwner reports whether this run drops the serial column that owns the sequence, which
-// PostgreSQL would drop along with the column.
+// losesOwner reports whether this run drops the column that owns the sequence, which PostgreSQL
+// would drop along with the column. The current schema tells the owner only for a serial column.
+// Otherwise the dropped columns may own it, unless another column still draws from it: then
+// PostgreSQL refuses to drop the owner.
 func (g *Generator) losesOwner(sequence QualifiedName) bool {
-	return g.config.EnableDrop && slices.ContainsFunc(g.sequenceUsers, func(user sequenceUser) bool {
-		return user.serial && g.qualifiedNamesEqual(user.sequence, sequence) &&
-			g.findTableByName(g.currentTables, user.table) != nil && g.findDesiredSequenceUser(user) == nil
-	})
+	if !g.config.EnableDrop {
+		return false
+	}
+	dropped, kept := false, false
+	for _, user := range g.sequenceUsers {
+		if user.view != nil || user.domain != nil || !g.qualifiedNamesEqual(user.sequence, sequence) {
+			continue
+		}
+		gone := g.findTableByName(g.currentTables, user.table) != nil && g.findDesiredSequenceUser(user) == nil
+		if user.serial {
+			return gone
+		}
+		dropped = dropped || gone
+		kept = kept || !gone
+	}
+	return dropped && !kept
 }
 
 func (g *Generator) findDesiredSequenceUser(user sequenceUser) *Column {
@@ -380,7 +400,7 @@ func commentedSequence(comment *Comment) (QualifiedName, bool) {
 // leaves it out, so it would be applied again on every run.
 func (g *Generator) checkSequenceComment(comment *Comment) error {
 	name, ok := commentedSequence(comment)
-	if ok && (g.findSequenceByName(g.desiredSequences, name) == nil || g.isSerialSequence(name)) {
+	if ok && (g.findSequenceByName(g.desiredSequences, name) == nil || g.isSerialSequence(name) && !g.losesOwner(name)) {
 		return fmt.Errorf("COMMENT ON SEQUENCE is supported only for a sequence that CREATE SEQUENCE creates: %s", comment.statement)
 	}
 	return nil

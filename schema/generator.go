@@ -281,6 +281,11 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	// Build index-to-table mapping before any tables are dropped
 	generator.buildIndexToTableMap()
 	generator.sequenceUsers = sequenceUsers
+	for _, user := range collectSequenceUsers(desiredDDLs, mode) {
+		if user.serial && generator.findSequenceByName(generator.desiredSequences, user.sequence) != nil {
+			return nil, fmt.Errorf("CREATE SEQUENCE %s declares the sequence that the serial column %s.%s creates", user.sequence.RawString(), user.table.RawString(), user.column.Name)
+		}
+	}
 	return generator.generateDDLs(desiredDDLs)
 }
 
@@ -1183,7 +1188,8 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 						}
 					}
 
-					if !g.areSameDefaultValue(renameFromColumn.defaultDef, desiredColumn.defaultDef, desiredColumn.typeName) {
+					// A change of IDENTITY is left to the next run, and it has to come before the default
+					if renameFromColumn.identity == nil && desiredColumn.identity == nil && !g.areSameDefaultValue(renameFromColumn.defaultDef, desiredColumn.defaultDef, desiredColumn.typeName) {
 						action, err := g.alterColumnDefault(desiredColumn.name, desiredColumn.defaultDef)
 						if err != nil {
 							return ddls, nil, err
@@ -3477,11 +3483,11 @@ func (g *Generator) generateDDLsForCreateSequence(desired *CreateSequence) []sta
 		if options := sequenceOptionChanges(&Sequence{}, desired.options); len(options) > 0 {
 			slog.Warn("the options of a sequence that a serial column owns are not compared", "sequence", desired.name.RawString(), "options", strings.Join(options, " "))
 		}
-		if g.losesOwner(desired.name) {
-			ddls = append(ddls, alterSequenceStatement{d: g.dialect, sequence: desired.name, options: []string{"OWNED BY NONE"}})
-		}
 	} else {
 		ddls = append(ddls, inputStatement{statement: desired.statement})
+	}
+	if g.losesOwner(desired.name) {
+		ddls = append(ddls, alterSequenceStatement{d: g.dialect, sequence: desired.name, options: []string{"OWNED BY NONE"}})
 	}
 	if g.findSequenceByName(g.desiredSequences, desired.name) == nil {
 		g.desiredSequences = append(g.desiredSequences, desired)
