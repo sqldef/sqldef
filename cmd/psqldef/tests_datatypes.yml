@@ -22,20 +22,25 @@ CreateTableWithDefault:
       created_at timestamp with time zone DEFAULT now()
     );
 CreateTableWithDefaultCurrentUser:
+  legacy_ignore_quotes: false
   current: |
     CREATE TABLE test (
       id int PRIMARY KEY,
-      created_by text NOT NULL
+      created_by text NOT NULL,
+      updated_by varchar(63)
     );
   desired: |
     CREATE TABLE test (
       id int PRIMARY KEY,
-      created_by text NOT NULL DEFAULT current_user
+      created_by text NOT NULL DEFAULT current_user,
+      updated_by varchar(63) DEFAULT current_user::text
     );
   up: |
-    ALTER TABLE "public"."test" ALTER COLUMN "created_by" SET DEFAULT current_user;
+    ALTER TABLE public.test ALTER COLUMN created_by SET DEFAULT current_user;
+    ALTER TABLE public.test ALTER COLUMN updated_by SET DEFAULT current_user;
   down: |
-    ALTER TABLE "public"."test" ALTER COLUMN "created_by" DROP DEFAULT;
+    ALTER TABLE public.test ALTER COLUMN created_by DROP DEFAULT;
+    ALTER TABLE public.test ALTER COLUMN updated_by DROP DEFAULT;
 CreateTableWithDefaultContainingQuote:
   current: |
     CREATE TABLE test ();
