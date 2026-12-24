@@ -718,6 +718,10 @@ func (d *PostgresDatabase) schemas() ([]string, error) {
 		if err := rows.Scan(&name); err != nil {
 			return nil, err
 		}
+		// Apply the same TargetSchema filter as the other export helpers.
+		if d.config.TargetSchema != nil && !slices.Contains(d.config.TargetSchema, name) {
+			continue
+		}
 		ddls = append(
 			ddls, fmt.Sprintf(
 				"CREATE SCHEMA %s;", d.quoteIdentifierIfNeeded(name),
@@ -880,7 +884,7 @@ func (d *PostgresDatabase) domains() ([]string, error) {
 			continue
 		}
 		key := domainSchema + "." + domainName
-		constraintsMap[key] = append(constraintsMap[key], constraintDef)
+		constraintsMap[key] = append(constraintsMap[key], exportCheckConstraintDef(constraintDef))
 	}
 	if err := constraintRows.Err(); err != nil {
 		return nil, err
@@ -1293,6 +1297,16 @@ func normalizeDatePartToExtract(sql string) string {
 	})
 
 	return sql
+}
+
+// exportCheckConstraintDef turns pg_get_constraintdef output into SQL that is
+// legal inside CREATE TABLE and CREATE DOMAIN. pg_get_constraintdef appends
+// " NOT VALID" to an unvalidated check, and that suffix is legal only on
+// ALTER TABLE and ALTER DOMAIN. Stripping it makes the exported check
+// validated. An existing NOT VALID check is left in place when the expression
+// matches.
+func exportCheckConstraintDef(constraintDef string) string {
+	return strings.TrimSuffix(normalizePostgresTypeCasts(constraintDef), " NOT VALID")
 }
 
 // normalizePostgresTypeCasts normalizes PostgreSQL's verbose type cast syntax for generic parser compatibility.
@@ -2030,9 +2044,7 @@ func (d *PostgresDatabase) getCheckConstraintsForTables(tableNames []string) (ma
 		if err != nil {
 			return nil, err
 		}
-		// Normalize type casts for generic parser compatibility
-		// PostgreSQL returns "::time without time zone" but the generic parser expects "::time"
-		constraintDef = normalizePostgresTypeCasts(constraintDef)
+		constraintDef = exportCheckConstraintDef(constraintDef)
 		check := CheckConstraint{
 			Name:       constraintName,
 			Definition: constraintDef,
