@@ -111,7 +111,7 @@ Each cell shows the **status** and the **strategy sqldef uses**:
 | Change function body | ✅ `replace` | ❌<sup>[2](#obj-2)</sup> | ❌<sup>[3](#obj-3)</sup> | `n/a` |
 | Change function signature | ✅ `drop_create` | ❌<sup>[2](#obj-2)</sup> | ❌<sup>[3](#obj-3)</sup> | `n/a` |
 | Change stored procedure | ❌<sup>[4](#obj-4)</sup> | ❌<sup>[2](#obj-2)</sup> | ❌<sup>[3](#obj-3)</sup> | `n/a` |
-| Create/change sequence | ❌<sup>[5](#obj-5)</sup> | `n/a`<sup>[5](#obj-5)</sup> | ❌<sup>[5](#obj-5)</sup> | `n/a` |
+| Create/change sequence | ✅ `alter`<sup>[5](#obj-5)</sup> | `n/a`<sup>[5](#obj-5)</sup> | ❌<sup>[5](#obj-5)</sup> | `n/a` |
 | Create/drop schema | ⚠️ `alter`<sup>[6](#obj-6)</sup> | `n/a` | ❌<sup>[6](#obj-6)</sup> | `n/a` |
 | Add/drop partition | ⚠️ `alter`<sup>[7](#obj-7)</sup> | ⚠️ `alter`<sup>[8](#obj-8)</sup> | ❌<sup>[9](#obj-9)</sup> | `n/a` |
 | Change table options | ⚠️ `alter`<sup>[10](#obj-10)</sup> | ❌<sup>[11](#obj-11)</sup> | `n/a` | `n/a` |
@@ -121,7 +121,7 @@ Each cell shows the **status** and the **strategy sqldef uses**:
 2. <a id="obj-2"></a>MySQL requires `DROP` + `CREATE` for stored function or procedure body/signature changes ([`ALTER FUNCTION`](https://dev.mysql.com/doc/refman/8.4/en/alter-function.html) / `ALTER PROCEDURE` only change characteristics); `mysqldef` does not export or manage functions or procedures.
 3. <a id="obj-3"></a>SQL Server supports [`CREATE OR ALTER FUNCTION`](https://learn.microsoft.com/en-us/sql/t-sql/statements/create-function-transact-sql) / `PROCEDURE` (or `DROP` + `CREATE` when changing function kind); `mssqldef` does not export or manage functions or procedures.
 4. <a id="obj-4"></a>PostgreSQL supports [`CREATE OR REPLACE PROCEDURE`](https://www.postgresql.org/docs/current/sql-createprocedure.html) (or `DROP` + `CREATE` for signature changes); `psqldef` does not manage stored procedures.
-5. <a id="obj-5"></a>Standalone `CREATE`/`ALTER`/`DROP SEQUENCE` is not managed (PostgreSQL PR [#1472](https://github.com/sqldef/sqldef/pull/1472) in progress; MariaDB and TiDB also support sequences, which `mysqldef` does not manage).
+5. <a id="obj-5"></a>`psqldef` manages sequences declared with `CREATE SEQUENCE`, but never drops one (see [psqldef](./cmd-psqldef.md#managing-sequences)). MariaDB, TiDB and SQL Server also support sequences, which `mysqldef` and `mssqldef` do not manage.
 6. <a id="obj-6"></a>`psqldef` emits `CREATE SCHEMA` but not `DROP SCHEMA`. `mssqldef` emits `CREATE SCHEMA` but does not export schemas, making applies non-idempotent.
 7. <a id="obj-7"></a>`psqldef` creates and drops `PARTITION OF` child tables, but does not alter partition bounds and `--export` omits `PARTITION BY`. ([#1465](https://github.com/sqldef/sqldef/discussions/1465))
 8. <a id="obj-8"></a>`mysqldef` supports `ADD PARTITION` and `DROP PARTITION` for `RANGE` / `LIST` on already-partitioned tables; adding/removing partitioning or `REORGANIZE PARTITION` is not supported.

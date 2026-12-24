@@ -150,6 +150,9 @@ func (p PostgresParser) parsePgquery(sql string) ([]database.DDLStatement, error
 				statements = append(statements, stmts...)
 				continue
 			}
+			if _, isSequence := rawStmt.Stmt.Node.(*pgquery.Node_CreateSeqStmt); isSequence {
+				return nil, retryErr
+			}
 			slog.Debug("generic parser also failed for Ignore-d statement, keeping Ignore", "error", retryErr.Error())
 		}
 
@@ -182,8 +185,8 @@ func (p PostgresParser) parseStmt(node *pgquery.Node) (parser.Statement, error) 
 		return p.parseCreatePolicyStmt(stmt.CreatePolicyStmt)
 	case *pgquery.Node_GrantStmt:
 		return p.parseGrantStmt(stmt.GrantStmt)
-	case *pgquery.Node_CreateFunctionStmt:
-		// In pgquery parser, CreateFunctionStmt is ignored.
+	case *pgquery.Node_CreateFunctionStmt, *pgquery.Node_CreateSeqStmt:
+		// The pgquery parser ignores functions and sequences.
 		return &parser.Ignore{}, nil
 	default:
 		return nil, fmt.Errorf("unknown node in parseStmt: %#v", stmt)

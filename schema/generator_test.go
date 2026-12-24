@@ -1466,6 +1466,33 @@ func TestIsManagedFunction(t *testing.T) {
 	assert.False(t, isManagedFunction(scoped, "public", "s2", "other_fn"))
 }
 
+func TestIsManagedSequence(t *testing.T) {
+	config := database.GeneratorConfig{ManageSequences: &[]database.ManageObjectRule{{Target: "app_.*"}}}
+
+	// Without target_schema the rules reach the default schema only.
+	assert.True(t, isManagedSequence(config, "public", "", "app_order_seq"))
+	assert.True(t, isManagedSequence(config, "public", "public", "app_order_seq"))
+	assert.False(t, isManagedSequence(config, "public", "s2", "app_order_seq"))
+	assert.False(t, isManagedSequence(config, "public", "public", "other_seq"))
+
+	// target_schema moves the scope the same way it does for manage.function: the
+	// schemas it names are reached, and the default schema is not unless it is named.
+	scoped := config
+	scoped.TargetSchema = []string{"s2"}
+	assert.True(t, isManagedSequence(scoped, "public", "s2", "app_order_seq"))
+	assert.False(t, isManagedSequence(scoped, "public", "public", "app_order_seq"))
+	assert.False(t, isManagedSequence(scoped, "public", "", "app_order_seq"))
+	assert.True(t, isManagedSequence(scoped, "s2", "", "app_order_seq"))
+	assert.False(t, isManagedSequence(scoped, "public", "s2", "other_seq"))
+
+	// The two share one scope rule, so they cannot drift apart.
+	both := scoped
+	both.ManageFunctions = &[]database.ManageObjectRule{{Target: "app_.*"}}
+	for _, schema := range []string{"", "public", "s2", "s3"} {
+		assert.Equal(t, isManagedFunction(both, "public", schema, "app_x"), isManagedSequence(both, "public", schema, "app_x"), "schema %q", schema)
+	}
+}
+
 func TestInsertOrReplaceIntoCreateFunction(t *testing.T) {
 	// OR REPLACE is spliced after CREATE, preserving the original casing.
 	got, ok := insertOrReplaceIntoCreateFunction("CREATE FUNCTION f() RETURNS integer AS $$ SELECT 1 $$ LANGUAGE sql;")

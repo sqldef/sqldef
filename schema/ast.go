@@ -161,6 +161,7 @@ type SetRowLevelSecurity struct {
 // SetTableOwner represents PostgreSQL ALTER TABLE ... OWNER TO (tables and,
 // via the same syntax, views/materialized views).
 type SetTableOwner struct {
+	sequence  bool // ALTER SEQUENCE ... OWNER TO, with the sequence in tableName
 	ifExists  bool
 	statement string
 	tableName QualifiedName
@@ -538,17 +539,30 @@ type Identity struct {
 	notForReplication bool
 }
 
+// CreateSequence is a sequence declared in its own right with CREATE SEQUENCE. The
+// options of an identity column are a Sequence instead, which has no name of its own.
+type CreateSequence struct {
+	name      QualifiedName
+	statement string
+	// ifNotExists records whether the declaration said IF NOT EXISTS. It does not affect
+	// the diff -- an existing sequence is found through name either way -- but it is part
+	// of the statement that gets replayed when the sequence is missing.
+	ifNotExists bool
+	options     *Sequence
+	owner       string
+}
+
 type Sequence struct {
 	Name        string
 	IfNotExists bool
 	Type        string
-	IncrementBy *int
-	MinValue    *int
+	IncrementBy *int64
+	MinValue    *int64
 	NoMinValue  bool
-	MaxValue    *int
+	MaxValue    *int64
 	NoMaxValue  bool
-	StartWith   *int
-	Cache       *int
+	StartWith   *int64
+	Cache       *int64
 	Cycle       bool
 	NoCycle     bool
 	OwnedBy     string
@@ -633,6 +647,10 @@ type Schema struct {
 }
 
 func (c *CreateTable) Statement() string {
+	return c.statement
+}
+
+func (c *CreateSequence) Statement() string {
 	return c.statement
 }
 

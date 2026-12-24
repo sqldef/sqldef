@@ -915,6 +915,7 @@ type DDL struct {
 	Function      *Function
 	Type          *Type
 	Domain        *Domain
+	SequenceDef   *Sequence
 	Comment       *Comment
 	Extension     *Extension
 	Schema        *Schema
@@ -967,6 +968,7 @@ const (
 	CreateView
 	CreateSchema
 	CreateDomain
+	CreateSequence
 	GrantPrivilege
 	RevokePrivilege
 	DropIndex
@@ -977,6 +979,7 @@ const (
 	ForceRowLevelSecurity
 	NoForceRowLevelSecurity
 	SetTableOwner
+	SetSequenceOwner
 	SetColumnStatistics
 )
 
@@ -1215,7 +1218,9 @@ func (col *ColumnDefinition) Format(buf *nodeBuffer) {
 }
 
 type Sequence struct {
-	Name        string
+	// Name is the sequence's own name, set by CREATE SEQUENCE. It stays empty for the
+	// sequence options of an identity column, which have no name of their own.
+	Name        ObjectName
 	IfNotExists bool
 	Type        string
 

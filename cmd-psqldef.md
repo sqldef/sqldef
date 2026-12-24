@@ -605,6 +605,7 @@ $ psqldef -U postgres dbname --apply \
 | `manage.extension` | array | List of `{target, drop}` rules for which extensions to manage; see [Managing Extensions](#managing-extensions). |
 | `manage.function` | array | List of `{target, drop}` rules for which functions to manage; see [Managing Functions](#managing-functions). |
 | `manage.privilege` | array | List of `{target, drop}` rules for which grantees' privileges to manage; see [Managing Privileges](#managing-privileges). |
+| `manage.sequence` | array | List of `{target, drop}` rules for which sequences to manage; see [Managing Sequences](#managing-sequences). |
 | `manage.owner` | bool or array | `true`, `false`, or a list of role names whose ownership to manage; see [Managing Owners](#managing-owners). |
 
 ### Managing Extensions
@@ -626,7 +627,57 @@ Rules are evaluated in order; the first match wins. `target` is a regular expres
 
 If `manage.extension` is omitted, all extensions are managed as before. An empty `manage.extension:` section manages all extensions but disables drop for all of them by default.
 
-`manage.extension` is part of a broader `manage:` configuration block for controlling which objects psqldef manages across all object types (tables, views, indexes, ...); see [object-management.md](object-management.md) for the full design. Besides `manage.extension`, `manage.function`, `manage.owner` and `manage.privilege`, other `manage:` keys are not implemented yet and are ignored with a warning.
+`manage.extension` is part of a broader `manage:` configuration block for controlling which objects psqldef manages across all object types (tables, views, indexes, ...); see [object-management.md](object-management.md) for the full design. Besides `manage.extension`, `manage.function`, `manage.owner`, `manage.privilege` and `manage.sequence`, other `manage:` keys are not implemented yet and are ignored with a warning.
+
+### Managing Sequences
+
+psqldef manages the sequences a schema file declares with `CREATE SEQUENCE`. The sequence a `serial` column creates is not one of them, as long as it still carries the name `serial` asks for — `<table>_<column>_seq`, with the table and the column shortened to fit when it would be too long. Such a sequence belongs to that column's definition, so declaring it separately would define the same object twice.
+
+A sequence under any other name *is* managed, because the name is then part of the schema: a `GRANT USAGE ON SEQUENCE` or a `DEFAULT nextval()` elsewhere spells it out. This happens when a column is renamed after it was created, since the sequence keeps the old column's name. Such a column is exported as its underlying type with a `DEFAULT nextval()`, rather than as `serial`, and the sequence is exported beside it:
+
+```sql
+-- f_app_group_no was created as bigserial under its old name, f_group_no
+CREATE SEQUENCE "public"."app_group_f_group_no_seq" AS bigint START WITH 1 INCREMENT BY 1 MINVALUE 1 MAXVALUE 9223372036854775807 CACHE 1 NO CYCLE;
+
+CREATE TABLE "public"."app_group" (
+    "f_app_group_no" bigint NOT NULL DEFAULT nextval('app_group_f_group_no_seq'::regclass)
+);
+```
+
+Exporting it as `bigserial` instead would drop the name, and a database rebuilt from that export would get a sequence called `app_group_f_app_group_no_seq`, breaking anything that names the original.
+
+psqldef never drops a sequence. One that the schema file does not declare is left alone, even with `--enable-drop`.
+
+These are not covered:
+
+- `OWNED BY` a column. `CREATE SEQUENCE ... OWNED BY table.column` is an error, and `--export` does not write which column owns a sequence. PostgreSQL drops an owned sequence along with its column; psqldef detaches it first when the schema declares the sequence and no other column draws from it.
+- The sequences of `IDENTITY` columns, because `GENERATED AS IDENTITY` names no sequence. A renamed `IDENTITY` column's sequence name is not preserved.
+- `COMMENT ON SEQUENCE` for the sequence of a `serial` or `IDENTITY` column, which is an error.
+- Carrying values over. A `serial` column whose schema names a sequence that does not exist yet, as in an export from a database where the column was renamed, moves to a new sequence that starts from its `START` value. psqldef logs a warning; set the value with `setval()`.
+- Options that exclude the current value of a sequence, such as raising `MINVALUE` above it. PostgreSQL refuses them, and psqldef does not restart a sequence.
+- A `search_path` of several schemas. PostgreSQL writes a sequence in any of them without its schema, so such an export needs the same `search_path` where it is applied.
+
+A sequence is created before the tables, because a column's `DEFAULT nextval()` needs it to exist already. With `manage.owner`, its owner is managed with `ALTER SEQUENCE ... OWNER TO`.
+
+`manage.sequence` restricts sequence management to those matching a rule, leaving everything else untouched. This is useful when some sequences are maintained outside of psqldef:
+
+```yaml
+manage:
+  sequence:
+    - target: 'app_.*'
+```
+
+A rule's `target` is a regexp anchored with `^...$` and matched against the sequence name; the first matching rule wins. `manage.sequence` is scoped by schema the same way `manage.function` is: without `target_schema` the rules reach the default schema only, and with `target_schema` set they reach exactly the schemas it names. A sequence no rule matches is excluded from the diff entirely, on both the desired and the current side, so it is neither created nor altered. The comment of an unmanaged sequence is excluded with it: a comment belongs to the object it describes.
+
+Unlike other `manage` rules, one for a sequence cannot set `drop: true`.
+
+Declaring the sequence that a `serial` column creates is an error. When the column is written as an integer type with `DEFAULT nextval()` instead, the sequence can be declared, but while the column owns it the options are not compared: they log a warning and change nothing.
+
+A column declared as `serial` accepts whichever sequence it already draws from, so a schema that says `bigserial` for a column with a renamed or shared sequence has nothing to change. When such a column gets a wider type, its sequence is widened too, unless `manage.sequence` excludes it or `CREATE SEQUENCE` declares its type; a narrower type leaves the sequence as it is, because another column may use it.
+
+The options of a sequence that already exists are brought in line with the declaration through a single `ALTER SEQUENCE`, since PostgreSQL takes them all in one statement. Only the options a declaration states are compared: `CREATE SEQUENCE s;` against a sequence someone gave a `MAXVALUE` to says nothing about that `MAXVALUE`, so it is left as it is. A schema file produced by `--export` states them all.
+
+`NO MINVALUE` and `NO MAXVALUE` are compared against the bounds PostgreSQL gives a sequence declared without them, which depend on the type and on the sign of the increment: counting up, 1 and the type's maximum; counting down, the type's minimum and -1.
 
 ### Managing Functions
 

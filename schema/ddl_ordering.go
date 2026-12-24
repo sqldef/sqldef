@@ -3,6 +3,7 @@ package schema
 import (
 	"maps"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -174,6 +175,9 @@ func topologicalSort[T any](items []T, dependencies map[string][]string, getID f
 func SortTablesByDependencies(ddls []DDL, defaultSchema string, mode GeneratorMode, legacyIgnoreQuotes bool, mysqlLowerCaseTableNames int) []DDL {
 	var createExtensions []*Extension
 	var createSchemas []*Schema
+	// createSequences are the sequences a column can reference in its DEFAULT nextval(),
+	// so they are replayed right after the schemas and before any table.
+	var createSequences []*CreateSequence
 	var createTypes []*Type
 	var createDomains []*Domain
 	var createFunctions []*Function
@@ -186,6 +190,8 @@ func SortTablesByDependencies(ddls []DDL, defaultSchema string, mode GeneratorMo
 			createExtensions = append(createExtensions, ext)
 		} else if schema, ok := ddl.(*Schema); ok {
 			createSchemas = append(createSchemas, schema)
+		} else if seq, ok := ddl.(*CreateSequence); ok {
+			createSequences = append(createSequences, seq)
 		} else if typ, ok := ddl.(*Type); ok {
 			createTypes = append(createTypes, typ)
 		} else if domain, ok := ddl.(*Domain); ok {
@@ -341,6 +347,28 @@ func SortTablesByDependencies(ddls []DDL, defaultSchema string, mode GeneratorMo
 		dependencies[key] = deps
 	}
 
+	// A serial column creates its sequence with its table, so whatever names that sequence comes
+	// after the table.
+	withoutSequences := maps.Clone(dependencies)
+	sequenceUsers := collectSequenceUsers(ddls, mode)
+	serialSequences := make(map[string]string)
+	for _, user := range sequenceUsers {
+		if user.serial {
+			serialSequences[normalize(user.sequence)] = normalize(user.table)
+		}
+	}
+	for _, user := range sequenceUsers {
+		key := normalize(user.table)
+		if user.view != nil {
+			key = normalize(user.view.name)
+		} else if user.domain != nil {
+			key = normalize(user.domain.name)
+		}
+		if owner, ok := serialSequences[normalize(user.sequence)]; ok && owner != key {
+			dependencies[key] = append(slices.Clone(dependencies[key]), owner)
+		}
+	}
+
 	// sortItems is arranged in fixed-bucket order (types -> domains -> functions
 	// -> tables -> views) so the topological sort's stable tie-breaking falls
 	// back to that order for independent items, and so does the cycle fallback.
@@ -384,6 +412,10 @@ func SortTablesByDependencies(ddls []DDL, defaultSchema string, mode GeneratorMo
 
 	sortedReps := topologicalSort(reps, dependencies, func(d DDL) string { return itemKeys[d] })
 	if len(sortedReps) == 0 {
+		// A sequence and a foreign key can depend on each other
+		sortedReps = topologicalSort(reps, withoutSequences, func(d DDL) string { return itemKeys[d] })
+	}
+	if len(sortedReps) == 0 {
 		sortedReps = reps
 	}
 
@@ -398,6 +430,9 @@ func SortTablesByDependencies(ddls []DDL, defaultSchema string, mode GeneratorMo
 	}
 	for _, schema := range createSchemas {
 		result = append(result, schema)
+	}
+	for _, sequence := range createSequences {
+		result = append(result, sequence)
 	}
 	result = append(result, sorted...)
 	result = append(result, otherDDLs...)
