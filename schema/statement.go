@@ -554,11 +554,15 @@ type alterSequenceStatement struct {
 	table          QualifiedName
 	column         Ident
 	underlyingType string
+	sequence       string // when it is not the name serial derives
 }
 
 func (s alterSequenceStatement) Render() string {
+	if s.sequence != "" {
+		return fmt.Sprintf("ALTER SEQUENCE %s AS %s", s.sequence, s.underlyingType)
+	}
 	schema := s.d.normalizeDefaultSchema(s.table.Schema)
-	sequence := Ident{Name: fmt.Sprintf("%s_%s_seq", s.table.Name.Name, s.column.Name), Quoted: false}
+	sequence := Ident{Name: SerialSequenceName(s.table.Name.Name, s.column.Name), Quoted: false}
 	return fmt.Sprintf("ALTER SEQUENCE %s.%s AS %s", s.d.escapeSQLIdent(schema), s.d.escapeSQLIdent(sequence), s.underlyingType)
 }
 
@@ -566,11 +570,16 @@ func (s alterSequenceStatement) Render() string {
 type dropObjectStatement struct {
 	destructiveDefaults
 	d    dialect
-	kind string // "TABLE", "VIEW", "MATERIALIZED VIEW", "TYPE", "DOMAIN" or "EVENT"
+	kind string // "TABLE", "VIEW", "MATERIALIZED VIEW", "TYPE", "DOMAIN", "SEQUENCE" or "EVENT"
 	name QualifiedName
+
+	ifExists bool
 }
 
 func (s dropObjectStatement) Render() string {
+	if s.ifExists {
+		return fmt.Sprintf("DROP %s IF EXISTS %s", s.kind, s.d.escapeQualifiedName(s.name))
+	}
 	return fmt.Sprintf("DROP %s %s", s.kind, s.d.escapeQualifiedName(s.name))
 }
 

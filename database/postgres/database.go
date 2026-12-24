@@ -13,7 +13,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/lib/pq"
 	"github.com/lib/pq/pqerror"
@@ -809,55 +808,14 @@ func (d *PostgresDatabase) types() ([]string, error) {
 	return ddls, nil
 }
 
-// serialSequenceName returns the name PostgreSQL gives the sequence of a serial column on
-// that table, which is what `serial` in a schema file asks for.
-//
-// This mirrors makeObjectName() in PostgreSQL's src/backend/commands/indexcmds.c: the name
-// is "<table>_<column>_seq", and when that does not fit in NAMEDATALEN the two names -- not
-// the "_seq" label -- are shortened, the longer one first, until it does.
-//
-// It is needed because the name is part of the schema. A column renamed after it was created
-// keeps its sequence under the old column's name, so folding such a column into `serial`
-// would drop a name the database still uses, and a GRANT or a DEFAULT written against it
-// would break on a database rebuilt from the export.
-func serialSequenceName(table, column string) string {
-	const nameDataLen = 64 // NAMEDATALEN in PostgreSQL
-	const label = "seq"
-	// "_seq", plus the "_" that joins the table and the column.
-	overhead := len(label) + 1 + 1
-	availChars := nameDataLen - 1 - overhead
-
-	tableChars, columnChars := len(table), len(column)
-	for tableChars+columnChars > availChars {
-		if tableChars > columnChars {
-			tableChars--
-		} else {
-			columnChars--
-		}
-	}
-	return clipIdentifier(table, tableChars) + "_" + clipIdentifier(column, columnChars) + "_" + label
-}
-
-// clipIdentifier cuts s to at most n bytes without splitting a character, the way
-// PostgreSQL's pg_mbcliplen does for a multibyte encoding.
-func clipIdentifier(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n]
-}
-
 // sequences returns the CREATE SEQUENCE statements of the sequences that a schema file has
-// to declare by name. A sequence that carries the name serialSequenceName gives it is left
+// to declare by name. A sequence that carries the name schema.SerialSequenceName gives it is left
 // out: the serial or IDENTITY column that created it already declares it, and emitting it
 // here as well would declare the same object twice.
 //
 // A sequence whose name differs from that -- a column renamed after creation leaves one
 // behind -- is emitted by name. Without this, the export of such a table does not describe
-// it: see the comment on serialSequenceName. OWNED BY is not part of what is emitted, so
+// it: see the comment on schema.SerialSequenceName. OWNED BY is not part of what is emitted, so
 // the column keeps the sequence by naming it in its DEFAULT and not through pg_depend: the
 // comment on the statement below says why, and what that costs.
 //
@@ -904,6 +862,12 @@ func (d *PostgresDatabase) sequences() ([]string, error) {
 		   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
 		   AND n.nspname NOT LIKE 'pg_toast%'
 		   AND n.nspname NOT LIKE 'pg_temp%'
+		   AND NOT EXISTS (
+		     SELECT 1 FROM pg_depend ext
+		      WHERE ext.classid = 'pg_class'::regclass
+		        AND ext.objid = c.oid
+		        AND ext.deptype = 'e'
+		   )
 		 ORDER BY n.nspname, c.relname
 	`)
 	if err != nil {
@@ -926,7 +890,7 @@ func (d *PostgresDatabase) sequences() ([]string, error) {
 		if ownerDeptype.String == "i" {
 			continue
 		}
-		if ownerTable.Valid && name == serialSequenceName(ownerTable.String, ownerColumn.String) {
+		if ownerTable.Valid && name == schemaLib.SerialSequenceName(ownerTable.String, ownerColumn.String) {
 			continue
 		}
 		if d.config.TargetSchema != nil && !slices.Contains(d.config.TargetSchema, schema) {
@@ -1816,10 +1780,10 @@ func (d *PostgresDatabase) getColumnsForTables(tableNames []string) (map[string]
 			// Fold the column into serial only when its sequence carries the name a serial
 			// column on this table would be given. A column renamed after it was created
 			// keeps the old name on its sequence, and folding would drop that name from the
-			// schema -- see serialSequenceName. Such a column is written out in full, as
+			// schema -- see schema.SerialSequenceName. Such a column is written out in full, as
 			// the type plus a DEFAULT nextval() naming the sequence, and sequences() emits
 			// the sequence itself.
-			col.IsAutoIncrement = *ownedSequence == serialSequenceName(relName, col.Name)
+			col.IsAutoIncrement = *ownedSequence == schemaLib.SerialSequenceName(relName, col.Name)
 		}
 		col.Nullable = isNullable == "YES"
 		col.dataType = dataType

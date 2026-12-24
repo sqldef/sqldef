@@ -46,8 +46,9 @@ var (
 		"serial":      "integer",
 		"bigserial":   "bigint",
 	}
-	mssqlDataTypeAliases = map[string]string{}
-	mysqlDataTypeAliases = map[string]string{
+	postgresSerialsByWidth = []string{"smallserial", "serial", "bigserial"}
+	mssqlDataTypeAliases   = map[string]string{}
+	mysqlDataTypeAliases   = map[string]string{
 		"boolean": "tinyint",
 	}
 )

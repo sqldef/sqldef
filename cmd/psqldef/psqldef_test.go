@@ -2884,3 +2884,39 @@ func TestPsqldefSkipViewWithOwners(t *testing.T) {
 	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--skip-view", "--config-inline", "manage: {owner: true, privilege: []}")...)
 	assert.Equal(t, nothingModified, output)
 }
+
+func TestPsqldefSerialAcceptsSequenceOfRenamedColumn(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+		CREATE TABLE users (id serial NOT NULL);
+		ALTER TABLE users RENAME COLUMN id TO user_id;
+	`)
+
+	tu.WriteFile("schema.sql", "CREATE TABLE users (user_id serial NOT NULL);")
+	assert.Equal(t, nothingModified, tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...))
+
+	tu.WriteFile("schema.sql", "CREATE TABLE users (user_id bigserial NOT NULL);")
+	tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...)
+
+	sequence, err := pgQuery(testDatabaseName, "SELECT seqrelid::regclass, seqtypid::regtype FROM pg_sequence")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Equal(t, "users_id_seq\tbigint\n", sequence)
+	assert.Equal(t, nothingModified, tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...))
+}
+
+func TestPsqldefExportLeavesOutSequenceOfExtension(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+		CREATE SEQUENCE ext_seq;
+		ALTER EXTENSION plpgsql ADD SEQUENCE ext_seq;
+	`)
+	t.Cleanup(func() {
+		mustPgExec(testDatabaseName, "ALTER EXTENSION plpgsql DROP SEQUENCE ext_seq; DROP SEQUENCE ext_seq;")
+	})
+
+	assert.NotContains(t, tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export")...), "ext_seq")
+}

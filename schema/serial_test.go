@@ -1,11 +1,11 @@
-package postgres
+package schema
 
 import (
 	"strings"
 	"testing"
 )
 
-// TestSerialSequenceName checks serialSequenceName against the names PostgreSQL itself
+// TestSerialSequenceName checks SerialSequenceName against the names PostgreSQL itself
 // gives a bigserial column. Every want below was read back from pg_class after creating
 // the table on PostgreSQL 16.14, not derived from the rule, because the rule is easy to
 // get wrong: makeObjectName() shortens the table and the column -- the longer one first,
@@ -104,16 +104,16 @@ func TestSerialSequenceName(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			got := serialSequenceName(test.table, test.column)
+			got := SerialSequenceName(test.table, test.column)
 			if got != test.want {
-				t.Errorf("serialSequenceName(%q, %q)\n got %q (%d bytes)\nwant %q (%d bytes)",
+				t.Errorf("SerialSequenceName(%q, %q)\n got %q (%d bytes)\nwant %q (%d bytes)",
 					test.table, test.column, got, len(got), test.want, len(test.want))
 			}
 			// PostgreSQL stores an identifier in NAMEDATALEN bytes including the
 			// terminator, so anything longer than 63 bytes would be cut by the server and
 			// the name psqldef compares against would not be the one it asked for.
 			if len(got) > 63 {
-				t.Errorf("serialSequenceName(%q, %q) returned %d bytes, over the 63 PostgreSQL keeps",
+				t.Errorf("SerialSequenceName(%q, %q) returned %d bytes, over the 63 PostgreSQL keeps",
 					test.table, test.column, len(got))
 			}
 		})

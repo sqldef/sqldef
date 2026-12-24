@@ -632,7 +632,11 @@ manage:
 
 A rule's `target` is a regexp anchored with `^...$` and matched against the sequence name; the first matching rule wins. `manage.sequence` is scoped by schema the same way `manage.function` is: without `target_schema` the rules reach the default schema only, and with `target_schema` set they reach exactly the schemas it names. A sequence no rule matches is excluded from the diff entirely, on both the desired and the current side, so it is neither created, altered nor dropped. The comment of an unmanaged sequence is excluded with it: a comment belongs to the object it describes.
 
-`drop: true` allows `DROP SEQUENCE` for the sequences a rule matches, independently of `--enable-drop`. Without it the drop is reported as skipped.
+`drop: true` allows `DROP SEQUENCE` for the sequences a rule matches, independently of `--enable-drop`. Without it the drop is reported as skipped. A sequence that a column still draws from is not dropped.
+
+Without `manage.sequence`, psqldef creates and alters the sequences the schema declares and leaves every other sequence alone, even with `--enable-drop`.
+
+A column declared as `serial` accepts whichever sequence it already draws from, so a schema that says `bigserial` for a column with a renamed or shared sequence has nothing to change. When such a column gets a wider type, its sequence is widened too; a narrower type leaves the sequence as it is, because another column may use it.
 
 The options of a sequence that already exists are brought in line with the declaration through a single `ALTER SEQUENCE`, since PostgreSQL takes them all in one statement. Only the options a declaration states are compared: `CREATE SEQUENCE s;` against a sequence someone gave a `MAXVALUE` to says nothing about that `MAXVALUE`, so it is left as it is. A schema file produced by `--export` states them all.
 

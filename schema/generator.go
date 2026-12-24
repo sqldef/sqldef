@@ -126,6 +126,7 @@ type Generator struct {
 
 	desiredSequences []*CreateSequence
 	currentSequences []*CreateSequence
+	sequenceUsers    []sequenceUser
 
 	desiredPartitionOfs []*CreatePartitionOf
 	currentPartitionOfs []*CreatePartitionOf
@@ -278,6 +279,9 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	}
 	// Build index-to-table mapping before any tables are dropped
 	generator.buildIndexToTableMap()
+	if mode == GeneratorModePostgres {
+		generator.sequenceUsers = generator.collectSequenceUsers()
+	}
 	return generator.generateDDLs(desiredDDLs)
 }
 
@@ -836,12 +840,17 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 		ddls = append(ddls, dropObjectStatement{d: g.dialect, kind: "DOMAIN", name: currentDomain.name})
 	}
 
-	// Clean up obsoleted sequences
-	for _, currentSequence := range g.currentSequences {
-		if g.findSequenceByName(g.desiredSequences, currentSequence.name) != nil {
-			continue
+	// Clean up obsoleted sequences. Without manage.sequence, an undeclared sequence is left alone:
+	// a schema written before sequences were managed cannot have declared it.
+	if g.config.ManageSequences != nil {
+		for _, currentSequence := range g.currentSequences {
+			if g.findSequenceByName(g.desiredSequences, currentSequence.name) != nil {
+				continue
+			}
+			if drop := g.dropSequence(currentSequence.name); drop != nil {
+				ddls = append(ddls, drop)
+			}
 		}
-		ddls = append(ddls, dropObjectStatement{d: g.dialect, kind: "SEQUENCE", name: currentSequence.name})
 	}
 
 	// Clean up obsoleted extensions
@@ -915,6 +924,10 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 		if g.isCommentOnDroppedIndex(currentComment) {
 			slog.Debug("Skipping comment cleanup for dropped index",
 				"object", currentComment.comment.Object)
+			continue
+		}
+
+		if g.isCommentOnUndeclaredSequence(currentComment) {
 			continue
 		}
 
@@ -1169,7 +1182,11 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 					g.renameCurrentPrivilegeColumn(desired.table.name, desiredColumn.renamedFrom, desiredColumn.name)
 
 					// After renaming, check if type/constraints need to be changed
-					if !g.haveSameDataType(*renameFromColumn, desiredColumn) || !g.haveSameColumnCollation(*renameFromColumn, desiredColumn) {
+					alignedColumn, alignedDesired, serialSequence := g.alignSerial(desired.table.name, *renameFromColumn, desiredColumn)
+					renameFromColumn, desiredColumn = &alignedColumn, alignedDesired
+					if isPostgresSerialType(renameFromColumn.typeName) && isPostgresSerialType(desiredColumn.typeName) {
+						ddls = g.appendSerialTypeChange(ddls, &currentTable, *renameFromColumn, desired.table.name, desiredColumn, serialSequence)
+					} else if !g.haveSameDataType(*renameFromColumn, desiredColumn) || !g.haveSameColumnCollation(*renameFromColumn, desiredColumn) {
 						ddls = g.appendColumnTypeChange(ddls, currentTable.name, renameFromColumn.name,
 							g.alterTable(desired.table.name, alterColumnTypeAction{column: g.withKeptCollation(*renameFromColumn, desiredColumn)}))
 					}
@@ -1326,6 +1343,8 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 					ddls = append(ddls, g.alterTable(desired.table.name, addColumnUniqueKeyAction{column: desiredColumn.name}))
 				}
 			case GeneratorModePostgres:
+				alignedColumn, alignedDesired, serialSequence := g.alignSerial(desired.table.name, *currentColumn, desiredColumn)
+				currentColumn, desiredColumn = &alignedColumn, alignedDesired
 				slog.Debug("Comparing column types",
 					"table", desired.table.name.RawString(),
 					"column", currentColumn.name.Name,
@@ -1340,11 +1359,7 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 				if !g.haveSameDataType(*currentColumn, desiredColumn) || !g.haveSameColumnCollation(*currentColumn, desiredColumn) {
 					// Serial types require changing both column type and sequence type
 					if isPostgresSerialType(currentColumn.typeName) && isPostgresSerialType(desiredColumn.typeName) {
-						underlyingType := getSerialUnderlyingType(desiredColumn.typeName)
-						ddls = g.appendColumnTypeChange(ddls, currentTable.name, currentColumn.name,
-							g.alterTable(desired.table.name, alterColumnTypeAction{column: desiredColumn, serialType: underlyingType}),
-							alterSequenceStatement{d: g.dialect, table: desired.table.name, column: desiredColumn.name, underlyingType: underlyingType},
-						)
+						ddls = g.appendSerialTypeChange(ddls, &currentTable, *currentColumn, desired.table.name, desiredColumn, serialSequence)
 					} else {
 						usingClause, enumInvolved := g.classifyEnumTypeChange(*currentColumn, desiredColumn)
 						enumTypeChange = enumInvolved
@@ -3447,7 +3462,7 @@ func (g *Generator) generateDDLsForCreateSequence(desired *CreateSequence) ([]st
 		if options := sequenceOptionChanges(currentSequence.options, desired.options); len(options) > 0 {
 			ddls = append(ddls, alterSequenceOptionsStatement{d: g.dialect, sequence: desired.name, options: options})
 		}
-	} else {
+	} else if !g.findSerialSequence(desired.name) {
 		ddls = append(ddls, inputStatement{statement: desired.statement})
 	}
 	if g.findSequenceByName(g.desiredSequences, desired.name) == nil {
