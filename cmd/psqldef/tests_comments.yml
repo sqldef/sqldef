@@ -620,3 +620,54 @@ UpdateCommentWithBackslash:
     COMMENT ON TABLE public.t IS 'a\b\c';
   down: |
     COMMENT ON TABLE public.t IS 'a\b';
+
+CommentOnSchema:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE SCHEMA app;
+    CREATE SCHEMA "Quoted";
+    COMMENT ON SCHEMA "Quoted" IS 'before';
+  desired: |
+    CREATE SCHEMA app;
+    CREATE SCHEMA "Quoted";
+    CREATE SCHEMA fresh;
+    COMMENT ON SCHEMA app IS 'it''s new';
+    COMMENT ON SCHEMA "Quoted" IS 'after';
+    COMMENT ON SCHEMA fresh IS 'fresh';
+  up: |
+    CREATE SCHEMA fresh;
+    COMMENT ON SCHEMA app IS 'it''s new';
+    COMMENT ON SCHEMA "Quoted" IS 'after';
+    COMMENT ON SCHEMA fresh IS 'fresh';
+  down: |
+    COMMENT ON SCHEMA "Quoted" IS 'before';
+
+RemoveCommentOnSchema:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE SCHEMA app;
+    COMMENT ON SCHEMA app IS 'x';
+  desired: |
+    CREATE SCHEMA app;
+    COMMENT ON SCHEMA app IS NULL;
+  up: |
+    COMMENT ON SCHEMA app IS NULL;
+  down: |
+    COMMENT ON SCHEMA app IS 'x';
+
+UndeclaredCommentOnSchemaIsLeftAlone:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE SCHEMA app;
+    COMMENT ON SCHEMA app IS 'x';
+  desired: |
+    CREATE SCHEMA app;
+  up: ""
+  down: ""
+
+InitialCommentOnPublicSchema:
+  legacy_ignore_quotes: false
+  desired: |
+    COMMENT ON SCHEMA public IS 'standard public schema';
+  up: ""
+  down: ""

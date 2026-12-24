@@ -707,10 +707,10 @@ func (d *PostgresDatabase) materializedViews() ([]string, error) {
 
 func (d *PostgresDatabase) schemas() ([]string, error) {
 	rows, err := d.db.Query(`
-		SELECT nspname
+		SELECT nspname, obj_description(oid, 'pg_namespace')
 		FROM pg_namespace
 		WHERE nspname NOT LIKE 'pg\_%'
-		AND nspname not in ('information_schema', 'public', 'sys')
+		AND nspname not in ('information_schema', 'sys')
 		ORDER BY nspname;
 	`)
 	if err != nil {
@@ -721,20 +721,25 @@ func (d *PostgresDatabase) schemas() ([]string, error) {
 	var ddls []string
 	for rows.Next() {
 		var name string
-		if err := rows.Scan(&name); err != nil {
+		var comment sql.NullString
+		if err := rows.Scan(&name, &comment); err != nil {
 			return nil, err
 		}
 		// Apply the same TargetSchema filter as the other export helpers.
 		if d.config.TargetSchema != nil && !slices.Contains(d.config.TargetSchema, name) {
 			continue
 		}
-		ddls = append(
-			ddls, fmt.Sprintf(
-				"CREATE SCHEMA %s;", d.quoteIdentifierIfNeeded(name),
-			),
-		)
+		if name == "public" {
+			// Every database has this schema, with this comment
+			comment.Valid = comment.Valid && comment.String != schemaLib.PublicSchemaComment
+		} else {
+			ddls = append(ddls, fmt.Sprintf("CREATE SCHEMA %s;", d.quoteIdentifierIfNeeded(name)))
+		}
+		if comment.Valid {
+			ddls = append(ddls, fmt.Sprintf("COMMENT ON SCHEMA %s IS %s;", d.quoteIdentifierIfNeeded(name), schemaLib.StringConstant(comment.String)))
+		}
 	}
-	return ddls, nil
+	return ddls, rows.Err()
 }
 
 func (d *PostgresDatabase) extensions() ([]string, error) {

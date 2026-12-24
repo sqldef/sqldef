@@ -1067,6 +1067,14 @@ comment_statement:
       },
     }
   }
+| COMMENT_KEYWORD ON SCHEMA sql_id IS STRING
+  {
+    $$ = &DDL{Action: CommentOn, Comment: &Comment{ObjectType: "OBJECT_SCHEMA", Object: []Ident{$4}, Comment: $6}}
+  }
+| COMMENT_KEYWORD ON SCHEMA sql_id IS NULL
+  {
+    $$ = &DDL{Action: CommentOn, Comment: &Comment{ObjectType: "OBJECT_SCHEMA", Object: []Ident{$4}}}
+  }
 | COMMENT_KEYWORD ON SEQUENCE table_name IS STRING
   {
     var obj []Ident

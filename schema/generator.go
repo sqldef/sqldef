@@ -932,6 +932,11 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 			continue
 		}
 
+		// Schema files written before these comments were managed cannot have declared them
+		if currentComment.comment.ObjectType == "OBJECT_SCHEMA" {
+			continue
+		}
+
 		if g.isCommentOnHeldBackIndex(currentComment) {
 			slog.Debug("Skipping comment cleanup for held back index",
 				"object", currentComment.comment.Object)
@@ -3670,6 +3675,11 @@ func (g *Generator) generateDDLsForComment(desired *Comment) ([]string, error) {
 
 	currentComment := g.findCommentByObject(g.currentComments, &desired.comment)
 
+	// The export leaves the initial comment of the public schema out
+	if currentComment == nil && isInitialPublicSchemaComment(&desired.comment) {
+		return ddls, nil
+	}
+
 	// If both current and desired comments are NULL/empty, no change is needed.
 	if currentComment == nil && desired.comment.Comment == "" {
 		return ddls, nil
@@ -3682,6 +3692,13 @@ func (g *Generator) generateDDLsForComment(desired *Comment) ([]string, error) {
 	}
 
 	return ddls, nil
+}
+
+// PublicSchemaComment is the comment that PostgreSQL gives the public schema of a new database.
+const PublicSchemaComment = "standard public schema"
+
+func isInitialPublicSchemaComment(comment *parser.Comment) bool {
+	return comment.ObjectType == "OBJECT_SCHEMA" && comment.Comment == PublicSchemaComment && comment.Object[0].Name == "public"
 }
 
 // escapeCommentObjectParts returns the escaped object parts for a COMMENT statement.
@@ -8020,7 +8037,7 @@ func FilterOwners(ddls []DDL, config database.GeneratorConfig) []DDL {
 	})
 }
 
-// FilterSchemas drops CREATE SCHEMA for names outside TargetSchema.
+// FilterSchemas drops CREATE SCHEMA and COMMENT ON SCHEMA for names outside TargetSchema.
 // Export already omits those schemas. A desired file that still declares one
 // would try to create a schema that already exists.
 func FilterSchemas(ddls []DDL, config database.GeneratorConfig) []DDL {
@@ -8031,6 +8048,10 @@ func FilterSchemas(ddls []DDL, config database.GeneratorConfig) []DDL {
 	for _, ddl := range ddls {
 		schema, ok := ddl.(*Schema)
 		if ok && !slices.Contains(config.TargetSchema, schema.schema.Name) {
+			continue
+		}
+		comment, ok := ddl.(*Comment)
+		if ok && comment.comment.ObjectType == "OBJECT_SCHEMA" && !slices.Contains(config.TargetSchema, comment.comment.Object[0].Name) {
 			continue
 		}
 		filtered = append(filtered, ddl)

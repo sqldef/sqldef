@@ -1091,6 +1091,8 @@ func (p PostgresParser) parseCommentStmt(stmt *pgquery.CommentStmt) (parser.Stat
 		if err != nil {
 			return nil, err
 		}
+	case *pgquery.Node_String_:
+		object = []parser.Ident{database.NewIdentWithQuoteDetected(node.String_.Sval)}
 	default:
 		return nil, fmt.Errorf("unknown node in parseColumnStmt: %#v", node)
 	}
