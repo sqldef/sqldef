@@ -2299,3 +2299,29 @@ func TestNormalizeExprKeepsFunctionArgumentsUnaliased(t *testing.T) {
 	}}
 	assert.Equal(t, "jsonb_build_object('version', 1)", parser.String(normalizeExpr(expr, GeneratorModePostgres)))
 }
+
+// A current schema read from a file can have unnamed table CHECKs, which an empty name must not match.
+func TestMssqlUnnamedColumnCheckDoesNotReplaceUnnamedTableCheck(t *testing.T) {
+	current := `CREATE TABLE products (
+		price int,
+		cost int,
+		CHECK (price < cost)
+	);`
+	desired := `CREATE TABLE products (
+		price int CHECK (price > 0),
+		cost int,
+		CHECK (price < cost)
+	);`
+
+	ddls, err := GenerateIdempotentDDLs(
+		GeneratorModeMssql,
+		database.NewParser(parser.ParserModeMssql),
+		desired,
+		current,
+		database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: false},
+		"dbo",
+	)
+
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ALTER TABLE dbo.products ADD CONSTRAINT products_price_check CHECK (price > 0)"}, ddls)
+}

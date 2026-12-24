@@ -1453,7 +1453,19 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 					ddls = append(ddls, g.alterTable(desired.table.name, action))
 				}
 
-				if !g.areSameCheckDefinition(currentColumn.check, desiredColumn.check) {
+				// mssqldef exports the CHECKs of a column that has several as table constraints
+				currentCheck := currentColumn.check
+				if currentCheck == nil && desiredColumn.check != nil {
+					// A current schema read from a file can have unnamed CHECKs, which an empty name would match
+					if !desiredColumn.check.constraintName.IsEmpty() {
+						currentCheck = g.findCheckConstraintByName(currentTable.checks, desiredColumn.check.constraintName)
+					}
+					if currentCheck == nil {
+						currentCheck = g.findCheckConstraintByDefinitionInList(currentTable.checks, desiredColumn.check)
+					}
+				}
+
+				if !g.areSameCheckDefinition(currentCheck, desiredColumn.check) {
 					// For MSSQL, column-level CHECKs might actually be table-level CHECKs that MSSQL converted
 					// Check if the current column-level CHECK matches a table-level CHECK in desired
 					skipDrop := false
@@ -1472,10 +1484,10 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 						tableName := desired.table.name.Name.Name
 						columnNameForCheck := desiredColumn.name.Name
 						constraintNameIdent := buildMssqlCheckConstraintName(tableName, columnNameForCheck)
-						if currentColumn.check != nil {
-							currentConstraintNameIdent := currentColumn.check.constraintName
+						if currentCheck != nil {
+							currentConstraintNameIdent := currentCheck.constraintName
 							if currentConstraintNameIdent.IsEmpty() {
-								currentConstraintNameIdent = Ident{Name: currentColumn.check.constraintName.Name, Quoted: false}
+								currentConstraintNameIdent = Ident{Name: currentCheck.constraintName.Name, Quoted: false}
 							}
 							ddls = append(ddls, g.alterTable(desired.table.name, dropConstraintAction{name: currentConstraintNameIdent}))
 						}
