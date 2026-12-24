@@ -773,3 +773,272 @@ CreateTableEndingWithLineComment:
   down: |
     DROP TABLE public.t;
     DROP TABLE public.u;
+
+CreateTableWithColumnStatisticsTarget:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+    ALTER TABLE users ALTER COLUMN name SET STATISTICS 1000;
+  up: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+    ALTER TABLE ONLY public.users ALTER COLUMN name SET STATISTICS 1000;
+  down: |
+    DROP TABLE public.users;
+
+AddColumnWithStatisticsTarget:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (
+      id bigint NOT NULL
+    );
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+    ALTER TABLE users ALTER COLUMN name SET STATISTICS 1000;
+  up: |
+    ALTER TABLE public.users ADD COLUMN name text;
+    ALTER TABLE ONLY public.users ALTER COLUMN name SET STATISTICS 1000;
+  down: |
+    ALTER TABLE public.users DROP COLUMN name;
+
+SetColumnStatisticsTarget:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+    ALTER TABLE users ALTER COLUMN name SET STATISTICS 1000;
+  up: |
+    ALTER TABLE ONLY public.users ALTER COLUMN name SET STATISTICS 1000;
+  down: |
+    ALTER TABLE ONLY public.users ALTER COLUMN name SET STATISTICS -1;
+
+ChangeOneOfTwoColumnStatisticsTargets:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text,
+      email text
+    );
+    ALTER TABLE users ALTER COLUMN name SET STATISTICS 1000;
+    ALTER TABLE users ALTER COLUMN email SET STATISTICS 500;
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text,
+      email text
+    );
+    ALTER TABLE users ALTER COLUMN name SET STATISTICS 1000;
+    ALTER TABLE users ALTER COLUMN email SET STATISTICS 1000;
+  up: |
+    ALTER TABLE ONLY public.users ALTER COLUMN email SET STATISTICS 1000;
+  down: |
+    ALTER TABLE ONLY public.users ALTER COLUMN email SET STATISTICS 500;
+
+SetColumnStatisticsTargetToZero:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+    ALTER TABLE users ALTER COLUMN name SET STATISTICS 0;
+  up: |
+    ALTER TABLE ONLY public.users ALTER COLUMN name SET STATISTICS 0;
+  down: |
+    ALTER TABLE ONLY public.users ALTER COLUMN name SET STATISTICS -1;
+
+DefaultColumnStatisticsTargetIsNoOp:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+    ALTER TABLE users ALTER COLUMN name SET STATISTICS -1;
+  up: ""
+  down: ""
+
+SetColumnStatisticsTargetWithoutColumnKeyword:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+    ALTER TABLE users ALTER name SET STATISTICS 1000;
+  up: |
+    ALTER TABLE ONLY public.users ALTER COLUMN name SET STATISTICS 1000;
+  down: |
+    ALTER TABLE ONLY public.users ALTER COLUMN name SET STATISTICS -1;
+
+ResetColumnStatisticsTargetWithDefaultKeyword:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+    ALTER TABLE users ALTER COLUMN name SET STATISTICS 1000;
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+    ALTER TABLE users ALTER COLUMN name SET STATISTICS DEFAULT;
+  up: |
+    ALTER TABLE ONLY public.users ALTER COLUMN name SET STATISTICS -1;
+  down: |
+    ALTER TABLE ONLY public.users ALTER COLUMN name SET STATISTICS 1000;
+
+ColumnStatisticsTargetAboveMaximumIsLoweredToMaximum:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+    ALTER TABLE users ALTER COLUMN name SET STATISTICS 10001;
+  up: |
+    ALTER TABLE ONLY public.users ALTER COLUMN name SET STATISTICS 10000;
+  down: |
+    ALTER TABLE ONLY public.users ALTER COLUMN name SET STATISTICS -1;
+
+SetColumnStatisticsTargetWithOnlyAndSchema:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+    ALTER TABLE ONLY public.users ALTER COLUMN name SET STATISTICS 1000;
+  up: |
+    ALTER TABLE ONLY public.users ALTER COLUMN name SET STATISTICS 1000;
+  down: |
+    ALTER TABLE ONLY public.users ALTER COLUMN name SET STATISTICS -1;
+
+SetColumnStatisticsTargetInNonPublicSchema:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE SCHEMA app;
+    CREATE TABLE app.users (
+      id bigint NOT NULL,
+      name text
+    );
+  desired: |
+    CREATE SCHEMA app;
+    CREATE TABLE app.users (
+      id bigint NOT NULL,
+      name text
+    );
+    ALTER TABLE app.users ALTER COLUMN name SET STATISTICS 1000;
+  up: |
+    ALTER TABLE ONLY app.users ALTER COLUMN name SET STATISTICS 1000;
+  down: |
+    ALTER TABLE ONLY app.users ALTER COLUMN name SET STATISTICS -1;
+
+SetColumnStatisticsTargetOnQuotedIdentifiers:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE "Users" (
+      id bigint NOT NULL,
+      "Name" text
+    );
+  desired: |
+    CREATE TABLE "Users" (
+      id bigint NOT NULL,
+      "Name" text
+    );
+    ALTER TABLE "Users" ALTER COLUMN "Name" SET STATISTICS 1000;
+  up: |
+    ALTER TABLE ONLY public."Users" ALTER COLUMN "Name" SET STATISTICS 1000;
+  down: |
+    ALTER TABLE ONLY public."Users" ALTER COLUMN "Name" SET STATISTICS -1;
+
+SetColumnStatisticsTargetInLegacyMode:
+  legacy_ignore_quotes: true
+  current: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+    ALTER TABLE users ALTER COLUMN name SET STATISTICS 1000;
+  up: |
+    ALTER TABLE ONLY "public"."users" ALTER COLUMN "name" SET STATISTICS 1000;
+  down: |
+    ALTER TABLE ONLY "public"."users" ALTER COLUMN "name" SET STATISTICS -1;
+
+SetColumnStatisticsTargetOnMissingColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+    ALTER TABLE users ALTER COLUMN missing SET STATISTICS 1000;
+  error: "ALTER TABLE ... ALTER COLUMN ... SET STATISTICS performed for a column that is not in CREATE TABLE: ALTER TABLE users ALTER COLUMN missing SET STATISTICS 1000"
+
+SetColumnStatisticsTargetOnMissingTable:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL,
+      name text
+    );
+    ALTER TABLE missing ALTER COLUMN name SET STATISTICS 1000;
+  error: "ALTER TABLE ... ALTER COLUMN ... SET STATISTICS performed before CREATE TABLE: ALTER TABLE missing ALTER COLUMN name SET STATISTICS 1000"
