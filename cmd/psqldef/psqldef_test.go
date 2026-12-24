@@ -1565,8 +1565,6 @@ func TestPsqldefManageSequenceWithTargetSchema(t *testing.T) {
 	assert.NotContains(t, export, "other_seq")
 	assert.NotContains(t, export, "app_outside_seq")
 
-	// A managed sequence missing from desired is a drop candidate, held back
-	// without drop:true on the rule; the unmanaged ones stay out of the diff.
 	tu.WriteFile("schema.sql", tu.StripHeredoc(`
 		CREATE SCHEMA schema_a;
 		CREATE SEQUENCE schema_a.app_order_seq;
@@ -1574,9 +1572,7 @@ func TestPsqldefManageSequenceWithTargetSchema(t *testing.T) {
 	))
 
 	dryRun := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--dry-run", "--file", "schema.sql", "--config-inline", config)...)
-	assert.Contains(t, dryRun, `-- Skipped: DROP SEQUENCE "schema_a"."app_stale_seq";`)
-	assert.NotContains(t, dryRun, "other_seq")
-	assert.NotContains(t, dryRun, "app_outside_seq")
+	assert.Equal(t, nothingModified, dryRun)
 }
 
 func TestPsqldefConfigIncludesTargetSchemaWithViews(t *testing.T) {
@@ -2946,19 +2942,6 @@ func TestPsqldefColumnOwningAnotherSequence(t *testing.T) {
 	assert.Equal(t, export, tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export")...))
 }
 
-func TestPsqldefKeepsSequenceOfSkippedTable(t *testing.T) {
-	resetTestDatabase()
-
-	mustPgExec(testDatabaseName, `
-		CREATE SEQUENCE shared_seq;
-		CREATE TABLE legacy (id bigint NOT NULL DEFAULT nextval('shared_seq'));
-	`)
-
-	tu.WriteFile("schema.sql", "")
-	config := "skip_tables: public.legacy\nenable_drop: true\nmanage: {sequence: [{drop: true}]}"
-	assert.Equal(t, nothingModified, tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--config-inline", config)...))
-}
-
 func TestPsqldefExportSequenceUsedInsideExpression(t *testing.T) {
 	resetTestDatabase()
 
@@ -2967,13 +2950,11 @@ func TestPsqldefExportSequenceUsedInsideExpression(t *testing.T) {
 		CREATE SEQUENCE t_code_seq OWNED BY t.code;
 		ALTER TABLE t ALTER COLUMN code SET DEFAULT 'A-' || nextval('t_code_seq');
 		CREATE TABLE s (id serial NOT NULL);
-		COMMENT ON SEQUENCE s_id_seq IS 'x';
 	`)
 
 	export := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export")...)
 	assert.Contains(t, export, `CREATE SEQUENCE "public"."t_code_seq"`)
 	assert.NotContains(t, export, `CREATE SEQUENCE "public"."s_id_seq"`)
-	assert.Contains(t, export, `COMMENT ON SEQUENCE "public"."s_id_seq" IS 'x'`)
 
 	tu.WriteFile("schema.sql", export)
 	assert.Equal(t, nothingModified, tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...))
@@ -2995,4 +2976,40 @@ func TestPsqldefPgqueryIgnoresSequences(t *testing.T) {
 
 	tu.WriteFile("schema.sql", "CREATE TABLE a (id bigint NOT NULL);")
 	assert.Equal(t, nothingModified, tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...))
+}
+
+func TestPsqldefUnsupportedSequenceIsNotIgnored(t *testing.T) {
+	resetTestDatabase()
+	t.Setenv("PSQLDEF_PARSER", "auto")
+
+	for sql, message := range map[string]string{
+		"CREATE UNLOGGED SEQUENCE s;":                                  "syntax error",
+		"CREATE TABLE t (id bigint); CREATE SEQUENCE s OWNED BY t.id;": "CREATE SEQUENCE ... OWNED BY a column is not supported",
+	} {
+		tu.WriteFile("schema.sql", sql)
+		out, err := tu.Execute("./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...)
+		assert.Error(t, err)
+		assert.Contains(t, out, message)
+	}
+}
+
+func TestPsqldefRebuiltSequenceHasItsOwner(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+		CREATE TABLE a (id bigserial NOT NULL, n int);
+		ALTER TABLE a RENAME id TO no;
+		ALTER TABLE a OWNER TO readonly_user;
+	`)
+
+	config := "manage: {owner: true, privilege: []}"
+	export := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export", "--config-inline", config)...)
+	assert.Contains(t, export, `ALTER SEQUENCE "public"."a_id_seq" OWNER TO`)
+	tu.WriteFile("schema.sql", export)
+	assert.Equal(t, nothingModified, tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--config-inline", config)...))
+
+	resetTestDatabase()
+	tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--config-inline", config)...)
+	mustPgExec(testDatabaseName, "SET ROLE readonly_user; INSERT INTO a (n) VALUES (1); RESET ROLE;")
+	assert.Equal(t, export, tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export", "--config-inline", config)...))
 }

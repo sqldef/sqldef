@@ -124,11 +124,9 @@ type Generator struct {
 	desiredDomains []*Domain
 	currentDomains []*Domain
 
-	desiredSequences     []*CreateSequence
-	currentSequences     []*CreateSequence
-	sequenceUsers        []sequenceUser // in the current schema
-	desiredSequenceUsers []sequenceUser
-	droppedSequences     []QualifiedName
+	desiredSequences []*CreateSequence
+	currentSequences []*CreateSequence
+	sequenceUsers    []sequenceUser // in the current schema
 
 	desiredPartitionOfs []*CreatePartitionOf
 	currentPartitionOfs []*CreatePartitionOf
@@ -282,11 +280,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	}
 	// Build index-to-table mapping before any tables are dropped
 	generator.buildIndexToTableMap()
-	for _, user := range sequenceUsers {
-		user.managed = generator.isManagedSequenceUser(user)
-		generator.sequenceUsers = append(generator.sequenceUsers, user)
-	}
-	generator.desiredSequenceUsers = collectSequenceUsers(desiredDDLs, mode)
+	generator.sequenceUsers = sequenceUsers
 	return generator.generateDDLs(desiredDDLs)
 }
 
@@ -317,6 +311,8 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	viewDDLs := []statement{}
 	viewTriggerDDLs := []statement{}
 	ownerDDLs := []statement{} // Owners must come after CREATE VIEW, which resets them
+	// PostgreSQL refuses to give a sequence another owner than that of the table it is tied to
+	sequenceOwnerDDLs := []statement{}
 	metadataDDLs := []statement{}
 
 	// bulkAlter fuses per-table ALTER TABLE actions when --bulk-alter is set (MySQL only).
@@ -439,7 +435,11 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
-			ownerDDLs = append(ownerDDLs, ddls...)
+			if desired.sequence {
+				sequenceOwnerDDLs = append(sequenceOwnerDDLs, ddls...)
+			} else {
+				ownerDDLs = append(ownerDDLs, ddls...)
+			}
 		case *SetRowLevelSecurity:
 			rlsDDLs, err := g.generateDDLsForSetRowLevelSecurity(desired)
 			if err != nil {
@@ -488,9 +488,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 			}
 			interDDLs = append(interDDLs, domainDDLs...)
 		case *CreateSequence:
-			sequenceDDLs, ownedByDDLs := g.generateDDLsForCreateSequence(desired)
-			interDDLs = append(interDDLs, sequenceDDLs...)
-			metadataDDLs = append(metadataDDLs, ownedByDDLs...)
+			interDDLs = append(interDDLs, g.generateDDLsForCreateSequence(desired)...)
 		case *Comment:
 			commentDDLs, err := g.generateDDLsForComment(desired)
 			if err != nil {
@@ -548,6 +546,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	ddls = append(ddls, metadataDDLs...)
 	// After viewDDLs: a recreated view is owned by the connecting role until this runs.
 	ddls = append(ddls, ownerDDLs...)
+	ddls = append(ddls, sequenceOwnerDDLs...)
 	ddls = append(ddls, indexDDLs...)
 	ddls = append(ddls, indexCommentDDLs...) // Index comments must come after CREATE INDEX
 	ddls = append(ddls, foreignKeyDDLs...)
@@ -843,19 +842,6 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 		ddls = append(ddls, dropObjectStatement{d: g.dialect, kind: "DOMAIN", name: currentDomain.name})
 	}
 
-	// Clean up obsoleted sequences. Without manage.sequence, an undeclared sequence is left alone:
-	// a schema written before sequences were managed cannot have declared it.
-	if g.config.ManageSequences != nil {
-		for _, sequence := range g.obsoleteSequences() {
-			if drop := g.dropSequence(sequence); drop != nil {
-				ddls = append(ddls, drop)
-				if !heldBack(g.config, drop) {
-					g.droppedSequences = append(g.droppedSequences, sequence)
-				}
-			}
-		}
-	}
-
 	// Clean up obsoleted extensions
 	for _, currentExtension := range g.currentExtensions {
 		if g.findExtensionByName(g.desiredExtensions, currentExtension.extension.Name) != nil {
@@ -958,7 +944,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 
 	if g.mode == GeneratorModePostgres {
 		for _, currentPriv := range g.currentPrivileges {
-			if g.isPrivilegeOnDroppedTable(currentPriv) || g.isPrivilegeOnDroppedSequence(currentPriv) {
+			if g.isPrivilegeOnDroppedTable(currentPriv) {
 				continue
 			}
 			// Check each grantee individually for orphaned privileges
@@ -1020,11 +1006,6 @@ func heldBack(config database.GeneratorConfig, s statement) bool {
 	case dropExtensionStatement:
 		if config.ManageExtensions != nil && !ruleAllowsDrop(*config.ManageExtensions, s.name.Name) {
 			return true
-		}
-	case dropObjectStatement:
-		// A rule names the sequence alone, whatever its schema, as manage.function does.
-		if s.kind == "SEQUENCE" && config.ManageSequences != nil {
-			return !ruleAllowsDrop(*config.ManageSequences, s.name.Name.Name)
 		}
 	}
 	return !config.EnableDrop
@@ -2324,6 +2305,22 @@ func (g *Generator) keepsUnmanagedOwner(desired *SetTableOwner, currentOwner str
 	return true
 }
 
+func (g *Generator) generateDDLsForSetSequenceOwner(desired *SetTableOwner) []statement {
+	current := g.findSequenceByName(g.currentSequences, desired.tableName)
+	if current == nil {
+		// The sequence of a serial column has the owner of its table
+		if g.isSerialSequence(desired.tableName) {
+			return nil
+		}
+		return []statement{inputStatement{statement: desired.statement}}
+	}
+	if current.owner == desired.owner || g.keepsUnmanagedOwner(desired, current.owner) {
+		return nil
+	}
+	current.owner = desired.owner
+	return []statement{inputStatement{statement: desired.statement}}
+}
+
 // generateDDLsForSetTableOwner converges the owner of a table or view when the
 // desired schema declares one (declare-to-manage: undeclared objects are left
 // untouched). Ownership has to be managed for this, because --export only emits current owners
@@ -2333,6 +2330,9 @@ func (g *Generator) generateDDLsForSetTableOwner(desired *SetTableOwner) ([]stat
 	// every SetTableOwner in before the diff runs. Only the current side has to be updated, so
 	// that a second declaration for the same object does not emit the ALTER again.
 	var ddls []statement
+	if desired.sequence {
+		return g.generateDDLsForSetSequenceOwner(desired), nil
+	}
 	if currentTable := g.findTableByName(g.currentTables, desired.tableName); currentTable != nil {
 		if g.findTableByName(g.desiredTables, desired.tableName) == nil {
 			return nil, fmt.Errorf("ALTER TABLE ... OWNER TO is performed before create table '%s': '%s'", desired.tableName.RawString(), desired.statement)
@@ -3465,55 +3465,29 @@ func (g *Generator) generateDDLsForCreateDomain(desired *Domain) ([]statement, e
 
 // generateDDLsForCreateSequence emits the declaration of a sequence the current schema
 // does not have, or an ALTER SEQUENCE bringing the options of one it already has in line
-// with the declaration. OWNED BY needs the table, whose DEFAULT needs the sequence, so it is
-// returned on its own to run after the tables.
-func (g *Generator) generateDDLsForCreateSequence(desired *CreateSequence) (ddls, ownedBy []statement) {
-	current := g.findSequenceByName(g.currentSequences, desired.name)
-	isSerial := g.isSerialSequence(desired.name)
-	if current != nil {
-		if options := sequenceOptionChanges(current.options, desired.options); len(options) > 0 {
+// with the declaration.
+func (g *Generator) generateDDLsForCreateSequence(desired *CreateSequence) []statement {
+	var ddls []statement
+
+	if currentSequence := g.findSequenceByName(g.currentSequences, desired.name); currentSequence != nil {
+		if options := sequenceOptionChanges(currentSequence.options, desired.options); len(options) > 0 {
 			ddls = append(ddls, alterSequenceStatement{d: g.dialect, sequence: desired.name, options: options})
 		}
-	} else if isSerial {
+	} else if g.isSerialSequence(desired.name) {
 		if options := sequenceOptionChanges(&Sequence{}, desired.options); len(options) > 0 {
 			slog.Warn("the options of a sequence that a serial column owns are not compared", "sequence", desired.name.RawString(), "options", strings.Join(options, " "))
 		}
-	} else if desired.ownedByColumn() {
-		ddls = append(ddls, rawStatement(g.createSequenceWithoutOwner(desired)))
+		if g.losesOwner(desired.name) {
+			ddls = append(ddls, alterSequenceStatement{d: g.dialect, sequence: desired.name, options: []string{"OWNED BY NONE"}})
+		}
 	} else {
 		ddls = append(ddls, inputStatement{statement: desired.statement})
 	}
-
-	losesOwner := g.losesOwner(desired.name)
-	if desired.ownedByColumn() && (losesOwner || current == nil && !isSerial) {
-		var column []string
-		for _, ident := range desired.options.OwnedBy {
-			column = append(column, g.dialect.escapeSQLIdent(ident))
-		}
-		ownedBy = append(ownedBy, alterSequenceStatement{d: g.dialect, sequence: desired.name, options: []string{"OWNED BY " + strings.Join(column, ".")}})
-	} else if losesOwner {
-		ddls = append(ddls, alterSequenceStatement{d: g.dialect, sequence: desired.name, options: []string{"OWNED BY NONE"}})
-	}
-
 	if g.findSequenceByName(g.desiredSequences, desired.name) == nil {
 		g.desiredSequences = append(g.desiredSequences, desired)
 	}
-	return ddls, ownedBy
-}
 
-func (g *Generator) createSequenceWithoutOwner(sequence *CreateSequence) string {
-	ddl := "CREATE SEQUENCE "
-	if sequence.ifNotExists {
-		ddl += "IF NOT EXISTS "
-	}
-	ddl += g.dialect.escapeQualifiedName(sequence.name)
-	if sequence.options.Type != "" {
-		ddl += " AS " + sequence.options.Type
-	}
-	if clause := generateSequenceClause(sequence.options); clause != "" {
-		ddl += " " + clause
-	}
-	return ddl
+	return ddls
 }
 
 // sequenceOptionChanges returns the options an ALTER SEQUENCE needs to bring current in
@@ -3618,6 +3592,10 @@ func (g *Generator) findDomainConstraintByExpression(constraints []DomainConstra
 
 func (g *Generator) generateDDLsForComment(desired *Comment) ([]string, error) {
 	ddls := []string{}
+
+	if err := g.checkSequenceComment(desired); err != nil {
+		return nil, err
+	}
 
 	if g.isCommentOnHeldBackIndex(desired) {
 		return ddls, nil
@@ -4781,7 +4759,15 @@ func aggregateDDLsToSchema(ddls []DDL, mode GeneratorMode, defaultSchema string,
 
 			table.policies = append(table.policies, stmt.policy)
 		case *SetTableOwner:
-			if table := findTableQuoteAware(aggregated.Tables, stmt.tableName, defaultSchema, mode, legacyIgnoreQuotes, mysqlLowerCaseTableNames); table != nil {
+			if stmt.sequence {
+				index := slices.IndexFunc(aggregated.Sequences, func(sequence *CreateSequence) bool {
+					return qualifiedNamesEqual(sequence.name, stmt.tableName, defaultSchema, mode, legacyIgnoreQuotes, mysqlLowerCaseTableNames)
+				})
+				if index < 0 {
+					return nil, fmt.Errorf("ALTER SEQUENCE ... OWNER TO performed before CREATE SEQUENCE: %s", ddl.Statement())
+				}
+				aggregated.Sequences[index].owner = stmt.owner
+			} else if table := findTableQuoteAware(aggregated.Tables, stmt.tableName, defaultSchema, mode, legacyIgnoreQuotes, mysqlLowerCaseTableNames); table != nil {
 				table.owner = stmt.owner
 			} else if view := findViewQuoteAware(aggregated.Views, stmt.tableName, defaultSchema, mode, legacyIgnoreQuotes, mysqlLowerCaseTableNames); view != nil {
 				view.owner = stmt.owner
@@ -8394,7 +8380,7 @@ func FilterFunctions(ddls []DDL, config database.GeneratorConfig, defaultSchema 
 	return filtered
 }
 
-// FilterSequences drops the CREATE SEQUENCE and COMMENT ON SEQUENCE DDLs of sequences
+// FilterSequences drops the CREATE SEQUENCE, OWNER TO and COMMENT ON SEQUENCE DDLs of sequences
 // manage.sequence does not manage, on both the desired and the current side, so an
 // unmanaged sequence takes no part in the diff (allow-list model). With manage.sequence
 // unset every sequence is managed, which is the behavior without this setting.
@@ -8419,6 +8405,10 @@ func FilterSequences(ddls []DDL, config database.GeneratorConfig, defaultSchema 
 		case *CreateSequence:
 			if !isManagedSequence(config, defaultSchema, stmt.name.Schema.Name, stmt.name.Name.Name) {
 				slog.Debug("sequence is not managed by any manage.sequence rule; excluding it", "schema", stmt.name.Schema.Name, "sequence", stmt.name.Name.Name)
+				continue
+			}
+		case *SetTableOwner:
+			if stmt.sequence && !isManagedSequence(config, defaultSchema, stmt.tableName.Schema.Name, stmt.tableName.Name.Name) {
 				continue
 			}
 		case *Comment:

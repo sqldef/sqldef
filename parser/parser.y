@@ -1743,6 +1743,9 @@ create_statement:
     if yylex.(*Tokenizer).mode != ParserModePostgres {
       return abortParse(yylex, "CREATE SEQUENCE is supported only by PostgreSQL")
     }
+    if $4.OwnedBy != "" && $4.OwnedBy != "NONE" {
+      return abortParse(yylex, "CREATE SEQUENCE ... OWNED BY a column is not supported")
+    }
     $4.Name = $3
     $$ = &DDL{
       Action: CreateSequence,
@@ -1753,6 +1756,9 @@ create_statement:
   {
     if yylex.(*Tokenizer).mode != ParserModePostgres {
       return abortParse(yylex, "CREATE SEQUENCE is supported only by PostgreSQL")
+    }
+    if $7.OwnedBy != "" && $7.OwnedBy != "NONE" {
+      return abortParse(yylex, "CREATE SEQUENCE ... OWNED BY a column is not supported")
     }
     $7.Name = $6
     $7.IfNotExists = true
@@ -2541,6 +2547,10 @@ alter_statement:
       Table: $5,
       OwnerRole: $8,
     }
+  }
+| ALTER ignore_opt SEQUENCE table_name OWNER TO grantee
+  {
+    $$ = &DDL{Action: SetSequenceOwner, Table: $4, OwnerRole: $7}
   }
 | ALTER ignore_opt TABLE IF EXISTS ONLY table_name OWNER TO grantee
   {
@@ -4712,17 +4722,12 @@ sequence_opt:
   }
 | sequence_opt OWNED BY NONE
   {
-    $1.OwnedBy = nil
+    $1.OwnedBy = "NONE"
     $$ = $1
   }
 | sequence_opt OWNED BY table_id '.' reserved_sql_id
   {
-    $1.OwnedBy = []Ident{$4, $6}
-    $$ = $1
-  }
-| sequence_opt OWNED BY table_id '.' reserved_table_id '.' reserved_sql_id
-  {
-    $1.OwnedBy = []Ident{$4, $6, $8}
+    $1.OwnedBy = $4.Name + "." + $6.Name
     $$ = $1
   }
 

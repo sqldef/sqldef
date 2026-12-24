@@ -170,8 +170,9 @@ func parseDDL(mode GeneratorMode, ddl string, stmt parser.Statement, defaultSche
 					withCheck:  withCheck,
 				},
 			}, nil
-		} else if stmt.Action == parser.SetTableOwner {
+		} else if stmt.Action == parser.SetTableOwner || stmt.Action == parser.SetSequenceOwner {
 			return &SetTableOwner{
+				sequence:  stmt.Action == parser.SetSequenceOwner,
 				ifExists:  stmt.IfExists,
 				statement: ddl,
 				tableName: normalizeQualifiedName(mode, stmt.Table, defaultSchema),

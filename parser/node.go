@@ -969,6 +969,7 @@ const (
 	ForceRowLevelSecurity
 	NoForceRowLevelSecurity
 	SetTableOwner
+	SetSequenceOwner
 )
 
 // View types
@@ -1208,7 +1209,7 @@ type Sequence struct {
 	Cache       *SQLVal
 	Cycle       *BoolVal
 	NoCycle     *BoolVal
-	OwnedBy     []Ident // empty for OWNED BY NONE
+	OwnedBy     string
 }
 
 type GeneratedColumn struct {

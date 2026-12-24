@@ -551,16 +551,11 @@ func (s spRenameStatement) Render() string {
 type dropObjectStatement struct {
 	destructiveDefaults
 	d    dialect
-	kind string // "TABLE", "VIEW", "MATERIALIZED VIEW", "TYPE", "DOMAIN", "SEQUENCE" or "EVENT"
+	kind string // "TABLE", "VIEW", "MATERIALIZED VIEW", "TYPE", "DOMAIN" or "EVENT"
 	name QualifiedName
-
-	ifExists bool
 }
 
 func (s dropObjectStatement) Render() string {
-	if s.ifExists {
-		return fmt.Sprintf("DROP %s IF EXISTS %s", s.kind, s.d.escapeQualifiedName(s.name))
-	}
 	return fmt.Sprintf("DROP %s %s", s.kind, s.d.escapeQualifiedName(s.name))
 }
 

@@ -161,6 +161,7 @@ type SetRowLevelSecurity struct {
 // SetTableOwner represents PostgreSQL ALTER TABLE ... OWNER TO (tables and,
 // via the same syntax, views/materialized views).
 type SetTableOwner struct {
+	sequence  bool // ALTER SEQUENCE ... OWNER TO, with the sequence in tableName
 	ifExists  bool
 	statement string
 	tableName QualifiedName
@@ -523,6 +524,7 @@ type CreateSequence struct {
 	// of the statement that gets replayed when the sequence is missing.
 	ifNotExists bool
 	options     *Sequence
+	owner       string
 }
 
 type Sequence struct {
@@ -538,7 +540,7 @@ type Sequence struct {
 	Cache       *int64
 	Cycle       bool
 	NoCycle     bool
-	OwnedBy     []Ident // empty for OWNED BY NONE
+	OwnedBy     string
 }
 
 type DefaultDefinition struct {
@@ -625,11 +627,6 @@ func (c *CreateTable) Statement() string {
 
 func (c *CreateSequence) Statement() string {
 	return c.statement
-}
-
-// ownedByColumn reports whether the declaration ties the sequence to a column with OWNED BY.
-func (c *CreateSequence) ownedByColumn() bool {
-	return len(c.options.OwnedBy) > 0
 }
 
 func (c *CreateIndex) Statement() string {

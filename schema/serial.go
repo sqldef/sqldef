@@ -2,6 +2,7 @@ package schema
 
 import (
 	"cmp"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -194,7 +195,7 @@ func (g *Generator) alignSerial(table QualifiedName, current, desired Column) (_
 		}
 		return current, desired, QualifiedName{}
 	}
-	sequence = g.currentSerialSequence(table, current.name)
+	sequence, _ = g.currentSerialSequence(table, current.name)
 	if isPostgresSerialType(desired.typeName) || desired.defaultDef == nil {
 		return current, desired, sequence
 	}
@@ -216,9 +217,9 @@ func withExplicitNotNull(column Column) Column {
 	return column
 }
 
-func isWiderSerial(a, b string) bool {
-	width := func(serial string) int {
-		return slices.Index(postgresSerialsByWidth, strings.ToLower(serial))
+func isWiderInteger(a, b string) bool {
+	width := func(typeName string) int {
+		return slices.Index([]string{"smallint", "integer", "bigint"}, normalizeTypeName(typeName, GeneratorModePostgres))
 	}
 	return width(a) > width(b)
 }
@@ -237,16 +238,14 @@ func (g *Generator) appendSerialTypeChange(ddls []statement, currentTable *Table
 	if declared := g.findSequenceByName(g.desiredSequences, sequence); declared != nil {
 		declaredType = declared.options.Type
 	}
-	sequenceType := cmp.Or(declaredType, underlyingType)
-	alter := declaredType == "" && isWiderSerial(desired.typeName, current.typeName) && g.managesSequence(sequence)
-	if alter || g.isSerialSequence(sequence) {
-		change = append(change, alterSequenceStatement{d: g.dialect, sequence: sequence, options: []string{"AS " + sequenceType}})
+	_, alter := g.currentSerialSequence(table, current.name)
+	if currentSequence := g.findSequenceByName(g.currentSequences, sequence); currentSequence != nil {
+		alter = declaredType == "" && isWiderInteger(underlyingType, currentSequence.options.Type)
+	}
+	if alter {
+		change = append(change, alterSequenceStatement{d: g.dialect, sequence: sequence, options: []string{"AS " + cmp.Or(declaredType, underlyingType)}})
 	}
 	return g.appendColumnTypeChange(ddls, currentTable.name, current.name, change...)
-}
-
-func (g *Generator) managesSequence(sequence QualifiedName) bool {
-	return g.config.ManageSequences == nil || isManagedSequence(g.config, g.defaultSchema, sequence.Schema.Name, sequence.Name.Name)
 }
 
 // sequenceUser is something that needs a sequence: a column, or else a view or a domain.
@@ -257,7 +256,6 @@ type sequenceUser struct {
 	serial   bool // the column is written as serial, which creates the sequence
 	view     *View
 	domain   *Domain
-	managed  bool // false when the configuration leaves the user out of the current schema
 }
 
 func collectSequenceUsers(ddls []DDL, mode GeneratorMode) []sequenceUser {
@@ -289,26 +287,15 @@ func collectSequenceUsers(ddls []DDL, mode GeneratorMode) []sequenceUser {
 	return users
 }
 
-func (g *Generator) isManagedSequenceUser(user sequenceUser) bool {
-	switch {
-	case user.view != nil:
-		return g.findViewByName(g.currentViews, user.view.name) != nil
-	case user.domain != nil:
-		return g.findDomainByName(g.currentDomains, user.domain.name) != nil
-	default:
-		return g.findTableByName(g.currentTables, user.table) != nil
-	}
-}
-
 func (g *Generator) isSerialSequence(sequence QualifiedName) bool {
 	return slices.ContainsFunc(g.sequenceUsers, func(user sequenceUser) bool {
 		return user.serial && g.qualifiedNamesEqual(user.sequence, sequence)
 	})
 }
 
-// currentSerialSequence returns the sequence of a serial column of the current schema. A table
+// currentSerialSequence returns the sequence of a column that the current schema writes as serial. A table
 // renamed in this run is given by its new name, but its sequence keeps the old one.
-func (g *Generator) currentSerialSequence(table QualifiedName, column Ident) QualifiedName {
+func (g *Generator) currentSerialSequence(table QualifiedName, column Ident) (QualifiedName, bool) {
 	names := []QualifiedName{table}
 	if desired := g.findTableByName(g.desiredTables, table); desired != nil && !desired.renamedFrom.IsEmpty() {
 		names = append(names, g.normalizeOldObjectName(desired.renamedFrom, table))
@@ -316,11 +303,11 @@ func (g *Generator) currentSerialSequence(table QualifiedName, column Ident) Qua
 	for _, name := range names {
 		for _, user := range g.sequenceUsers {
 			if user.serial && g.qualifiedNamesEqual(user.table, name) && g.identsEqual(user.column, column) {
-				return user.sequence
+				return user.sequence, true
 			}
 		}
 	}
-	return serialSequence(table, column)
+	return QualifiedName{}, false
 }
 
 // sequenceDropDependencies adds, for each dropped table with a serial column, the dropped tables
@@ -340,76 +327,12 @@ func (g *Generator) sequenceDropDependencies(dropped map[string]*Table, dependen
 	}
 }
 
-func (g *Generator) isPrivilegeOnDroppedSequence(priv *GrantPrivilege) bool {
-	return priv.objectType == "SEQUENCE" && slices.ContainsFunc(g.droppedSequences, func(name QualifiedName) bool {
-		return g.qualifiedNamesEqual(priv.tableName, name)
-	})
-}
-
-// obsoleteSequences returns the sequences of the current schema that the desired schema does not
-// declare, including those that serial columns leave behind when they move to another one.
-func (g *Generator) obsoleteSequences() []QualifiedName {
-	var obsolete []QualifiedName
-	for _, sequence := range g.currentSequences {
-		if g.findSequenceByName(g.desiredSequences, sequence.name) == nil {
-			obsolete = append(obsolete, sequence.name)
-		}
-	}
-	for _, user := range g.sequenceUsers {
-		if !user.serial || !user.managed || !g.managesSequence(user.sequence) || g.findSequenceByName(g.desiredSequences, user.sequence) != nil {
-			continue
-		}
-		if column := g.findDesiredSequenceUser(user); column != nil && column.defaultDef != nil {
-			obsolete = append(obsolete, user.sequence)
-		}
-	}
-	return obsolete
-}
-
-// dropSequence returns the DROP of a sequence the desired schema does not declare, or nil while
-// something still needs it.
-func (g *Generator) dropSequence(sequence QualifiedName) statement {
-	for _, user := range g.desiredSequenceUsers {
-		if !user.serial && g.qualifiedNamesEqual(user.sequence, sequence) {
-			return nil
-		}
-	}
-	drop := dropObjectStatement{d: g.dialect, kind: "SEQUENCE", name: sequence}
-	for _, user := range g.sequenceUsers {
-		if !g.qualifiedNamesEqual(user.sequence, sequence) {
-			continue
-		}
-		if !user.managed {
-			return nil
-		}
-		var gone bool
-		switch {
-		case user.view != nil:
-			gone = g.findViewByName(g.desiredViews, user.view.name) == nil
-		case user.domain != nil:
-			gone = g.findDomainByName(g.desiredDomains, user.domain.name) == nil
-		default:
-			column := g.findDesiredSequenceUser(user)
-			if column != nil && isPostgresSerialType(column.typeName) {
-				return nil
-			}
-			gone = column == nil
-			// The column takes the sequence with it when it owns it.
-			drop.ifExists = drop.ifExists || gone
-		}
-		if gone && !g.config.EnableDrop {
-			return nil
-		}
-	}
-	return drop
-}
-
-// losesOwner reports whether this run drops a column that may own the sequence, which PostgreSQL
-// would drop along with the column.
+// losesOwner reports whether this run drops the serial column that owns the sequence, which
+// PostgreSQL would drop along with the column.
 func (g *Generator) losesOwner(sequence QualifiedName) bool {
 	return g.config.EnableDrop && slices.ContainsFunc(g.sequenceUsers, func(user sequenceUser) bool {
-		return user.view == nil && user.domain == nil && user.managed &&
-			g.qualifiedNamesEqual(user.sequence, sequence) && g.findDesiredSequenceUser(user) == nil
+		return user.serial && g.qualifiedNamesEqual(user.sequence, sequence) &&
+			g.findTableByName(g.currentTables, user.table) != nil && g.findDesiredSequenceUser(user) == nil
 	})
 }
 
@@ -435,15 +358,30 @@ func (g *Generator) findDesiredSequenceUser(user sequenceUser) *Column {
 }
 
 // isCommentOnUndeclaredSequence reports whether a comment is on a sequence that the desired schema
-// does not declare. The sequence is dropped with its comment, or left alone with it.
+// does not declare. Such a sequence is left alone together with its comment.
 func (g *Generator) isCommentOnUndeclaredSequence(comment *Comment) bool {
+	name, ok := commentedSequence(comment)
+	return ok && g.findSequenceByName(g.desiredSequences, name) == nil
+}
+
+func commentedSequence(comment *Comment) (QualifiedName, bool) {
 	object := comment.comment.Object
 	if comment.comment.ObjectType != "OBJECT_SEQUENCE" || len(object) == 0 {
-		return false
+		return QualifiedName{}, false
 	}
 	name := QualifiedName{Name: object[len(object)-1]}
 	if len(object) >= 2 {
 		name.Schema = object[len(object)-2]
 	}
-	return g.findSequenceByName(g.desiredSequences, name) == nil
+	return name, true
+}
+
+// checkSequenceComment rejects a comment on the sequence of a serial or IDENTITY column. The export
+// leaves it out, so it would be applied again on every run.
+func (g *Generator) checkSequenceComment(comment *Comment) error {
+	name, ok := commentedSequence(comment)
+	if ok && (g.findSequenceByName(g.desiredSequences, name) == nil || g.isSerialSequence(name)) {
+		return fmt.Errorf("COMMENT ON SEQUENCE is supported only for a sequence that CREATE SEQUENCE creates: %s", comment.statement)
+	}
+	return nil
 }

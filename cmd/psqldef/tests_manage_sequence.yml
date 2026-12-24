@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=../../testutil/testcase.schema.json
-# Tests for manage.sequence (see object-management.md): which sequences are managed, and
-# whether DROP SEQUENCE is allowed per rule. Every case states both up and down on
+# Tests for manage.sequence (see object-management.md): which sequences are managed.
+# Every case states both up and down on
 # purpose: omitting them makes a case idempotency-only, which does not compare the
 # generated DDL at all.
 
@@ -13,8 +13,7 @@ ManageSequenceCreatesMatched:
     CREATE SEQUENCE app_seq;
   up: |
     CREATE SEQUENCE app_seq;
-  down: |
-    -- Skipped: DROP SEQUENCE "public"."app_seq";
+  down: ""
 
 ManageSequenceUnmatchedUntouched:
   # external_seq matches no rule: it is absent from the desired schema yet must not be
@@ -33,10 +32,8 @@ ManageSequenceUnmatchedUntouched:
   up: ""
   down: ""
 
-ManageSequenceObsoleteDropForbidden:
-  # A managed sequence absent from desired is a drop candidate; with drop:false (the
-  # default) the DROP is skipped rather than executed, so the reverse migration produces
-  # nothing -- the sequence was never removed.
+ManageSequenceUndeclaredIsLeftAlone:
+  enable_drop: true
   manage:
     sequence:
       - target: app_.*
@@ -45,23 +42,5 @@ ManageSequenceObsoleteDropForbidden:
     CREATE SEQUENCE app_stale;
   desired: |
     CREATE SEQUENCE app_keep;
-  up: |
-    -- Skipped: DROP SEQUENCE "public"."app_stale";
+  up: ""
   down: ""
-
-ManageSequenceObsoleteDropAllowed:
-  # With drop:true the DROP executes even though enable_drop is false.
-  enable_drop: false
-  manage:
-    sequence:
-      - target: app_.*
-        drop: true
-  current: |
-    CREATE SEQUENCE app_keep;
-    CREATE SEQUENCE app_stale;
-  desired: |
-    CREATE SEQUENCE app_keep;
-  up: |
-    DROP SEQUENCE "public"."app_stale";
-  down: |
-    CREATE SEQUENCE app_stale;

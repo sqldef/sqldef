@@ -72,7 +72,7 @@ type GeneratorConfig struct {
 	ManageExtensions *[]ManageObjectRule
 	ManagePrivileges *[]ManageObjectRule // manage.privilege rules: which grantees' privileges are managed and whether REVOKE is allowed
 	ManageFunctions  *[]ManageObjectRule // manage.function rules: which functions are managed and whether DROP is allowed
-	ManageSequences  *[]ManageObjectRule // manage.sequence rules: which sequences are managed and whether DROP is allowed
+	ManageSequences  *[]ManageObjectRule // manage.sequence rules: which sequences are managed
 	ManageOwner      *ManageOwnerConfig  // manage.owner: whose ownership is managed; nil when omitted
 
 	// MySQL-specific: value of lower_case_table_names server variable.
@@ -671,6 +671,9 @@ func parseManageRules(manage map[string]yaml.RawMessage, want string) *[]ManageO
 			}
 		}
 		for _, rule := range rules {
+			if want == "sequence" && rule.Drop {
+				log.Fatal("manage.sequence does not support drop: psqldef never drops a sequence")
+			}
 			if rule.Target == "" {
 				continue
 			}

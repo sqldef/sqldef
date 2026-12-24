@@ -150,6 +150,9 @@ func (p PostgresParser) parsePgquery(sql string) ([]database.DDLStatement, error
 				statements = append(statements, stmts...)
 				continue
 			}
+			if _, isSequence := rawStmt.Stmt.Node.(*pgquery.Node_CreateSeqStmt); isSequence {
+				return nil, retryErr
+			}
 			slog.Debug("generic parser also failed for Ignore-d statement, keeping Ignore", "error", retryErr.Error())
 		}
 

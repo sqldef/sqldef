@@ -3,6 +3,7 @@ package schema
 import (
 	"maps"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 
@@ -348,6 +349,7 @@ func SortTablesByDependencies(ddls []DDL, defaultSchema string, mode GeneratorMo
 
 	// A serial column creates its sequence with its table, so whatever names that sequence comes
 	// after the table.
+	withoutSequences := maps.Clone(dependencies)
 	sequenceUsers := collectSequenceUsers(ddls, mode)
 	serialSequences := make(map[string]string)
 	for _, user := range sequenceUsers {
@@ -363,7 +365,7 @@ func SortTablesByDependencies(ddls []DDL, defaultSchema string, mode GeneratorMo
 			key = normalize(user.domain.name)
 		}
 		if owner, ok := serialSequences[normalize(user.sequence)]; ok && owner != key {
-			dependencies[key] = append(dependencies[key], owner)
+			dependencies[key] = append(slices.Clone(dependencies[key]), owner)
 		}
 	}
 
@@ -409,6 +411,10 @@ func SortTablesByDependencies(ddls []DDL, defaultSchema string, mode GeneratorMo
 	}
 
 	sortedReps := topologicalSort(reps, dependencies, func(d DDL) string { return itemKeys[d] })
+	if len(sortedReps) == 0 {
+		// A sequence and a foreign key can depend on each other
+		sortedReps = topologicalSort(reps, withoutSequences, func(d DDL) string { return itemKeys[d] })
+	}
 	if len(sortedReps) == 0 {
 		sortedReps = reps
 	}
