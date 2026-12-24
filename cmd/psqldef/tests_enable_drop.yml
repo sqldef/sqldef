@@ -337,3 +337,29 @@ ResetTableStorageParameterSkipped:
     -- Skipped: ALTER TABLE public.t RESET (parallel_workers);
   down: |
     ALTER TABLE public.t SET (fillfactor = 70);
+
+ResetColumnStatisticsTargetSkipped:
+  enable_drop: false
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (id bigint, name text);
+    ALTER TABLE users ALTER COLUMN name SET STATISTICS 1000;
+  desired: |
+    CREATE TABLE users (id bigint, name text);
+  up: |
+    -- Skipped: ALTER TABLE ONLY public.users ALTER COLUMN name SET STATISTICS -1;
+  down: ""
+
+LowerColumnStatisticsTargetNotSkipped:
+  enable_drop: false
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (id bigint, name text);
+    ALTER TABLE users ALTER COLUMN name SET STATISTICS 1000;
+  desired: |
+    CREATE TABLE users (id bigint, name text);
+    ALTER TABLE users ALTER COLUMN name SET STATISTICS 500;
+  up: |
+    ALTER TABLE ONLY public.users ALTER COLUMN name SET STATISTICS 500;
+  down: |
+    ALTER TABLE ONLY public.users ALTER COLUMN name SET STATISTICS 1000;

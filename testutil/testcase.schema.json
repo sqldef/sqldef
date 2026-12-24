@@ -152,6 +152,11 @@
               "description": "Create indexes concurrently (psqldef only)",
               "default": false
             },
+            "clustered_primary_key": {
+              "type": "boolean",
+              "description": "Ignore a primary key's INCLUDE columns the desired schema does not declare (psqldef only)",
+              "default": false
+            },
             "disable_ddl_transaction": {
               "type": "boolean",
               "description": "Disable DDL transaction wrapping",
