@@ -1,5 +1,14 @@
 ## [v3.12.0](https://github.com/sqldef/sqldef/compare/v3.11.32...v3.12.0) - 2026-12-24
 
+### Upgrade notes
+
+- **mysqldef**: Release binaries are now built with Go 1.27, which no longer supports the TLS key exchanges that MySQL 5.7 offers. `GODEBUG=tlsrsakex=1` has no effect anymore; use `--ssl-mode=DISABLED` on a network you trust. (https://github.com/sqldef/sqldef/pull/1490)
+- **psqldef**: On PostgreSQL 14 and later, `EXTRACT` and `date_part` in views are compared as different expressions, so a difference that used to be hidden may show up and recreate the view. On PostgreSQL 13 and earlier, `--export` writes `date_part(...)` for `EXTRACT` in views. (https://github.com/sqldef/sqldef/pull/1491)
+- **psqldef**: Sequences are now managed. A `serial` column whose sequence has another name than `serial` gives it, as after renaming the column, is exported as an integer column and a `CREATE SEQUENCE`. Applying such an export to a database where the sequence has its usual name may need `setval()`; see "Managing Sequences" in `cmd-psqldef.md`. (https://github.com/sqldef/sqldef/pull/1484)
+- **psqldef**: `--export` now writes `COMMENT ON SCHEMA`. (https://github.com/sqldef/sqldef/pull/1489)
+
+### Changes
+
 - docs: add supported-mutations.md matrix by @infogulch in https://github.com/sqldef/sqldef/pull/1370
 - parser: reuse yacc parsers instead of allocating one per statement by @tomocrafter in https://github.com/sqldef/sqldef/pull/1453
 - psqldef: find constraint indexes with NOT EXISTS so index export scales by @tomocrafter in https://github.com/sqldef/sqldef/pull/1451
