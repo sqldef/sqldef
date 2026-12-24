@@ -7794,9 +7794,9 @@ function_call_keyword:
   {
     $$ = &FuncExpr{Name: NewIdent($1, false)}
   }
-| NOW '(' ')'
+| NOW '(' select_expression_list_opt ')'
   {
-    $$ = &FuncExpr{Name: NewIdent($1, false)}
+    $$ = &FuncExpr{Name: NewIdent($1, false), Exprs: $3}
   }
 | GETDATE '(' ')'
   {
