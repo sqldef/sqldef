@@ -3291,3 +3291,18 @@ CheckWithSubstringFunctionCallAsWrittenByPostgres13:
     CREATE TABLE t (a integer, b integer, CONSTRAINT t_sub CHECK (substring((a + b)::text from 1 for 2) <> 'x'));
   up: ""
   down: ""
+PrimaryKeyColumnNameWithDoubleQuote:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (
+      "a""b" integer NOT NULL,
+      c integer,
+      CONSTRAINT t_pkey PRIMARY KEY ("a""b") INCLUDE (c)
+    );
+  desired: |
+    CREATE TABLE t (
+      "a""b" integer NOT NULL,
+      c integer,
+      d integer,
+      CONSTRAINT t_pkey PRIMARY KEY ("a""b") INCLUDE (c)
+    );
