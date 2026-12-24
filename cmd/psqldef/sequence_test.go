@@ -163,3 +163,35 @@ func TestPsqldefDroppedRenamedSerialKeepsDeclaredSequence(t *testing.T) {
 	tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--enable-drop")...)
 	mustPgExec(testDatabaseName, "DO $$ BEGIN ASSERT nextval('a_id_seq') = 51; END $$;")
 }
+
+func TestPsqldefManageSequenceWithTargetSchema(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+		CREATE SCHEMA schema_a;
+		CREATE SEQUENCE schema_a.app_order_seq;
+		CREATE SEQUENCE schema_a.app_stale_seq;
+		CREATE SEQUENCE schema_a.other_seq;
+		CREATE SEQUENCE public.app_outside_seq;
+	`)
+
+	config := "target_schema: schema_a\nmanage: {sequence: [{target: app_.*}]}"
+
+	// As with manage.function, target_schema decides which schema the rules reach:
+	// both app_ sequences in schema_a are managed, other_seq matches no rule, and
+	// app_outside_seq lives in public, which target_schema does not name.
+	export := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export", "--config-inline", config)...)
+	assert.Contains(t, export, "app_order_seq")
+	assert.Contains(t, export, "app_stale_seq")
+	assert.NotContains(t, export, "other_seq")
+	assert.NotContains(t, export, "app_outside_seq")
+
+	tu.WriteFile("schema.sql", tu.StripHeredoc(`
+		CREATE SCHEMA schema_a;
+		CREATE SEQUENCE schema_a.app_order_seq;
+		`,
+	))
+
+	dryRun := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--dry-run", "--file", "schema.sql", "--config-inline", config)...)
+	assert.Equal(t, nothingModified, dryRun)
+}
