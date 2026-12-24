@@ -1240,7 +1240,7 @@ var yyStatenames = [...]string{}
 
 const yyEofCode = 1
 const yyErrCode = 2
-const yyInitialStackSize = 16
+const yyInitialStackSize = 64
 
 var yyExca = [...]int16{
 	-1, 1,
