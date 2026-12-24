@@ -124,10 +124,11 @@ type Generator struct {
 	desiredDomains []*Domain
 	currentDomains []*Domain
 
-	desiredSequences []*CreateSequence
-	currentSequences []*CreateSequence
-	sequenceUsers    []sequenceUser
-	droppedSequences []QualifiedName
+	desiredSequences     []*CreateSequence
+	currentSequences     []*CreateSequence
+	sequenceUsers        []sequenceUser // in the current schema
+	desiredSequenceUsers []sequenceUser
+	droppedSequences     []QualifiedName
 
 	desiredPartitionOfs []*CreatePartitionOf
 	currentPartitionOfs []*CreatePartitionOf
@@ -208,7 +209,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	if err != nil {
 		return nil, err
 	}
-	sequenceUsers := collectSequenceUsers(currentDDLs)
+	sequenceUsers := collectSequenceUsers(currentDDLs, mode)
 	currentDDLs = FilterObjects(currentDDLs, config, mode, defaultSchema)
 	currentDDLs = FilterPrivileges(currentDDLs, config)
 	currentDDLs = FilterExtensions(currentDDLs, config)
@@ -282,9 +283,10 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	// Build index-to-table mapping before any tables are dropped
 	generator.buildIndexToTableMap()
 	for _, user := range sequenceUsers {
-		user.managed = generator.findTableByName(generator.currentTables, user.table) != nil
+		user.managed = generator.isManagedSequenceUser(user)
 		generator.sequenceUsers = append(generator.sequenceUsers, user)
 	}
+	generator.desiredSequenceUsers = collectSequenceUsers(desiredDDLs, mode)
 	return generator.generateDDLs(desiredDDLs)
 }
 
@@ -486,11 +488,9 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 			}
 			interDDLs = append(interDDLs, domainDDLs...)
 		case *CreateSequence:
-			sequenceDDLs, err := g.generateDDLsForCreateSequence(desired)
-			if err != nil {
-				return nil, err
-			}
+			sequenceDDLs, ownedByDDLs := g.generateDDLsForCreateSequence(desired)
 			interDDLs = append(interDDLs, sequenceDDLs...)
+			metadataDDLs = append(metadataDDLs, ownedByDDLs...)
 		case *Comment:
 			commentDDLs, err := g.generateDDLsForComment(desired)
 			if err != nil {
@@ -846,14 +846,11 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	// Clean up obsoleted sequences. Without manage.sequence, an undeclared sequence is left alone:
 	// a schema written before sequences were managed cannot have declared it.
 	if g.config.ManageSequences != nil {
-		for _, currentSequence := range g.currentSequences {
-			if g.findSequenceByName(g.desiredSequences, currentSequence.name) != nil {
-				continue
-			}
-			if drop := g.dropSequence(currentSequence.name); drop != nil {
+		for _, sequence := range g.obsoleteSequences() {
+			if drop := g.dropSequence(sequence); drop != nil {
 				ddls = append(ddls, drop)
 				if !heldBack(g.config, drop) {
-					g.droppedSequences = append(g.droppedSequences, currentSequence.name)
+					g.droppedSequences = append(g.droppedSequences, sequence)
 				}
 			}
 		}
@@ -1188,10 +1185,10 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 					g.renameCurrentPrivilegeColumn(desired.table.name, desiredColumn.renamedFrom, desiredColumn.name)
 
 					// After renaming, check if type/constraints need to be changed
-					alignedColumn, alignedDesired, serialSequence := g.alignSerial(desired.table.name, *renameFromColumn, desiredColumn)
+					alignedColumn, alignedDesired, sequence := g.alignSerial(desired.table.name, *renameFromColumn, desiredColumn)
 					renameFromColumn, desiredColumn = &alignedColumn, alignedDesired
 					if isPostgresSerialType(renameFromColumn.typeName) && isPostgresSerialType(desiredColumn.typeName) {
-						ddls = g.appendSerialTypeChange(ddls, &currentTable, *renameFromColumn, desired.table.name, desiredColumn, serialSequence)
+						ddls = g.appendSerialTypeChange(ddls, &currentTable, *renameFromColumn, desired.table.name, desiredColumn, sequence)
 					} else if !g.haveSameDataType(*renameFromColumn, desiredColumn) || !g.haveSameColumnCollation(*renameFromColumn, desiredColumn) {
 						ddls = g.appendColumnTypeChange(ddls, currentTable.name, renameFromColumn.name,
 							g.alterTable(desired.table.name, alterColumnTypeAction{column: g.withKeptCollation(*renameFromColumn, desiredColumn)}))
@@ -1203,6 +1200,14 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 						} else if !g.notNull(*renameFromColumn) && g.notNull(desiredColumn) {
 							ddls = append(ddls, g.alterTable(desired.table.name, alterColumnNotNullAction{column: desiredColumn.name, notNull: true}))
 						}
+					}
+
+					if !g.areSameDefaultValue(renameFromColumn.defaultDef, desiredColumn.defaultDef, desiredColumn.typeName) {
+						action, err := g.alterColumnDefault(desiredColumn.name, desiredColumn.defaultDef)
+						if err != nil {
+							return ddls, nil, err
+						}
+						ddls = append(ddls, g.alterTable(desired.table.name, action))
 					}
 				case GeneratorModeMysql:
 					// MySQL uses CHANGE COLUMN for rename
@@ -1349,7 +1354,7 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 					ddls = append(ddls, g.alterTable(desired.table.name, addColumnUniqueKeyAction{column: desiredColumn.name}))
 				}
 			case GeneratorModePostgres:
-				alignedColumn, alignedDesired, serialSequence := g.alignSerial(desired.table.name, *currentColumn, desiredColumn)
+				alignedColumn, alignedDesired, sequence := g.alignSerial(desired.table.name, *currentColumn, desiredColumn)
 				currentColumn, desiredColumn = &alignedColumn, alignedDesired
 				slog.Debug("Comparing column types",
 					"table", desired.table.name.RawString(),
@@ -1365,7 +1370,7 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 				if !g.haveSameDataType(*currentColumn, desiredColumn) || !g.haveSameColumnCollation(*currentColumn, desiredColumn) {
 					// Serial types require changing both column type and sequence type
 					if isPostgresSerialType(currentColumn.typeName) && isPostgresSerialType(desiredColumn.typeName) {
-						ddls = g.appendSerialTypeChange(ddls, &currentTable, *currentColumn, desired.table.name, desiredColumn, serialSequence)
+						ddls = g.appendSerialTypeChange(ddls, &currentTable, *currentColumn, desired.table.name, desiredColumn, sequence)
 					} else {
 						usingClause, enumInvolved := g.classifyEnumTypeChange(*currentColumn, desiredColumn)
 						enumTypeChange = enumInvolved
@@ -3460,26 +3465,55 @@ func (g *Generator) generateDDLsForCreateDomain(desired *Domain) ([]statement, e
 
 // generateDDLsForCreateSequence emits the declaration of a sequence the current schema
 // does not have, or an ALTER SEQUENCE bringing the options of one it already has in line
-// with the declaration.
-func (g *Generator) generateDDLsForCreateSequence(desired *CreateSequence) ([]statement, error) {
-	var ddls []statement
-
-	if currentSequence := g.findSequenceByName(g.currentSequences, desired.name); currentSequence != nil {
-		if options := sequenceOptionChanges(currentSequence.options, desired.options); len(options) > 0 {
-			ddls = append(ddls, alterSequenceOptionsStatement{d: g.dialect, sequence: desired.name, options: options})
+// with the declaration. OWNED BY needs the table, whose DEFAULT needs the sequence, so it is
+// returned on its own to run after the tables.
+func (g *Generator) generateDDLsForCreateSequence(desired *CreateSequence) (ddls, ownedBy []statement) {
+	current := g.findSequenceByName(g.currentSequences, desired.name)
+	isSerial := g.isSerialSequence(desired.name)
+	if current != nil {
+		if options := sequenceOptionChanges(current.options, desired.options); len(options) > 0 {
+			ddls = append(ddls, alterSequenceStatement{d: g.dialect, sequence: desired.name, options: options})
 		}
-	} else if g.findSerialSequence(desired.name) {
+	} else if isSerial {
 		if options := sequenceOptionChanges(&Sequence{}, desired.options); len(options) > 0 {
 			slog.Warn("the options of a sequence that a serial column owns are not compared", "sequence", desired.name.RawString(), "options", strings.Join(options, " "))
 		}
+	} else if desired.ownedByColumn() {
+		ddls = append(ddls, rawStatement(g.createSequenceWithoutOwner(desired)))
 	} else {
 		ddls = append(ddls, inputStatement{statement: desired.statement})
 	}
+
+	losesOwner := g.losesOwner(desired.name)
+	if desired.ownedByColumn() && (losesOwner || current == nil && !isSerial) {
+		var column []string
+		for _, ident := range desired.options.OwnedBy {
+			column = append(column, g.dialect.escapeSQLIdent(ident))
+		}
+		ownedBy = append(ownedBy, alterSequenceStatement{d: g.dialect, sequence: desired.name, options: []string{"OWNED BY " + strings.Join(column, ".")}})
+	} else if losesOwner {
+		ddls = append(ddls, alterSequenceStatement{d: g.dialect, sequence: desired.name, options: []string{"OWNED BY NONE"}})
+	}
+
 	if g.findSequenceByName(g.desiredSequences, desired.name) == nil {
 		g.desiredSequences = append(g.desiredSequences, desired)
 	}
+	return ddls, ownedBy
+}
 
-	return ddls, nil
+func (g *Generator) createSequenceWithoutOwner(sequence *CreateSequence) string {
+	ddl := "CREATE SEQUENCE "
+	if sequence.ifNotExists {
+		ddl += "IF NOT EXISTS "
+	}
+	ddl += g.dialect.escapeQualifiedName(sequence.name)
+	if sequence.options.Type != "" {
+		ddl += " AS " + sequence.options.Type
+	}
+	if clause := generateSequenceClause(sequence.options); clause != "" {
+		ddl += " " + clause
+	}
+	return ddl
 }
 
 // sequenceOptionChanges returns the options an ALTER SEQUENCE needs to bring current in
@@ -8541,6 +8575,8 @@ func (g *Generator) generateDropTableDDLsWithDependencies(tablesToDrop []*Table)
 			}
 		}
 
+		g.sequenceDropDependencies(tableMap, tableDependencies)
+
 		sorted := topologicalSort(tablesToDrop, tableDependencies, func(t *Table) string {
 			return t.name.RawString()
 		})
@@ -8582,7 +8618,7 @@ func (g *Generator) generateDropTableDDLsWithDependencies(tablesToDrop []*Table)
 		}
 	}
 
-	for _, table := range g.sequenceUsersFirst(sortedTablesToDrop) {
+	for _, table := range sortedTablesToDrop {
 		ddls = append(ddls, dropObjectStatement{d: g.dialect, kind: "TABLE", name: table.name})
 	}
 	return ddls

@@ -1208,7 +1208,7 @@ type Sequence struct {
 	Cache       *SQLVal
 	Cycle       *BoolVal
 	NoCycle     *BoolVal
-	OwnedBy     string
+	OwnedBy     []Ident // empty for OWNED BY NONE
 }
 
 type GeneratedColumn struct {

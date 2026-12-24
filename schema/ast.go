@@ -538,7 +538,7 @@ type Sequence struct {
 	Cache       *int64
 	Cycle       bool
 	NoCycle     bool
-	OwnedBy     string
+	OwnedBy     []Ident // empty for OWNED BY NONE
 }
 
 type DefaultDefinition struct {
@@ -627,11 +627,9 @@ func (c *CreateSequence) Statement() string {
 	return c.statement
 }
 
-// ownedByColumn reports whether the declaration ties the sequence to a column with
-// OWNED BY. Such a sequence must be replayed after its owning table exists; OWNED BY NONE
-// ties it to nothing and does not.
+// ownedByColumn reports whether the declaration ties the sequence to a column with OWNED BY.
 func (c *CreateSequence) ownedByColumn() bool {
-	return c.options != nil && c.options.OwnedBy != "" && !strings.EqualFold(c.options.OwnedBy, "NONE")
+	return len(c.options.OwnedBy) > 0
 }
 
 func (c *CreateIndex) Statement() string {

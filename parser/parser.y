@@ -4712,12 +4712,17 @@ sequence_opt:
   }
 | sequence_opt OWNED BY NONE
   {
-    $1.OwnedBy = "NONE"
+    $1.OwnedBy = nil
     $$ = $1
   }
 | sequence_opt OWNED BY table_id '.' reserved_sql_id
   {
-    $1.OwnedBy = $4.Name + "." + $6.Name
+    $1.OwnedBy = []Ident{$4, $6}
+    $$ = $1
+  }
+| sequence_opt OWNED BY table_id '.' reserved_table_id '.' reserved_sql_id
+  {
+    $1.OwnedBy = []Ident{$4, $6, $8}
     $$ = $1
   }
 

@@ -362,18 +362,18 @@ func (s addEnumValueStatement) Render() string {
 	return fmt.Sprintf("ALTER TYPE %s ADD VALUE %s", s.d.escapeQualifiedName(s.typeName), StringConstant(s.value))
 }
 
-// alterSequenceOptionsStatement changes the options of a sequence declared with
+// alterSequenceStatement changes the options of a sequence declared with
 // CREATE SEQUENCE. PostgreSQL takes them all in one statement, so unlike ALTER DOMAIN
 // this carries a list rather than a single action. None of them loses data: a MINVALUE or
 // MAXVALUE that excludes the sequence's current value is refused by PostgreSQL itself.
-type alterSequenceOptionsStatement struct {
+type alterSequenceStatement struct {
 	statementDefaults
 	d        dialect
 	sequence QualifiedName
 	options  []string
 }
 
-func (s alterSequenceOptionsStatement) Render() string {
+func (s alterSequenceStatement) Render() string {
 	return fmt.Sprintf("ALTER SEQUENCE %s %s", s.d.escapeQualifiedName(s.sequence), strings.Join(s.options, " "))
 }
 
@@ -545,25 +545,6 @@ func (s spRenameStatement) Render() string {
 		table = schema + "." + table
 	}
 	return fmt.Sprintf("EXEC sp_rename '%s.%s', '%s', '%s'", table, s.object, s.newName, s.kind)
-}
-
-// alterSequenceStatement changes the type of the sequence behind a PostgreSQL serial column.
-type alterSequenceStatement struct {
-	statementDefaults
-	d              dialect
-	table          QualifiedName
-	column         Ident
-	underlyingType string
-	sequence       string // when it is not the name serial derives
-}
-
-func (s alterSequenceStatement) Render() string {
-	if s.sequence != "" {
-		return fmt.Sprintf("ALTER SEQUENCE %s AS %s", s.sequence, s.underlyingType)
-	}
-	schema := s.d.normalizeDefaultSchema(s.table.Schema)
-	sequence := Ident{Name: SerialSequenceName(s.table.Name.Name, s.column.Name), Quoted: false}
-	return fmt.Sprintf("ALTER SEQUENCE %s.%s AS %s", s.d.escapeSQLIdent(schema), s.d.escapeSQLIdent(sequence), s.underlyingType)
 }
 
 // dropObjectStatement drops an object that its qualified name alone identifies.

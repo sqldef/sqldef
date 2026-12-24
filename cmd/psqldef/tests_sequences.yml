@@ -350,3 +350,271 @@ SerialBecomesNullableNextval:
   up: |
     ALTER TABLE public.a ALTER COLUMN id DROP NOT NULL;
   down: ""
+
+DropTableUsingItsOwnSerialSequenceTwice:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE a (id bigserial PRIMARY KEY, n bigint DEFAULT nextval('a_id_seq'));
+    CREATE TABLE b (a_id bigint REFERENCES a (id));
+  desired: ""
+  up: |
+    DROP TABLE public.b;
+    DROP TABLE public.a;
+  down: |
+    CREATE TABLE a (id bigserial PRIMARY KEY, n bigint DEFAULT nextval('a_id_seq'));
+    CREATE TABLE b (a_id bigint REFERENCES a (id));
+
+DropTablesByForeignKeyAndSequence:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE orders (id bigserial PRIMARY KEY);
+    CREATE TABLE archive (id bigint PRIMARY KEY DEFAULT nextval('orders_id_seq'));
+    CREATE TABLE child (archive_id bigint REFERENCES archive (id));
+  desired: ""
+  up: |
+    DROP TABLE public.child;
+    DROP TABLE public.archive;
+    DROP TABLE public.orders;
+  down: |
+    CREATE TABLE orders (id bigserial PRIMARY KEY);
+    CREATE TABLE archive (id bigint PRIMARY KEY DEFAULT nextval('orders_id_seq'));
+    CREATE TABLE child (archive_id bigint REFERENCES archive (id));
+
+SequenceUsedInsideExpressionIsKept:
+  legacy_ignore_quotes: false
+  manage:
+    sequence:
+      - drop: true
+  current: |
+    CREATE SEQUENCE s;
+    CREATE TABLE t (code text DEFAULT ('A-' || nextval('s')));
+  desired: |
+    CREATE TABLE t (code text DEFAULT ('A-' || nextval('s')));
+  up: ""
+  down: ""
+
+SequenceUsedByDomainIsKept:
+  legacy_ignore_quotes: false
+  manage:
+    sequence:
+      - drop: true
+  current: |
+    CREATE SEQUENCE s;
+    CREATE DOMAIN d AS bigint DEFAULT nextval('s');
+  desired: |
+    CREATE DOMAIN d AS bigint DEFAULT nextval('s');
+  up: ""
+  down: ""
+
+SequenceUsedByViewIsKept:
+  legacy_ignore_quotes: false
+  manage:
+    sequence:
+      - drop: true
+  current: |
+    CREATE SEQUENCE s;
+    CREATE VIEW v AS SELECT nextval('s') AS n;
+  desired: |
+    CREATE VIEW v AS SELECT nextval('s') AS n;
+  up: ""
+  down: ""
+
+SequenceOfNewDefaultIsKept:
+  legacy_ignore_quotes: false
+  manage:
+    sequence:
+      - drop: true
+  current: |
+    CREATE SEQUENCE s;
+    CREATE TABLE t (id bigint);
+  desired: |
+    CREATE TABLE t (id bigint DEFAULT nextval('s'));
+  up: |
+    ALTER TABLE public.t ALTER COLUMN id SET DEFAULT nextval('s');
+  down: |
+    ALTER TABLE public.t ALTER COLUMN id DROP DEFAULT;
+
+SerialSequenceComment:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE a (id serial NOT NULL);
+    CREATE TABLE b (id bigint GENERATED ALWAYS AS IDENTITY);
+  desired: |
+    CREATE TABLE a (id serial NOT NULL);
+    CREATE TABLE b (id bigint GENERATED ALWAYS AS IDENTITY);
+    COMMENT ON SEQUENCE a_id_seq IS 'of a serial column';
+    COMMENT ON SEQUENCE b_id_seq IS 'of an identity column';
+  up: |
+    COMMENT ON SEQUENCE public.a_id_seq IS 'of a serial column';
+    COMMENT ON SEQUENCE public.b_id_seq IS 'of an identity column';
+  down: ""
+
+DeclaredSequenceOutlivesItsTable:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE a (id bigserial NOT NULL);
+  desired: |
+    CREATE SEQUENCE a_id_seq;
+    CREATE TABLE b (id bigint NOT NULL DEFAULT nextval('a_id_seq'));
+  up: |
+    ALTER SEQUENCE public.a_id_seq OWNED BY NONE;
+    CREATE TABLE b (id bigint NOT NULL DEFAULT nextval('a_id_seq'));
+    DROP TABLE public.a;
+  down: |
+    CREATE TABLE a (id bigserial NOT NULL);
+    DROP TABLE public.b;
+
+DeclaredSequenceOutlivesItsColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE a (id bigserial NOT NULL, n integer);
+  desired: |
+    CREATE SEQUENCE a_id_seq;
+    CREATE TABLE a (n integer);
+  up: |
+    ALTER SEQUENCE public.a_id_seq OWNED BY NONE;
+    ALTER TABLE public.a DROP COLUMN id;
+  down: |
+    ALTER TABLE public.a ADD COLUMN id bigserial NOT NULL;
+
+RenameSerialToAnotherSequence:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE a (id bigserial NOT NULL);
+  desired: |
+    CREATE SEQUENCE a_a_id_seq;
+    CREATE TABLE a (
+      a_id bigint NOT NULL DEFAULT nextval('a_a_id_seq') -- @renamed from=id
+    );
+  up: |
+    CREATE SEQUENCE a_a_id_seq;
+    ALTER TABLE public.a RENAME COLUMN id TO a_id;
+    ALTER TABLE public.a ALTER COLUMN a_id SET DEFAULT nextval('a_a_id_seq');
+  down: |
+    ALTER TABLE public.a ADD COLUMN id bigserial NOT NULL;
+    ALTER TABLE public.a DROP COLUMN a_id;
+
+RenameSerialKeepingItsSequence:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE a (id bigserial NOT NULL);
+  desired: |
+    CREATE SEQUENCE a_id_seq;
+    CREATE TABLE a (
+      a_id bigint NOT NULL DEFAULT nextval('a_id_seq') -- @renamed from=id
+    );
+  up: |
+    ALTER TABLE public.a RENAME COLUMN id TO a_id;
+  down: |
+    ALTER TABLE public.a ADD COLUMN id bigserial NOT NULL;
+    ALTER TABLE public.a DROP COLUMN a_id;
+
+RenameTableAndWidenSerial:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE a (id serial NOT NULL);
+  desired: |
+    CREATE TABLE b ( -- @renamed from=a
+      id bigserial NOT NULL
+    );
+  up: |
+    ALTER TABLE public.a RENAME TO b;
+    ALTER TABLE public.b ALTER COLUMN id TYPE bigint;
+    ALTER SEQUENCE public.a_id_seq AS bigint;
+  down: |
+    CREATE TABLE a (id serial NOT NULL);
+    DROP TABLE public.b;
+
+WidenSerialWithUnmanagedSequence:
+  legacy_ignore_quotes: false
+  manage:
+    sequence:
+      - target: app_.*
+  current: |
+    CREATE SEQUENCE ext_seq AS integer;
+    CREATE TABLE a (id integer NOT NULL DEFAULT nextval('ext_seq'));
+  desired: |
+    CREATE TABLE a (id bigserial NOT NULL);
+  up: |
+    ALTER TABLE public.a ALTER COLUMN id TYPE bigint;
+  down: |
+    ALTER TABLE public.a ALTER COLUMN id TYPE integer;
+
+WidenSerialWithDeclaredSequenceType:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE SEQUENCE s AS integer;
+    CREATE TABLE a (id integer NOT NULL DEFAULT nextval('s'));
+  desired: |
+    CREATE SEQUENCE s AS integer;
+    CREATE TABLE a (id bigserial NOT NULL);
+  up: |
+    ALTER TABLE public.a ALTER COLUMN id TYPE bigint;
+  down: |
+    ALTER TABLE public.a ALTER COLUMN id TYPE integer;
+
+NarrowSerialWithDeclaredSequenceType:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE a (id bigserial NOT NULL);
+  desired: |
+    CREATE SEQUENCE a_id_seq AS bigint;
+    CREATE TABLE a (id integer NOT NULL DEFAULT nextval('a_id_seq'));
+  up: |
+    ALTER TABLE public.a ALTER COLUMN id TYPE integer;
+    ALTER SEQUENCE public.a_id_seq AS bigint;
+  down: |
+    ALTER TABLE public.a ALTER COLUMN id TYPE bigint;
+    ALTER SEQUENCE public.a_id_seq AS bigint;
+
+SequenceOwnedByColumnThatDrawsFromIt:
+  legacy_ignore_quotes: false
+  manage:
+    sequence:
+      - drop: true
+  current: |
+    CREATE TABLE t (n integer, code text);
+  desired: |
+    CREATE SEQUENCE other_seq OWNED BY t.n;
+    CREATE SEQUENCE IF NOT EXISTS code_seq AS integer START WITH 5 OWNED BY public.t.code;
+    CREATE TABLE t (n integer DEFAULT nextval('other_seq'), code text DEFAULT ('A-' || nextval('code_seq')));
+  up: |
+    CREATE SEQUENCE public.other_seq;
+    CREATE SEQUENCE IF NOT EXISTS public.code_seq AS integer START WITH 5;
+    ALTER TABLE public.t ALTER COLUMN n SET DEFAULT nextval('other_seq');
+    ALTER TABLE public.t ALTER COLUMN code SET DEFAULT 'A-' || nextval('code_seq');
+    ALTER SEQUENCE public.other_seq OWNED BY t.n;
+    ALTER SEQUENCE public.code_seq OWNED BY public.t.code;
+  down: |
+    ALTER TABLE public.t ALTER COLUMN n DROP DEFAULT;
+    ALTER TABLE public.t ALTER COLUMN code DROP DEFAULT;
+    DROP SEQUENCE public.code_seq;
+    DROP SEQUENCE public.other_seq;
+
+SequenceOwnedByColumnAsSerial:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE SEQUENCE t_id_seq OWNED BY t.id;
+    CREATE TABLE t (id bigint NOT NULL DEFAULT nextval('t_id_seq'));
+  up: |
+    CREATE SEQUENCE public.t_id_seq;
+    CREATE TABLE t (id bigint NOT NULL DEFAULT nextval('t_id_seq'));
+    ALTER SEQUENCE public.t_id_seq OWNED BY t.id;
+  down: |
+    DROP TABLE public.t;
+
+MoveSerialToAnotherSequence:
+  legacy_ignore_quotes: false
+  manage:
+    sequence:
+      - drop: true
+  current: |
+    CREATE SEQUENCE shared;
+    CREATE TABLE a (id bigserial NOT NULL);
+  desired: |
+    CREATE SEQUENCE shared;
+    CREATE TABLE a (id bigint NOT NULL DEFAULT nextval('shared'));
+  up: |
+    ALTER TABLE public.a ALTER COLUMN id SET DEFAULT nextval('shared');
+    DROP SEQUENCE public.a_id_seq;
+  down: ""

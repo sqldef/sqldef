@@ -2958,3 +2958,41 @@ func TestPsqldefKeepsSequenceOfSkippedTable(t *testing.T) {
 	config := "skip_tables: public.legacy\nenable_drop: true\nmanage: {sequence: [{drop: true}]}"
 	assert.Equal(t, nothingModified, tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--config-inline", config)...))
 }
+
+func TestPsqldefExportSequenceUsedInsideExpression(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+		CREATE TABLE t (code text);
+		CREATE SEQUENCE t_code_seq OWNED BY t.code;
+		ALTER TABLE t ALTER COLUMN code SET DEFAULT 'A-' || nextval('t_code_seq');
+		CREATE TABLE s (id serial NOT NULL);
+		COMMENT ON SEQUENCE s_id_seq IS 'x';
+	`)
+
+	export := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export")...)
+	assert.Contains(t, export, `CREATE SEQUENCE "public"."t_code_seq"`)
+	assert.NotContains(t, export, `CREATE SEQUENCE "public"."s_id_seq"`)
+	assert.Contains(t, export, `COMMENT ON SEQUENCE "public"."s_id_seq" IS 'x'`)
+
+	tu.WriteFile("schema.sql", export)
+	assert.Equal(t, nothingModified, tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...))
+
+	resetTestDatabase()
+	tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...)
+	assert.Equal(t, export, tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export")...))
+}
+
+func TestPsqldefPgqueryIgnoresSequences(t *testing.T) {
+	resetTestDatabase()
+	t.Setenv("PSQLDEF_PARSER", "pgquery")
+
+	mustPgExec(testDatabaseName, `
+		CREATE SEQUENCE s;
+		COMMENT ON SEQUENCE s IS 'x';
+		CREATE TABLE a (id bigint NOT NULL);
+	`)
+
+	tu.WriteFile("schema.sql", "CREATE TABLE a (id bigint NOT NULL);")
+	assert.Equal(t, nothingModified, tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...))
+}

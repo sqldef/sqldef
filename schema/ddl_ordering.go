@@ -175,9 +175,7 @@ func SortTablesByDependencies(ddls []DDL, defaultSchema string, mode GeneratorMo
 	var createExtensions []*Extension
 	var createSchemas []*Schema
 	// createSequences are the sequences a column can reference in its DEFAULT nextval(),
-	// so they are replayed right after the schemas and before any table. A sequence that
-	// declares OWNED BY is the other way round -- it needs its owning column to exist
-	// already -- and stays in otherDDLs, after the tables.
+	// so they are replayed right after the schemas and before any table.
 	var createSequences []*CreateSequence
 	var createTypes []*Type
 	var createDomains []*Domain
@@ -191,7 +189,7 @@ func SortTablesByDependencies(ddls []DDL, defaultSchema string, mode GeneratorMo
 			createExtensions = append(createExtensions, ext)
 		} else if schema, ok := ddl.(*Schema); ok {
 			createSchemas = append(createSchemas, schema)
-		} else if seq, ok := ddl.(*CreateSequence); ok && !seq.ownedByColumn() {
+		} else if seq, ok := ddl.(*CreateSequence); ok {
 			createSequences = append(createSequences, seq)
 		} else if typ, ok := ddl.(*Type); ok {
 			createTypes = append(createTypes, typ)
@@ -293,39 +291,9 @@ func SortTablesByDependencies(ddls []DDL, defaultSchema string, mode GeneratorMo
 		dependencies[key] = deps
 	}
 
-	// A serial column creates its sequence with its table, so a table whose DEFAULT names that
-	// sequence comes after it.
-	serialSequences := make(map[string]string)
-	if mode == GeneratorModePostgres {
-		fold := func(ident Ident) string {
-			if ident.Quoted {
-				return ident.Name
-			}
-			return parser.FoldASCII(ident.Name)
-		}
-		for i, ct := range createTables {
-			for _, col := range ct.table.columns {
-				if isPostgresSerialType(col.typeName) {
-					name := Ident{Name: SerialSequenceName(fold(ct.table.name.Name), fold(col.name)), Quoted: true}
-					serialSequences[normalize(QualifiedName{Schema: ct.table.name.Schema, Name: name})] = tableKeys[i]
-				}
-			}
-		}
-	}
-
 	for i, ct := range createTables {
 		key := tableKeys[i]
 		deps := dependencies[key]
-
-		if len(serialSequences) > 0 {
-			for _, col := range getSortedColumns(ct.table.columns) {
-				if sequence, ok := nextvalSequence(col.defaultDef); ok {
-					if owner, ok := serialSequences[normalize(parseRegclass(sequence))]; ok && owner != key {
-						deps = append(deps, owner)
-					}
-				}
-			}
-		}
 
 		for _, fk := range ct.table.foreignKeys {
 			if qualifiedNamesEqual(ct.table.name, fk.referenceTableName, defaultSchema, mode, legacyIgnoreQuotes, mysqlLowerCaseTableNames) {
@@ -376,6 +344,27 @@ func SortTablesByDependencies(ddls []DDL, defaultSchema string, mode GeneratorMo
 			}
 		}
 		dependencies[key] = deps
+	}
+
+	// A serial column creates its sequence with its table, so whatever names that sequence comes
+	// after the table.
+	sequenceUsers := collectSequenceUsers(ddls, mode)
+	serialSequences := make(map[string]string)
+	for _, user := range sequenceUsers {
+		if user.serial {
+			serialSequences[normalize(user.sequence)] = normalize(user.table)
+		}
+	}
+	for _, user := range sequenceUsers {
+		key := normalize(user.table)
+		if user.view != nil {
+			key = normalize(user.view.name)
+		} else if user.domain != nil {
+			key = normalize(user.domain.name)
+		}
+		if owner, ok := serialSequences[normalize(user.sequence)]; ok && owner != key {
+			dependencies[key] = append(dependencies[key], owner)
+		}
 	}
 
 	// sortItems is arranged in fixed-bucket order (types -> domains -> functions

@@ -182,8 +182,8 @@ func (p PostgresParser) parseStmt(node *pgquery.Node) (parser.Statement, error) 
 		return p.parseCreatePolicyStmt(stmt.CreatePolicyStmt)
 	case *pgquery.Node_GrantStmt:
 		return p.parseGrantStmt(stmt.GrantStmt)
-	case *pgquery.Node_CreateFunctionStmt:
-		// In pgquery parser, CreateFunctionStmt is ignored.
+	case *pgquery.Node_CreateFunctionStmt, *pgquery.Node_CreateSeqStmt:
+		// The pgquery parser ignores functions and sequences.
 		return &parser.Ignore{}, nil
 	default:
 		return nil, fmt.Errorf("unknown node in parseStmt: %#v", stmt)

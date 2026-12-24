@@ -864,6 +864,9 @@ func (d *PostgresDatabase) sequences() ([]string, error) {
 		            AND used.refobjid = dep.objid
 		            AND def.adrelid = dep.refobjid
 		            AND def.adnum = dep.refobjsubid
+		            -- Only such a column is exported as serial, which stands for the sequence
+		            AND a.atttypid IN ('smallint'::regtype, 'integer'::regtype, 'bigint'::regtype)
+		            AND pg_get_expr(def.adbin, def.adrelid) LIKE 'nextval(%'
 		       ))
 		  ) owner ON owner.sequence_oid = c.oid
 		 WHERE c.relkind = 'S'
@@ -892,43 +895,40 @@ func (d *PostgresDatabase) sequences() ([]string, error) {
 		if err := rows.Scan(&schema, &name, &dataType, &start, &increment, &min, &max, &cache, &cycle, &comment, &ownerTable, &ownerColumn, &ownerDeptype); err != nil {
 			return nil, err
 		}
-		// An IDENTITY column's sequence cannot be declared on its own, whatever it is
-		// called, and a sequence under the name a serial column gives it is already
-		// declared by that column. Everything else has to be declared by name.
-		if ownerDeptype.String == "i" {
-			continue
-		}
-		if ownerTable.Valid && name == schemaLib.SerialSequenceName(ownerTable.String, ownerColumn.String) {
-			continue
-		}
 		if d.config.TargetSchema != nil && !slices.Contains(d.config.TargetSchema, schema) {
 			continue
 		}
-
-		var ddl strings.Builder
-		ddl.WriteString(fmt.Sprintf("CREATE SEQUENCE %s.%s", d.quoteIdentifierIfNeeded(schema), d.quoteIdentifierIfNeeded(name)))
-		// Every option is written out, as pg_dump does: a value left out would read as the
-		// default for the type, which is not what the sequence necessarily has.
-		ddl.WriteString(fmt.Sprintf(" AS %s", dataType))
-		ddl.WriteString(fmt.Sprintf(" START WITH %d", start))
-		ddl.WriteString(fmt.Sprintf(" INCREMENT BY %d", increment))
-		ddl.WriteString(fmt.Sprintf(" MINVALUE %d", min))
-		ddl.WriteString(fmt.Sprintf(" MAXVALUE %d", max))
-		ddl.WriteString(fmt.Sprintf(" CACHE %d", cache))
-		if cycle {
-			ddl.WriteString(" CYCLE")
-		} else {
-			ddl.WriteString(" NO CYCLE")
+		// An IDENTITY column's sequence cannot be declared on its own, whatever it is
+		// called, and a sequence under the name a serial column gives it is already
+		// declared by that column. Everything else has to be declared by name.
+		declaredByColumn := ownerDeptype.String == "i" ||
+			ownerTable.Valid && name == schemaLib.SerialSequenceName(ownerTable.String, ownerColumn.String)
+		if !declaredByColumn {
+			var ddl strings.Builder
+			ddl.WriteString(fmt.Sprintf("CREATE SEQUENCE %s.%s", d.quoteIdentifierIfNeeded(schema), d.quoteIdentifierIfNeeded(name)))
+			// Every option is written out, as pg_dump does: a value left out would read as the
+			// default for the type, which is not what the sequence necessarily has.
+			ddl.WriteString(fmt.Sprintf(" AS %s", dataType))
+			ddl.WriteString(fmt.Sprintf(" START WITH %d", start))
+			ddl.WriteString(fmt.Sprintf(" INCREMENT BY %d", increment))
+			ddl.WriteString(fmt.Sprintf(" MINVALUE %d", min))
+			ddl.WriteString(fmt.Sprintf(" MAXVALUE %d", max))
+			ddl.WriteString(fmt.Sprintf(" CACHE %d", cache))
+			if cycle {
+				ddl.WriteString(" CYCLE")
+			} else {
+				ddl.WriteString(" NO CYCLE")
+			}
+			// OWNED BY is deliberately not written, even for a sequence a column owns. The
+			// ownership cannot be declared in one statement together with the column that needs
+			// the sequence: CREATE SEQUENCE ... OWNED BY requires the table, and the table's
+			// DEFAULT nextval() requires the sequence. pg_dump breaks that circle with a third
+			// statement, ALTER SEQUENCE ... OWNED BY, which psqldef does not parse. So the
+			// export round-trips the sequence's name -- which is what the schema needs, since a
+			// GRANT or a DEFAULT names it -- but not the pg_depend entry behind it.
+			ddl.WriteString(";")
+			ddls = append(ddls, ddl.String())
 		}
-		// OWNED BY is deliberately not written, even for a sequence a column owns. The
-		// ownership cannot be declared in one statement together with the column that needs
-		// the sequence: CREATE SEQUENCE ... OWNED BY requires the table, and the table's
-		// DEFAULT nextval() requires the sequence. pg_dump breaks that circle with a third
-		// statement, ALTER SEQUENCE ... OWNED BY, which psqldef does not parse. So the
-		// export round-trips the sequence's name -- which is what the schema needs, since a
-		// GRANT or a DEFAULT names it -- but not the pg_depend entry behind it.
-		ddl.WriteString(";")
-		ddls = append(ddls, ddl.String())
 
 		if comment.Valid {
 			ddls = append(ddls, fmt.Sprintf(

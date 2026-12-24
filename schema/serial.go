@@ -1,10 +1,13 @@
 package schema
 
 import (
+	"cmp"
+	"reflect"
 	"slices"
 	"strings"
 	"unicode/utf8"
 
+	"github.com/sqldef/sqldef/v3/database"
 	"github.com/sqldef/sqldef/v3/parser"
 )
 
@@ -49,18 +52,19 @@ func clipIdentifier(s string, n int) string {
 	return s[:n]
 }
 
-// nextvalSequence returns the sequence a DEFAULT nextval('...') names, as the SQL text in it.
-func nextvalSequence(def *DefaultDefinition) (string, bool) {
-	if def == nil {
-		return "", false
+// sequenceArgument returns the sequence that a call of a sequence function names.
+func sequenceArgument(call *parser.FuncExpr) (QualifiedName, bool) {
+	switch strings.ToLower(call.Name.Name) {
+	case "nextval", "currval", "setval":
+	default:
+		return QualifiedName{}, false
 	}
-	call, ok := def.expression.(*parser.FuncExpr)
-	if !ok || !strings.EqualFold(call.Name.Name, "nextval") || len(call.Exprs) != 1 {
-		return "", false
+	if len(call.Exprs) == 0 {
+		return QualifiedName{}, false
 	}
 	arg, ok := call.Exprs[0].(*parser.AliasedExpr)
 	if !ok {
-		return "", false
+		return QualifiedName{}, false
 	}
 	expr := arg.Expr
 	for {
@@ -74,9 +78,36 @@ func nextvalSequence(def *DefaultDefinition) (string, bool) {
 	}
 	val, ok := expr.(*parser.SQLVal)
 	if !ok || val.Type != parser.StrVal {
-		return "", false
+		return QualifiedName{}, false
 	}
-	return val.Val, true
+	return parseRegclass(val.Val), true
+}
+
+// sequencesIn returns the sequences that the calls anywhere under an AST value name.
+func sequencesIn(node any) []QualifiedName {
+	var sequences []QualifiedName
+	var visit func(v reflect.Value)
+	visit = func(v reflect.Value) {
+		v = unwrapInterface(v)
+		if !v.IsValid() || v.Kind() == reflect.Pointer && v.IsNil() {
+			return
+		}
+		if call, ok := v.Interface().(*parser.FuncExpr); ok {
+			if sequence, ok := sequenceArgument(call); ok {
+				sequences = append(sequences, sequence)
+			}
+		}
+		visitChildren(v, visit)
+	}
+	visit(reflect.ValueOf(node))
+	return sequences
+}
+
+func sequencesInDefault(def *DefaultDefinition) []QualifiedName {
+	if def == nil {
+		return nil
+	}
+	return sequencesIn(def.expression)
 }
 
 // parseRegclass reads the text of a regclass literal, such as public."Seq".
@@ -115,42 +146,66 @@ func parseRegclass(text string) QualifiedName {
 	return qualified
 }
 
-// asSerial reads an integer column that defaults to a sequence as the serial type of its width,
-// and returns the sequence as the default names it.
-func (g *Generator) asSerial(column Column) (Column, string, bool) {
-	sequence, ok := nextvalSequence(column.defaultDef)
+// serialSequence returns the sequence that serial creates for a column.
+func serialSequence(table QualifiedName, column Ident) QualifiedName {
+	fold := func(ident Ident) string {
+		if ident.Quoted {
+			return ident.Name
+		}
+		return parser.FoldASCII(ident.Name)
+	}
+	return QualifiedName{Schema: table.Schema, Name: database.NewIdentWithQuoteDetected(SerialSequenceName(fold(table.Name), fold(column)))}
+}
+
+// asSerial reads an integer column that defaults to a sequence as the serial type of its width.
+func (g *Generator) asSerial(column Column) (Column, QualifiedName, bool) {
+	if column.defaultDef == nil || column.array {
+		return column, QualifiedName{}, false
+	}
+	call, ok := column.defaultDef.expression.(*parser.FuncExpr)
+	if !ok || !strings.EqualFold(call.Name.Name, "nextval") {
+		return column, QualifiedName{}, false
+	}
+	sequence, ok := sequenceArgument(call)
 	if !ok {
-		return column, "", false
+		return column, QualifiedName{}, false
 	}
 	for _, serial := range postgresSerialsByWidth {
-		integer := Column{typeName: postgresSerialTypes[serial]}
-		if !column.array && g.haveSameDataType(column, integer) {
+		if g.haveSameDataType(column, Column{typeName: postgresSerialTypes[serial]}) {
 			column.typeName = serial
 			column.typeIdent = parser.NewIdent(serial, false)
 			column.defaultDef = nil
 			return column, sequence, true
 		}
 	}
-	return column, "", false
+	return column, QualifiedName{}, false
 }
 
 // alignSerial makes a serial column comparable with one written as an integer type and a
 // DEFAULT nextval(). The export folds a column into serial only when it owns the sequence that
 // serial would create, but a schema that says serial accepts whichever sequence the column has.
-// sequence is what the current column draws from when serial did not name it.
-func (g *Generator) alignSerial(table QualifiedName, current, desired Column) (_, _ Column, sequence string) {
-	if isPostgresSerialType(desired.typeName) {
-		if serial, sequence, ok := g.asSerial(current); ok {
-			return serial, desired, sequence
+// The returned sequence is the one the current column draws from.
+func (g *Generator) alignSerial(table QualifiedName, current, desired Column) (_, _ Column, sequence QualifiedName) {
+	if !isPostgresSerialType(current.typeName) {
+		if isPostgresSerialType(desired.typeName) {
+			if serial, sequence, ok := g.asSerial(current); ok {
+				return serial, desired, sequence
+			}
 		}
-	} else if isPostgresSerialType(current.typeName) {
-		if serial, sequence, ok := g.asSerial(desired); ok && g.isSerialSequence(parseRegclass(sequence), table, desired.name) {
-			// serial implies NOT NULL when it is not written, but the export writes it, and an
-			// integer type does not imply it.
-			return withExplicitNotNull(current), withExplicitNotNull(serial), ""
-		}
+		return current, desired, QualifiedName{}
 	}
-	return current, desired, ""
+	sequence = g.currentSerialSequence(table, current.name)
+	if isPostgresSerialType(desired.typeName) || desired.defaultDef == nil {
+		return current, desired, sequence
+	}
+	if serial, desiredSequence, ok := g.asSerial(desired); ok && g.qualifiedNamesEqual(desiredSequence, sequence) {
+		// serial implies NOT NULL when it is not written, but the export writes it, and an
+		// integer type does not imply it.
+		return withExplicitNotNull(current), withExplicitNotNull(serial), sequence
+	}
+	current.typeName = getSerialUnderlyingType(current.typeName)
+	current.typeIdent = parser.NewIdent(current.typeName, false)
+	return current, desired, sequence
 }
 
 func withExplicitNotNull(column Column) Column {
@@ -161,24 +216,6 @@ func withExplicitNotNull(column Column) Column {
 	return column
 }
 
-// isSerialSequence reports whether sequence is the one a serial column creates.
-func (g *Generator) isSerialSequence(sequence, table QualifiedName, column Ident) bool {
-	return strings.EqualFold(sequence.Name.Name, SerialSequenceName(table.Name.Name, column.Name)) &&
-		g.qualifiedNamesEqual(QualifiedName{Schema: sequence.Schema, Name: table.Name}, table)
-}
-
-// findSerialSequence reports whether a serial column of the current schema already has this sequence.
-func (g *Generator) findSerialSequence(sequence QualifiedName) bool {
-	for _, table := range g.currentTables {
-		for _, column := range table.columns {
-			if isPostgresSerialType(column.typeName) && g.isSerialSequence(sequence, table.name, column.name) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 func isWiderSerial(a, b string) bool {
 	width := func(serial string) int {
 		return slices.Index(postgresSerialsByWidth, strings.ToLower(serial))
@@ -186,61 +223,121 @@ func isWiderSerial(a, b string) bool {
 	return width(a) > width(b)
 }
 
-// appendSerialTypeChange changes the width of a serial column and of its sequence. Another column
-// may draw from a sequence serial did not name, so that one is only widened.
-func (g *Generator) appendSerialTypeChange(ddls []statement, currentTable *Table, current Column, table QualifiedName, desired Column, sequence string) []statement {
+// appendSerialTypeChange changes the width of a serial column and of its sequence. The type that
+// CREATE SEQUENCE declares wins over the width of the column. Another column may draw from a
+// sequence serial did not name, so that one is only widened.
+func (g *Generator) appendSerialTypeChange(ddls []statement, currentTable *Table, current Column, table QualifiedName, desired Column, sequence QualifiedName) []statement {
 	if strings.EqualFold(current.typeName, desired.typeName) {
 		return ddls
 	}
 	underlyingType := getSerialUnderlyingType(desired.typeName)
 	change := []statement{g.alterTable(table, alterColumnTypeAction{column: desired, serialType: underlyingType})}
-	if sequence == "" || isWiderSerial(desired.typeName, current.typeName) {
-		change = append(change, alterSequenceStatement{d: g.dialect, table: table, column: current.name, underlyingType: underlyingType, sequence: sequence})
+
+	declaredType := ""
+	if declared := g.findSequenceByName(g.desiredSequences, sequence); declared != nil {
+		declaredType = declared.options.Type
+	}
+	sequenceType := cmp.Or(declaredType, underlyingType)
+	alter := declaredType == "" && isWiderSerial(desired.typeName, current.typeName) && g.managesSequence(sequence)
+	if alter || g.isSerialSequence(sequence) {
+		change = append(change, alterSequenceStatement{d: g.dialect, sequence: sequence, options: []string{"AS " + sequenceType}})
 	}
 	return g.appendColumnTypeChange(ddls, currentTable.name, current.name, change...)
 }
 
-// sequenceUser is a column of the current schema that draws from a sequence serial did not name.
-type sequenceUser struct {
-	table    QualifiedName
-	column   Ident
-	sequence QualifiedName
-	managed  bool // false when target_tables or skip_tables leaves the table out
+func (g *Generator) managesSequence(sequence QualifiedName) bool {
+	return g.config.ManageSequences == nil || isManagedSequence(g.config, g.defaultSchema, sequence.Schema.Name, sequence.Name.Name)
 }
 
-func collectSequenceUsers(ddls []DDL) []sequenceUser {
+// sequenceUser is something that needs a sequence: a column, or else a view or a domain.
+type sequenceUser struct {
+	sequence QualifiedName
+	table    QualifiedName
+	column   Ident
+	serial   bool // the column is written as serial, which creates the sequence
+	view     *View
+	domain   *Domain
+	managed  bool // false when the configuration leaves the user out of the current schema
+}
+
+func collectSequenceUsers(ddls []DDL, mode GeneratorMode) []sequenceUser {
+	if mode != GeneratorModePostgres {
+		return nil
+	}
 	var users []sequenceUser
 	for _, ddl := range ddls {
-		create, ok := ddl.(*CreateTable)
-		if !ok {
-			continue
-		}
-		for _, column := range getSortedColumns(create.table.columns) {
-			if sequence, ok := nextvalSequence(column.defaultDef); ok {
-				users = append(users, sequenceUser{table: create.table.name, column: column.name, sequence: parseRegclass(sequence)})
+		switch ddl := ddl.(type) {
+		case *CreateTable:
+			for _, column := range getSortedColumns(ddl.table.columns) {
+				if isPostgresSerialType(column.typeName) {
+					users = append(users, sequenceUser{sequence: serialSequence(ddl.table.name, column.name), table: ddl.table.name, column: column.name, serial: true})
+				}
+				for _, sequence := range sequencesInDefault(column.defaultDef) {
+					users = append(users, sequenceUser{sequence: sequence, table: ddl.table.name, column: column.name})
+				}
+			}
+		case *View:
+			for _, sequence := range sequencesIn(ddl.definition) {
+				users = append(users, sequenceUser{sequence: sequence, view: ddl})
+			}
+		case *Domain:
+			for _, sequence := range sequencesInDefault(ddl.defaultValue) {
+				users = append(users, sequenceUser{sequence: sequence, domain: ddl})
 			}
 		}
 	}
 	return users
 }
 
-// sequenceUsersFirst moves the tables that draw from the sequence of another table's serial column
-// ahead of the rest, because PostgreSQL refuses to drop that other table before them.
-func (g *Generator) sequenceUsersFirst(tables []*Table) []*Table {
-	usesSerialSequence := func(table *Table) bool {
-		return slices.ContainsFunc(g.sequenceUsers, func(user sequenceUser) bool {
-			return g.qualifiedNamesEqual(user.table, table.name) && g.findSerialSequence(user.sequence)
-		})
+func (g *Generator) isManagedSequenceUser(user sequenceUser) bool {
+	switch {
+	case user.view != nil:
+		return g.findViewByName(g.currentViews, user.view.name) != nil
+	case user.domain != nil:
+		return g.findDomainByName(g.currentDomains, user.domain.name) != nil
+	default:
+		return g.findTableByName(g.currentTables, user.table) != nil
 	}
-	var users, others []*Table
-	for _, table := range tables {
-		if usesSerialSequence(table) {
-			users = append(users, table)
-		} else {
-			others = append(others, table)
+}
+
+func (g *Generator) isSerialSequence(sequence QualifiedName) bool {
+	return slices.ContainsFunc(g.sequenceUsers, func(user sequenceUser) bool {
+		return user.serial && g.qualifiedNamesEqual(user.sequence, sequence)
+	})
+}
+
+// currentSerialSequence returns the sequence of a serial column of the current schema. A table
+// renamed in this run is given by its new name, but its sequence keeps the old one.
+func (g *Generator) currentSerialSequence(table QualifiedName, column Ident) QualifiedName {
+	names := []QualifiedName{table}
+	if desired := g.findTableByName(g.desiredTables, table); desired != nil && !desired.renamedFrom.IsEmpty() {
+		names = append(names, g.normalizeOldObjectName(desired.renamedFrom, table))
+	}
+	for _, name := range names {
+		for _, user := range g.sequenceUsers {
+			if user.serial && g.qualifiedNamesEqual(user.table, name) && g.identsEqual(user.column, column) {
+				return user.sequence
+			}
 		}
 	}
-	return append(users, others...)
+	return serialSequence(table, column)
+}
+
+// sequenceDropDependencies adds, for each dropped table with a serial column, the dropped tables
+// that draw from its sequence, because PostgreSQL refuses to drop it before them.
+func (g *Generator) sequenceDropDependencies(dropped map[string]*Table, dependencies map[string][]string) {
+	for _, owner := range g.sequenceUsers {
+		ownerName := owner.table.RawString()
+		if !owner.serial || dropped[ownerName] == nil {
+			continue
+		}
+		for _, user := range g.sequenceUsers {
+			userName := user.table.RawString()
+			if !user.serial && userName != ownerName && dropped[userName] != nil && g.qualifiedNamesEqual(user.sequence, owner.sequence) {
+				dependencies[ownerName] = append(dependencies[ownerName], userName)
+			}
+		}
+	}
 }
 
 func (g *Generator) isPrivilegeOnDroppedSequence(priv *GrantPrivilege) bool {
@@ -249,9 +346,34 @@ func (g *Generator) isPrivilegeOnDroppedSequence(priv *GrantPrivilege) bool {
 	})
 }
 
-// dropSequence returns the DROP of a sequence the desired schema does not declare, or nil while a
-// column still draws from it.
+// obsoleteSequences returns the sequences of the current schema that the desired schema does not
+// declare, including those that serial columns leave behind when they move to another one.
+func (g *Generator) obsoleteSequences() []QualifiedName {
+	var obsolete []QualifiedName
+	for _, sequence := range g.currentSequences {
+		if g.findSequenceByName(g.desiredSequences, sequence.name) == nil {
+			obsolete = append(obsolete, sequence.name)
+		}
+	}
+	for _, user := range g.sequenceUsers {
+		if !user.serial || !user.managed || !g.managesSequence(user.sequence) || g.findSequenceByName(g.desiredSequences, user.sequence) != nil {
+			continue
+		}
+		if column := g.findDesiredSequenceUser(user); column != nil && column.defaultDef != nil {
+			obsolete = append(obsolete, user.sequence)
+		}
+	}
+	return obsolete
+}
+
+// dropSequence returns the DROP of a sequence the desired schema does not declare, or nil while
+// something still needs it.
 func (g *Generator) dropSequence(sequence QualifiedName) statement {
+	for _, user := range g.desiredSequenceUsers {
+		if !user.serial && g.qualifiedNamesEqual(user.sequence, sequence) {
+			return nil
+		}
+	}
 	drop := dropObjectStatement{d: g.dialect, kind: "SEQUENCE", name: sequence}
 	for _, user := range g.sequenceUsers {
 		if !g.qualifiedNamesEqual(user.sequence, sequence) {
@@ -260,23 +382,35 @@ func (g *Generator) dropSequence(sequence QualifiedName) statement {
 		if !user.managed {
 			return nil
 		}
-		column := g.findDesiredSequenceUser(user)
-		if column == nil {
-			if !g.config.EnableDrop {
+		var gone bool
+		switch {
+		case user.view != nil:
+			gone = g.findViewByName(g.desiredViews, user.view.name) == nil
+		case user.domain != nil:
+			gone = g.findDomainByName(g.desiredDomains, user.domain.name) == nil
+		default:
+			column := g.findDesiredSequenceUser(user)
+			if column != nil && isPostgresSerialType(column.typeName) {
 				return nil
 			}
+			gone = column == nil
 			// The column takes the sequence with it when it owns it.
-			drop.ifExists = true
-			continue
+			drop.ifExists = drop.ifExists || gone
 		}
-		if isPostgresSerialType(column.typeName) {
-			return nil
-		}
-		if desired, ok := nextvalSequence(column.defaultDef); ok && g.qualifiedNamesEqual(parseRegclass(desired), sequence) {
+		if gone && !g.config.EnableDrop {
 			return nil
 		}
 	}
 	return drop
+}
+
+// losesOwner reports whether this run drops a column that may own the sequence, which PostgreSQL
+// would drop along with the column.
+func (g *Generator) losesOwner(sequence QualifiedName) bool {
+	return g.config.EnableDrop && slices.ContainsFunc(g.sequenceUsers, func(user sequenceUser) bool {
+		return user.view == nil && user.domain == nil && user.managed &&
+			g.qualifiedNamesEqual(user.sequence, sequence) && g.findDesiredSequenceUser(user) == nil
+	})
 }
 
 func (g *Generator) findDesiredSequenceUser(user sequenceUser) *Column {
