@@ -23,6 +23,8 @@ import (
 	"strconv"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/sqldef/sqldef/v3/util"
 )
 
 // SQLNode defines the interface for all nodes
@@ -913,11 +915,20 @@ type DDL struct {
 	Function      *Function
 	Type          *Type
 	Domain        *Domain
+	SequenceDef   *Sequence
 	Comment       *Comment
 	Extension     *Extension
 	Schema        *Schema
 	Grant         *Grant
 	OwnerRole     Ident // for SetTableOwner (ALTER TABLE ... OWNER TO)
+	// for SetColumnStatistics (ALTER TABLE ... ALTER COLUMN ... SET STATISTICS)
+	ColumnStatistics *ColumnStatistics
+}
+
+// ColumnStatistics is the statistics target ANALYZE uses for a PostgreSQL column.
+type ColumnStatistics struct {
+	Column Ident
+	Target int
 }
 
 // PartitionOfSpec represents PostgreSQL CREATE TABLE ... PARTITION OF syntax
@@ -957,6 +968,7 @@ const (
 	CreateView
 	CreateSchema
 	CreateDomain
+	CreateSequence
 	GrantPrivilege
 	RevokePrivilege
 	DropIndex
@@ -967,6 +979,8 @@ const (
 	ForceRowLevelSecurity
 	NoForceRowLevelSecurity
 	SetTableOwner
+	SetSequenceOwner
+	SetColumnStatistics
 )
 
 // View types
@@ -1100,13 +1114,14 @@ func (p *TablePartition) Format(buf *nodeBuffer) {
 
 // TableSpec describes the structure of a table from a CREATE TABLE statement
 type TableSpec struct {
-	Columns     []*ColumnDefinition
-	Indexes     []*IndexDefinition
-	ForeignKeys []*ForeignKeyDefinition
-	Checks      []*CheckDefinition
-	Exclusions  []*ExclusionDefinition // for Postgres
-	Options     map[string]string
-	Partition   *TablePartition // Partition definition (MySQL/MariaDB)
+	Columns       []*ColumnDefinition
+	Indexes       []*IndexDefinition
+	ForeignKeys   []*ForeignKeyDefinition
+	Checks        []*CheckDefinition
+	Exclusions    []*ExclusionDefinition // for Postgres
+	Options       map[string]string
+	Partition     *TablePartition   // Partition definition (MySQL/MariaDB)
+	StorageParams map[string]string // PostgreSQL WITH (...) storage parameters, keyed and valued as in pg_class.reloptions
 }
 
 // Format formats the node.
@@ -1151,11 +1166,23 @@ func (ts *TableSpec) Format(buf *nodeBuffer) {
 		buf.Printf("\n")
 		ts.Partition.Format(buf)
 	}
+	if len(ts.StorageParams) > 0 {
+		var params []string
+		for key, value := range util.CanonicalMapIter(ts.StorageParams) {
+			params = append(params, key+" = "+value)
+		}
+		buf.Printf(" WITH (%s)", strings.Join(params, ", "))
+	}
 }
 
-// addColumn appends the given column to the list in the spec
+// addColumn appends the given column to the list in the spec, and its named or DEFERRABLE UNIQUEs to the indexes
 func (ts *TableSpec) addColumn(cd *ColumnDefinition) {
 	ts.Columns = append(ts.Columns, cd)
+	for _, unique := range cd.Type.InlineUniques {
+		unique.Columns = []IndexColumn{{Column: cd.Name}}
+		ts.addIndex(unique)
+	}
+	cd.Type.InlineUniques = nil
 }
 
 // addIndex appends the given index to the list in the spec
@@ -1191,7 +1218,9 @@ func (col *ColumnDefinition) Format(buf *nodeBuffer) {
 }
 
 type Sequence struct {
-	Name        string
+	// Name is the sequence's own name, set by CREATE SEQUENCE. It stays empty for the
+	// sequence options of an identity column, which have no name of their own.
+	Name        ObjectName
 	IfNotExists bool
 	Type        string
 
@@ -1265,6 +1294,8 @@ type ColumnType struct {
 
 	// Key specification
 	KeyOpt ColumnKeyOption
+	// InlineUniques holds column-level UNIQUEs that are named or DEFERRABLE; TableSpec turns them into table constraints.
+	InlineUniques []*IndexDefinition
 
 	References            TableName
 	ReferenceNames        Columns
@@ -1864,10 +1895,10 @@ type View struct {
 	WithNoData   bool // true for "WITH NO DATA"
 }
 
-// TriggerEvent represents a single trigger event (INSERT, UPDATE, DELETE, or UPDATE OF columns)
+// TriggerEvent represents a single trigger event (INSERT, UPDATE, DELETE, TRUNCATE, or UPDATE OF columns)
 type TriggerEvent struct {
-	Type    string  // "INSERT", "UPDATE", "DELETE"
-	Columns Columns // For UPDATE OF col1, col2 - nil for INSERT/DELETE/plain UPDATE
+	Type    string  // "INSERT", "UPDATE", "DELETE", "TRUNCATE"
+	Columns Columns // For UPDATE OF col1, col2 - nil for INSERT/DELETE/TRUNCATE/plain UPDATE
 }
 
 // TriggerTransitionTables holds the names of PostgreSQL's REFERENCING OLD TABLE / NEW TABLE clause.

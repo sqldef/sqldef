@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -170,8 +171,9 @@ func parseDDL(mode GeneratorMode, ddl string, stmt parser.Statement, defaultSche
 					withCheck:  withCheck,
 				},
 			}, nil
-		} else if stmt.Action == parser.SetTableOwner {
+		} else if stmt.Action == parser.SetTableOwner || stmt.Action == parser.SetSequenceOwner {
 			return &SetTableOwner{
+				sequence:  stmt.Action == parser.SetSequenceOwner,
 				ifExists:  stmt.IfExists,
 				statement: ddl,
 				tableName: normalizeQualifiedName(mode, stmt.Table, defaultSchema),
@@ -184,6 +186,13 @@ func parseDDL(mode GeneratorMode, ddl string, stmt parser.Statement, defaultSche
 				tableName: normalizeQualifiedName(mode, stmt.Table, defaultSchema),
 				force:     stmt.Action == parser.ForceRowLevelSecurity || stmt.Action == parser.NoForceRowLevelSecurity,
 				value:     stmt.Action == parser.EnableRowLevelSecurity || stmt.Action == parser.ForceRowLevelSecurity,
+			}, nil
+		} else if stmt.Action == parser.SetColumnStatistics {
+			return &SetColumnStatistics{
+				statement: ddl,
+				tableName: normalizeQualifiedName(mode, stmt.Table, defaultSchema),
+				column:    stmt.ColumnStatistics.Column,
+				target:    storedStatisticsTarget(stmt.ColumnStatistics.Target),
 			}, nil
 		} else if stmt.Action == parser.CreateView {
 			columns := []string{}
@@ -310,6 +319,13 @@ func parseDDL(mode GeneratorMode, ddl string, stmt parser.Statement, defaultSche
 				collation:    cmp.Or(stmt.Domain.Collation, stmt.Domain.DataType.Collate),
 				constraints:  constraints,
 			}, nil
+		} else if stmt.Action == parser.CreateSequence {
+			return &CreateSequence{
+				name:        normalizeQualifiedObjectName(mode, stmt.SequenceDef.Name, defaultSchema),
+				statement:   ddl,
+				ifNotExists: stmt.SequenceDef.IfNotExists,
+				options:     parseSequenceOptions(stmt.SequenceDef),
+			}, nil
 		} else if stmt.Action == parser.CommentOn {
 			// Store raw AST and DDL; normalization is handled by the generator
 			return &Comment{
@@ -401,6 +417,10 @@ func parsePartitionOf(mode GeneratorMode, stmt *parser.DDL, defaultSchema string
 }
 
 func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawDDL string) (Table, error) {
+	if mode != GeneratorModePostgres && len(stmt.TableSpec.StorageParams) > 0 {
+		return Table{}, fmt.Errorf("WITH (...) table options are only supported for PostgreSQL")
+	}
+
 	var columns = map[string]*Column{}
 	var indexes []Index
 	var checks []CheckDefinition
@@ -745,16 +765,32 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 	}
 
 	return Table{
-		name:        normalizeQualifiedName(mode, stmt.NewName, defaultSchema),
-		columns:     columns,
-		indexes:     indexes,
-		checks:      checks,
-		foreignKeys: foreignKeys,
-		exclusions:  exclusions,
-		options:     stmt.TableSpec.Options,
-		renamedFrom: tableRenameFrom,
-		partition:   partition,
+		name:          normalizeQualifiedName(mode, stmt.NewName, defaultSchema),
+		columns:       columns,
+		indexes:       indexes,
+		checks:        checks,
+		foreignKeys:   foreignKeys,
+		exclusions:    exclusions,
+		options:       stmt.TableSpec.Options,
+		renamedFrom:   tableRenameFrom,
+		partition:     partition,
+		storageParams: normalizeStorageParams(stmt.TableSpec.StorageParams),
 	}, nil
+}
+
+// normalizeStorageParams makes declared and exported parameters comparable. pg_class.reloptions
+// keeps values as written though PostgreSQL reads them case-insensitively, and CREATE TABLE
+// accepts oids = false, common in old pg_dump output, without storing it.
+func normalizeStorageParams(params map[string]string) map[string]string {
+	normalized := map[string]string{}
+	for name, value := range params {
+		value = strings.ToLower(value)
+		if name == "oids" && slices.Contains([]string{"false", "off", "no", "f", "n", "0"}, value) {
+			continue
+		}
+		normalized[name] = value
+	}
+	return normalized
 }
 
 // autoIndexName names an index or constraint declared without one after its first column, as
@@ -975,40 +1011,57 @@ func parseSridDefinition(opt *parser.SridDefinition) *SridDefinition {
 }
 
 func parseIdentitySequence(opt *parser.IdentityOpt) *Sequence {
-	if opt == nil || opt.Sequence == nil {
+	if opt == nil {
+		return nil
+	}
+	return parseSequenceOptions(opt.Sequence)
+}
+
+func parseSequenceValue(val *parser.SQLVal) *int64 {
+	value, err := strconv.ParseInt(val.Val, 10, 64)
+	if err != nil {
+		panic(fmt.Errorf("failed to convert %s to int: %w", val.Val, err))
+	}
+	return &value
+}
+
+// parseSequenceOptions converts the sequence options that CREATE SEQUENCE and an identity
+// column's IDENTITY (...) clause have in common. Name is left unset on purpose: only
+// CREATE SEQUENCE names a sequence, and CreateSequence carries that name.
+func parseSequenceOptions(seqDef *parser.Sequence) *Sequence {
+	if seqDef == nil {
 		return nil
 	}
 	seq := &Sequence{
-		Name:        opt.Sequence.Name,
-		IfNotExists: opt.Sequence.IfNotExists,
-		Type:        opt.Sequence.Type,
-		OwnedBy:     opt.Sequence.OwnedBy,
+		IfNotExists: seqDef.IfNotExists,
+		Type:        seqDef.Type,
+		OwnedBy:     seqDef.OwnedBy,
 	}
-	if opt.Sequence.IncrementBy != nil {
-		seq.IncrementBy = &parseValue(opt.Sequence.IncrementBy).intVal
+	if seqDef.IncrementBy != nil {
+		seq.IncrementBy = parseSequenceValue(seqDef.IncrementBy)
 	}
-	if opt.Sequence.MinValue != nil {
-		seq.MinValue = &parseValue(opt.Sequence.MinValue).intVal
+	if seqDef.MinValue != nil {
+		seq.MinValue = parseSequenceValue(seqDef.MinValue)
 	}
-	if opt.Sequence.MaxValue != nil {
-		seq.MaxValue = &parseValue(opt.Sequence.MaxValue).intVal
+	if seqDef.MaxValue != nil {
+		seq.MaxValue = parseSequenceValue(seqDef.MaxValue)
 	}
-	if opt.Sequence.StartWith != nil {
-		seq.StartWith = &parseValue(opt.Sequence.StartWith).intVal
+	if seqDef.StartWith != nil {
+		seq.StartWith = parseSequenceValue(seqDef.StartWith)
 	}
-	if opt.Sequence.Cache != nil {
-		seq.Cache = &parseValue(opt.Sequence.Cache).intVal
+	if seqDef.Cache != nil {
+		seq.Cache = parseSequenceValue(seqDef.Cache)
 	}
-	if opt.Sequence.NoMinValue != nil {
+	if seqDef.NoMinValue != nil {
 		seq.NoMinValue = true
 	}
-	if opt.Sequence.NoMaxValue != nil {
+	if seqDef.NoMaxValue != nil {
 		seq.NoMaxValue = true
 	}
-	if opt.Sequence.Cycle != nil {
+	if seqDef.Cycle != nil {
 		seq.Cycle = true
 	}
-	if opt.Sequence.NoCycle != nil {
+	if seqDef.NoCycle != nil {
 		seq.NoCycle = true
 	}
 	return seq
@@ -1757,4 +1810,15 @@ func foldUnquotedRole(role parser.Ident) string {
 		return role.Name
 	}
 	return strings.ToLower(role.Name)
+}
+
+// storedStatisticsTarget returns a declared statistics target as PostgreSQL stores it, so that
+// it compares equal to the exported one: PostgreSQL lowers a target above the maximum to the
+// maximum with a warning instead of an error.
+func storedStatisticsTarget(target int) *int {
+	if target == defaultStatisticsTarget {
+		return nil
+	}
+	target = min(target, maxStatisticsTarget)
+	return &target
 }

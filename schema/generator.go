@@ -6,6 +6,7 @@ import (
 	"log"
 	"log/slog"
 	"maps"
+	"math"
 	"math/big"
 	"reflect"
 	"regexp"
@@ -123,6 +124,10 @@ type Generator struct {
 	desiredDomains []*Domain
 	currentDomains []*Domain
 
+	desiredSequences []*CreateSequence
+	currentSequences []*CreateSequence
+	sequenceUsers    []sequenceUser // in the current schema
+
 	desiredPartitionOfs []*CreatePartitionOf
 	currentPartitionOfs []*CreatePartitionOf
 
@@ -190,10 +195,12 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 		return nil, err
 	}
 	desiredDDLs = FilterObjects(desiredDDLs, config, mode, defaultSchema)
+	desiredDDLs = FilterSchemas(desiredDDLs, config)
 	desiredDDLs = filterDesiredOwners(desiredDDLs, config)
 	desiredDDLs = FilterPrivileges(desiredDDLs, config)
 	desiredDDLs = FilterExtensions(desiredDDLs, config)
 	desiredDDLs = FilterFunctions(desiredDDLs, config, defaultSchema)
+	desiredDDLs = FilterSequences(desiredDDLs, config, defaultSchema)
 
 	desiredDDLs = SortTablesByDependencies(desiredDDLs, defaultSchema, mode, config.LegacyIgnoreQuotes, config.MysqlLowerCaseTableNames)
 
@@ -201,10 +208,13 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	if err != nil {
 		return nil, err
 	}
+	sequenceUsers := collectSequenceUsers(currentDDLs, mode)
 	currentDDLs = FilterObjects(currentDDLs, config, mode, defaultSchema)
+	currentDDLs = FilterSchemas(currentDDLs, config)
 	currentDDLs = FilterPrivileges(currentDDLs, config)
 	currentDDLs = FilterExtensions(currentDDLs, config)
 	currentDDLs = FilterFunctions(currentDDLs, config, defaultSchema)
+	currentDDLs = FilterSequences(currentDDLs, config, defaultSchema)
 
 	currentDDLs = SortTablesByDependencies(currentDDLs, defaultSchema, mode, config.LegacyIgnoreQuotes, config.MysqlLowerCaseTableNames)
 
@@ -240,6 +250,8 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 		currentTypes:        aggregated.Types,
 		desiredDomains:      desiredAggregated.Domains,
 		currentDomains:      aggregated.Domains,
+		desiredSequences:    desiredAggregated.Sequences,
+		currentSequences:    aggregated.Sequences,
 		desiredPartitionOfs: desiredAggregated.PartitionOfs,
 		currentPartitionOfs: aggregated.PartitionOfs,
 		desiredComments:     desiredAggregated.Comments,
@@ -270,6 +282,12 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	}
 	// Build index-to-table mapping before any tables are dropped
 	generator.buildIndexToTableMap()
+	generator.sequenceUsers = sequenceUsers
+	for _, user := range collectSequenceUsers(desiredDDLs, mode) {
+		if user.serial && generator.findSequenceByName(generator.desiredSequences, user.sequence) != nil {
+			return nil, fmt.Errorf("CREATE SEQUENCE %s declares the sequence that the serial column %s.%s creates", user.sequence.RawString(), user.table.RawString(), user.column.Name)
+		}
+	}
 	return generator.generateDDLs(desiredDDLs)
 }
 
@@ -300,6 +318,8 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	viewDDLs := []statement{}
 	viewTriggerDDLs := []statement{}
 	ownerDDLs := []statement{} // Owners must come after CREATE VIEW, which resets them
+	// PostgreSQL refuses to give a sequence another owner than that of the table it is tied to
+	sequenceOwnerDDLs := []statement{}
 	metadataDDLs := []statement{}
 
 	// bulkAlter fuses per-table ALTER TABLE actions when --bulk-alter is set (MySQL only).
@@ -357,6 +377,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 					} else {
 						// Old table not found, create as new table
 						interDDLs = append(interDDLs, rawStatement(desired.statement))
+						interDDLs = append(interDDLs, g.generateDDLsForStatisticsTargets(nil, desired.table.name)...)
 						table := desired.table // copy table
 						g.currentTables = append(g.currentTables, &table)
 						g.claimCreatedTablePostgresIndexes(table)
@@ -364,6 +385,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 				} else {
 					// Table not found and no rename, create table.
 					interDDLs = append(interDDLs, rawStatement(desired.statement))
+					interDDLs = append(interDDLs, g.generateDDLsForStatisticsTargets(nil, desired.table.name)...)
 					table := desired.table // copy table
 					g.currentTables = append(g.currentTables, &table)
 					g.claimCreatedTablePostgresIndexes(table)
@@ -422,13 +444,20 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
-			ownerDDLs = append(ownerDDLs, ddls...)
+			if desired.sequence {
+				sequenceOwnerDDLs = append(sequenceOwnerDDLs, ddls...)
+			} else {
+				ownerDDLs = append(ownerDDLs, ddls...)
+			}
 		case *SetRowLevelSecurity:
 			rlsDDLs, err := g.generateDDLsForSetRowLevelSecurity(desired)
 			if err != nil {
 				return nil, err
 			}
 			interDDLs = append(interDDLs, rlsDDLs...)
+		case *SetColumnStatistics:
+			// aggregateDDLsToSchema has already folded this into the column in desiredTables,
+			// and the columns of a table are diffed with the table.
 		case *View:
 			ddls, err := g.generateDDLsForCreateView(desired)
 			if err != nil {
@@ -470,6 +499,8 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 				return nil, err
 			}
 			interDDLs = append(interDDLs, domainDDLs...)
+		case *CreateSequence:
+			interDDLs = append(interDDLs, g.generateDDLsForCreateSequence(desired)...)
 		case *Comment:
 			commentDDLs, err := g.generateDDLsForComment(desired)
 			if err != nil {
@@ -527,6 +558,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	ddls = append(ddls, metadataDDLs...)
 	// After viewDDLs: a recreated view is owned by the connecting role until this runs.
 	ddls = append(ddls, ownerDDLs...)
+	ddls = append(ddls, sequenceOwnerDDLs...)
 	ddls = append(ddls, indexDDLs...)
 	ddls = append(ddls, indexCommentDDLs...) // Index comments must come after CREATE INDEX
 	ddls = append(ddls, foreignKeyDDLs...)
@@ -896,6 +928,10 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 			continue
 		}
 
+		if g.isCommentOnUndeclaredSequence(currentComment) {
+			continue
+		}
+
 		if g.isCommentOnHeldBackIndex(currentComment) {
 			slog.Debug("Skipping comment cleanup for held back index",
 				"object", currentComment.comment.Object)
@@ -1142,7 +1178,11 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 					g.renameCurrentPrivilegeColumn(desired.table.name, desiredColumn.renamedFrom, desiredColumn.name)
 
 					// After renaming, check if type/constraints need to be changed
-					if !g.haveSameDataType(*renameFromColumn, desiredColumn) || !g.haveSameColumnCollation(*renameFromColumn, desiredColumn) {
+					alignedColumn, alignedDesired, sequence := g.alignSerial(desired.table.name, *renameFromColumn, desiredColumn)
+					renameFromColumn, desiredColumn = &alignedColumn, alignedDesired
+					if isPostgresSerialType(renameFromColumn.typeName) && isPostgresSerialType(desiredColumn.typeName) {
+						ddls = g.appendSerialTypeChange(ddls, &currentTable, *renameFromColumn, desired.table.name, desiredColumn, sequence)
+					} else if !g.haveSameDataType(*renameFromColumn, desiredColumn) || !g.haveSameColumnCollation(*renameFromColumn, desiredColumn) {
 						ddls = g.appendColumnTypeChange(ddls, currentTable.name, renameFromColumn.name,
 							g.alterTable(desired.table.name, alterColumnTypeAction{column: g.withKeptCollation(*renameFromColumn, desiredColumn)}))
 					}
@@ -1153,6 +1193,15 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 						} else if !g.notNull(*renameFromColumn) && g.notNull(desiredColumn) {
 							ddls = append(ddls, g.alterTable(desired.table.name, alterColumnNotNullAction{column: desiredColumn.name, notNull: true}))
 						}
+					}
+
+					// A change of IDENTITY is left to the next run, and it has to come before the default
+					if renameFromColumn.identity == nil && desiredColumn.identity == nil && !g.areSameDefaultValue(renameFromColumn.defaultDef, desiredColumn.defaultDef, desiredColumn.typeName) {
+						action, err := g.alterColumnDefault(desiredColumn.name, desiredColumn.defaultDef)
+						if err != nil {
+							return ddls, nil, err
+						}
+						ddls = append(ddls, g.alterTable(desired.table.name, action))
 					}
 				case GeneratorModeMysql:
 					// MySQL uses CHANGE COLUMN for rename
@@ -1299,6 +1348,8 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 					ddls = append(ddls, g.alterTable(desired.table.name, addColumnUniqueKeyAction{column: desiredColumn.name}))
 				}
 			case GeneratorModePostgres:
+				alignedColumn, alignedDesired, sequence := g.alignSerial(desired.table.name, *currentColumn, desiredColumn)
+				currentColumn, desiredColumn = &alignedColumn, alignedDesired
 				slog.Debug("Comparing column types",
 					"table", desired.table.name.RawString(),
 					"column", currentColumn.name.Name,
@@ -1313,11 +1364,7 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 				if !g.haveSameDataType(*currentColumn, desiredColumn) || !g.haveSameColumnCollation(*currentColumn, desiredColumn) {
 					// Serial types require changing both column type and sequence type
 					if isPostgresSerialType(currentColumn.typeName) && isPostgresSerialType(desiredColumn.typeName) {
-						underlyingType := getSerialUnderlyingType(desiredColumn.typeName)
-						ddls = g.appendColumnTypeChange(ddls, currentTable.name, currentColumn.name,
-							g.alterTable(desired.table.name, alterColumnTypeAction{column: desiredColumn, serialType: underlyingType}),
-							alterSequenceStatement{d: g.dialect, table: desired.table.name, column: desiredColumn.name, underlyingType: underlyingType},
-						)
+						ddls = g.appendSerialTypeChange(ddls, &currentTable, *currentColumn, desired.table.name, desiredColumn, sequence)
 					} else {
 						usingClause, enumInvolved := g.classifyEnumTypeChange(*currentColumn, desiredColumn)
 						enumTypeChange = enumInvolved
@@ -1476,6 +1523,8 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 		}
 	}
 	if g.mode == GeneratorModePostgres {
+		ddls = append(ddls, g.generateDDLsForStatisticsTargets(&currentTable, desired.table.name)...)
+
 		checkDDLs, err := g.generatePostgresCheckDDLs(&currentTable, &desired.table)
 		if err != nil {
 			return nil, nil, err
@@ -1485,6 +1534,12 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 
 	currentPrimaryKey := currentTable.PrimaryKey()
 	desiredPrimaryKey := desired.table.PrimaryKey()
+	// Aurora DSQL forces a clustered primary key that implicitly includes every other column.
+	if g.config.ClusteredPrimaryKey && currentPrimaryKey != nil && desiredPrimaryKey != nil && len(desiredPrimaryKey.included) == 0 {
+		withoutIncluded := *currentPrimaryKey
+		withoutIncluded.included = nil
+		currentPrimaryKey = &withoutIncluded
+	}
 
 	primaryKeysChanged := !g.areSamePrimaryKeys(currentTable.columns, currentPrimaryKey, desiredPrimaryKey)
 
@@ -1885,6 +1940,25 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 		}
 	}
 
+	// Examine PostgreSQL storage parameters (parseTable rejects them for other databases)
+	var setParams, resetParams []string
+	for key, value := range util.CanonicalMapIter(desired.table.storageParams) {
+		if currentTable.storageParams[key] != value {
+			setParams = append(setParams, key+" = "+value)
+		}
+	}
+	for key := range util.CanonicalMapIter(currentTable.storageParams) {
+		if _, ok := desired.table.storageParams[key]; !ok {
+			resetParams = append(resetParams, key)
+		}
+	}
+	if len(setParams) > 0 {
+		ddls = append(ddls, g.alterTable(desired.table.name, setStorageParamsAction{params: setParams}))
+	}
+	if len(resetParams) > 0 {
+		ddls = append(ddls, g.alterTable(desired.table.name, resetStorageParamsAction{params: resetParams}))
+	}
+
 	// Compare partitions (MySQL/MariaDB only)
 	if g.mode == GeneratorModeMysql {
 		partitionDDLs := g.generatePartitionDDLs(currentTable, desired.table)
@@ -2231,6 +2305,33 @@ func (g *Generator) generateDDLsForCreatePolicy(tableName QualifiedName, desired
 	return ddls, nil
 }
 
+// generateDDLsForStatisticsTargets brings the statistics targets of the columns to the ones
+// declared for the desired table. current is nil for a table that is being created.
+func (g *Generator) generateDDLsForStatisticsTargets(current *Table, desiredName QualifiedName) []statement {
+	if g.mode != GeneratorModePostgres {
+		return nil
+	}
+	desired := g.findTableByName(g.desiredTables, desiredName)
+	var ddls []statement
+	for _, desiredColumn := range getSortedColumns(desired.columns) {
+		currentTarget := defaultStatisticsTarget
+		if current != nil {
+			currentColumn := g.findColumnByName(current.columns, desiredColumn.name)
+			if currentColumn == nil && !desiredColumn.renamedFrom.IsEmpty() {
+				// PostgreSQL keeps the target of a column through RENAME COLUMN.
+				currentColumn = g.findColumnByName(current.columns, desiredColumn.renamedFrom)
+			}
+			if currentColumn != nil {
+				currentTarget = currentColumn.statisticsTargetValue()
+			}
+		}
+		if desiredTarget := desiredColumn.statisticsTargetValue(); desiredTarget != currentTarget {
+			ddls = append(ddls, setColumnStatisticsStatement{d: g.dialect, table: desired.name, column: desiredColumn.name, target: desiredTarget})
+		}
+	}
+	return ddls
+}
+
 func (g *Generator) generateDDLsForSetRowLevelSecurity(desired *SetRowLevelSecurity) ([]statement, error) {
 	var ddls []statement
 
@@ -2271,6 +2372,22 @@ func (g *Generator) keepsUnmanagedOwner(desired *SetTableOwner, currentOwner str
 	return true
 }
 
+func (g *Generator) generateDDLsForSetSequenceOwner(desired *SetTableOwner) []statement {
+	current := g.findSequenceByName(g.currentSequences, desired.tableName)
+	if current == nil {
+		// The sequence of a serial column has the owner of its table
+		if g.isSerialSequence(desired.tableName) {
+			return nil
+		}
+		return []statement{inputStatement{statement: desired.statement}}
+	}
+	if current.owner == desired.owner || g.keepsUnmanagedOwner(desired, current.owner) {
+		return nil
+	}
+	current.owner = desired.owner
+	return []statement{inputStatement{statement: desired.statement}}
+}
+
 // generateDDLsForSetTableOwner converges the owner of a table or view when the
 // desired schema declares one (declare-to-manage: undeclared objects are left
 // untouched). Ownership has to be managed for this, because --export only emits current owners
@@ -2280,6 +2397,9 @@ func (g *Generator) generateDDLsForSetTableOwner(desired *SetTableOwner) ([]stat
 	// every SetTableOwner in before the diff runs. Only the current side has to be updated, so
 	// that a second declaration for the same object does not emit the ALTER again.
 	var ddls []statement
+	if desired.sequence {
+		return g.generateDDLsForSetSequenceOwner(desired), nil
+	}
 	if currentTable := g.findTableByName(g.currentTables, desired.tableName); currentTable != nil {
 		if g.findTableByName(g.desiredTables, desired.tableName) == nil {
 			return nil, fmt.Errorf("ALTER TABLE ... OWNER TO is performed before create table '%s': '%s'", desired.tableName.RawString(), desired.statement)
@@ -3410,6 +3530,86 @@ func (g *Generator) generateDDLsForCreateDomain(desired *Domain) ([]statement, e
 	return ddls, nil
 }
 
+// generateDDLsForCreateSequence emits the declaration of a sequence the current schema
+// does not have, or an ALTER SEQUENCE bringing the options of one it already has in line
+// with the declaration.
+func (g *Generator) generateDDLsForCreateSequence(desired *CreateSequence) []statement {
+	var ddls []statement
+
+	if currentSequence := g.findSequenceByName(g.currentSequences, desired.name); currentSequence != nil {
+		if options := sequenceOptionChanges(currentSequence.options, desired.options); len(options) > 0 {
+			ddls = append(ddls, alterSequenceStatement{d: g.dialect, sequence: desired.name, options: options})
+		}
+	} else if g.isSerialSequence(desired.name) {
+		if options := sequenceOptionChanges(&Sequence{}, desired.options); len(options) > 0 {
+			slog.Warn("the options of a sequence that a serial column owns are not compared", "sequence", desired.name.RawString(), "options", strings.Join(options, " "))
+		}
+	} else {
+		ddls = append(ddls, inputStatement{statement: desired.statement})
+	}
+	if g.losesOwner(desired.name) {
+		ddls = append(ddls, alterSequenceStatement{d: g.dialect, sequence: desired.name, options: []string{"OWNED BY NONE"}})
+	}
+	if g.findSequenceByName(g.desiredSequences, desired.name) == nil {
+		g.desiredSequences = append(g.desiredSequences, desired)
+	}
+
+	return ddls
+}
+
+// sequenceOptionChanges returns the options an ALTER SEQUENCE needs to bring current in
+// line with desired, in the order CREATE SEQUENCE writes them.
+//
+// Only options the declaration states are compared. A declaration that leaves one out is
+// not read as asking for its default: "CREATE SEQUENCE s;" against a sequence someone gave
+// a MAXVALUE to says nothing about that MAXVALUE, and resetting it would undo a decision
+// the schema file never spoke about. The options a sequence was created with are always
+// written out on export, so a schema file produced by --export does state them all.
+func sequenceOptionChanges(current, desired *Sequence) []string {
+	if current == nil || desired == nil {
+		return nil
+	}
+	var options []string
+
+	if desired.Type != "" && normalizeTypeName(desired.Type, GeneratorModePostgres) != normalizeTypeName(current.Type, GeneratorModePostgres) {
+		options = append(options, "AS "+desired.Type)
+	}
+	if desired.StartWith != nil && (current.StartWith == nil || *desired.StartWith != *current.StartWith) {
+		options = append(options, fmt.Sprintf("START WITH %d", *desired.StartWith))
+	}
+	if desired.IncrementBy != nil && (current.IncrementBy == nil || *desired.IncrementBy != *current.IncrementBy) {
+		options = append(options, fmt.Sprintf("INCREMENT BY %d", *desired.IncrementBy))
+	}
+	defaultMin, defaultMax := sequenceDefaultBounds(current, desired)
+	if desired.NoMinValue {
+		// The catalog always reports a MINVALUE, so NO MINVALUE has to be compared against
+		// the value PostgreSQL gives a sequence declared without one. Comparing it against
+		// "has a MINVALUE at all" emitted NO MINVALUE on every run.
+		if current.MinValue != nil && *current.MinValue != defaultMin {
+			options = append(options, "NO MINVALUE")
+		}
+	} else if desired.MinValue != nil && (current.MinValue == nil || *desired.MinValue != *current.MinValue) {
+		options = append(options, fmt.Sprintf("MINVALUE %d", *desired.MinValue))
+	}
+	if desired.NoMaxValue {
+		if current.MaxValue != nil && *current.MaxValue != defaultMax {
+			options = append(options, "NO MAXVALUE")
+		}
+	} else if desired.MaxValue != nil && (current.MaxValue == nil || *desired.MaxValue != *current.MaxValue) {
+		options = append(options, fmt.Sprintf("MAXVALUE %d", *desired.MaxValue))
+	}
+	if desired.Cache != nil && (current.Cache == nil || *desired.Cache != *current.Cache) {
+		options = append(options, fmt.Sprintf("CACHE %d", *desired.Cache))
+	}
+	if desired.Cycle && !current.Cycle {
+		options = append(options, "CYCLE")
+	} else if desired.NoCycle && current.Cycle {
+		options = append(options, "NO CYCLE")
+	}
+
+	return options
+}
+
 func (g *Generator) generateAlterDomainDDLs(current, desired *Domain) ([]statement, error) {
 	var ddls []statement
 	alter := func(action alterDomainAction) {
@@ -3459,6 +3659,10 @@ func (g *Generator) findDomainConstraintByExpression(constraints []DomainConstra
 
 func (g *Generator) generateDDLsForComment(desired *Comment) ([]string, error) {
 	ddls := []string{}
+
+	if err := g.checkSequenceComment(desired); err != nil {
+		return nil, err
+	}
 
 	if g.isCommentOnHeldBackIndex(desired) {
 		return ddls, nil
@@ -3884,6 +4088,7 @@ type AggregatedSchema struct {
 	Functions    []*Function
 	Types        []*Type
 	Domains      []*Domain
+	Sequences    []*CreateSequence
 	Comments     []*Comment
 	Extensions   []*Extension
 	Schemas      []*Schema
@@ -4549,6 +4754,7 @@ func aggregateDDLsToSchema(ddls []DDL, mode GeneratorMode, defaultSchema string,
 		Events:       []*Event{},
 		Types:        []*Type{},
 		Domains:      []*Domain{},
+		Sequences:    []*CreateSequence{},
 		Comments:     []*Comment{},
 		Extensions:   []*Extension{},
 		Schemas:      []*Schema{},
@@ -4620,7 +4826,15 @@ func aggregateDDLsToSchema(ddls []DDL, mode GeneratorMode, defaultSchema string,
 
 			table.policies = append(table.policies, stmt.policy)
 		case *SetTableOwner:
-			if table := findTableQuoteAware(aggregated.Tables, stmt.tableName, defaultSchema, mode, legacyIgnoreQuotes, mysqlLowerCaseTableNames); table != nil {
+			if stmt.sequence {
+				index := slices.IndexFunc(aggregated.Sequences, func(sequence *CreateSequence) bool {
+					return qualifiedNamesEqual(sequence.name, stmt.tableName, defaultSchema, mode, legacyIgnoreQuotes, mysqlLowerCaseTableNames)
+				})
+				if index < 0 {
+					return nil, fmt.Errorf("ALTER SEQUENCE ... OWNER TO performed before CREATE SEQUENCE: %s", ddl.Statement())
+				}
+				aggregated.Sequences[index].owner = stmt.owner
+			} else if table := findTableQuoteAware(aggregated.Tables, stmt.tableName, defaultSchema, mode, legacyIgnoreQuotes, mysqlLowerCaseTableNames); table != nil {
 				table.owner = stmt.owner
 			} else if view := findViewQuoteAware(aggregated.Views, stmt.tableName, defaultSchema, mode, legacyIgnoreQuotes, mysqlLowerCaseTableNames); view != nil {
 				view.owner = stmt.owner
@@ -4629,6 +4843,20 @@ func aggregateDDLsToSchema(ddls []DDL, mode GeneratorMode, defaultSchema string,
 			} else if !stmt.ifExists {
 				return nil, fmt.Errorf("ALTER TABLE ... OWNER TO performed before CREATE TABLE: %s", ddl.Statement())
 			}
+		case *SetColumnStatistics:
+			table := findTableQuoteAware(aggregated.Tables, stmt.tableName, defaultSchema, mode, legacyIgnoreQuotes, mysqlLowerCaseTableNames)
+			if table == nil {
+				if findPartitionOfQuoteAware(aggregated.PartitionOfs, stmt.tableName, defaultSchema, mode, legacyIgnoreQuotes, mysqlLowerCaseTableNames) != nil {
+					return nil, fmt.Errorf("ALTER TABLE ... ALTER COLUMN ... SET STATISTICS is not supported for a partition: %s", ddl.Statement())
+				}
+				return nil, fmt.Errorf("ALTER TABLE ... ALTER COLUMN ... SET STATISTICS performed before CREATE TABLE: %s", ddl.Statement())
+			}
+			column := findColumnQuoteAware(table.columns, stmt.column, mode, legacyIgnoreQuotes)
+			if column == nil {
+				return nil, fmt.Errorf("ALTER TABLE ... ALTER COLUMN ... SET STATISTICS performed for a column that is not in CREATE TABLE: %s", ddl.Statement())
+			}
+
+			column.statisticsTarget = stmt.target
 		case *SetRowLevelSecurity:
 			table := findTableQuoteAware(aggregated.Tables, stmt.tableName, defaultSchema, mode, legacyIgnoreQuotes, mysqlLowerCaseTableNames)
 			if table == nil {
@@ -4653,6 +4881,8 @@ func aggregateDDLsToSchema(ddls []DDL, mode GeneratorMode, defaultSchema string,
 			aggregated.Types = append(aggregated.Types, stmt)
 		case *Domain:
 			aggregated.Domains = append(aggregated.Domains, stmt)
+		case *CreateSequence:
+			aggregated.Sequences = append(aggregated.Sequences, stmt)
 		case *Comment:
 			aggregated.Comments = append(aggregated.Comments, stmt)
 		case *Extension:
@@ -5127,8 +5357,13 @@ func findViewQuoteAware(views []*View, name QualifiedName, defaultSchema string,
 
 // findColumnByName finds a column using quote-aware comparison
 func (g *Generator) findColumnByName(columns map[string]*Column, name Ident) *Column {
+	return findColumnQuoteAware(columns, name, g.mode, g.legacyIgnoreQuotes)
+}
+
+// findColumnQuoteAware finds a column using quote-aware comparison without requiring a Generator.
+func findColumnQuoteAware(columns map[string]*Column, name Ident, mode GeneratorMode, legacyIgnoreQuotes bool) *Column {
 	for _, column := range util.CanonicalMapIter(columns) {
-		if g.identsEqual(column.name, name) {
+		if identsEqual(column.name, name, mode, legacyIgnoreQuotes) {
 			return column
 		}
 	}
@@ -5837,6 +6072,16 @@ func (g *Generator) findDomainByName(domains []*Domain, name QualifiedName) *Dom
 	for _, domain := range domains {
 		if g.qualifiedNamesEqual(domain.name, name) {
 			return domain
+		}
+	}
+	return nil
+}
+
+// findSequenceByName finds a sequence using quote-aware comparison including schema
+func (g *Generator) findSequenceByName(sequences []*CreateSequence, name QualifiedName) *CreateSequence {
+	for _, sequence := range sequences {
+		if g.qualifiedNamesEqual(sequence.name, name) {
+			return sequence
 		}
 	}
 	return nil
@@ -7775,6 +8020,24 @@ func FilterOwners(ddls []DDL, config database.GeneratorConfig) []DDL {
 	})
 }
 
+// FilterSchemas drops CREATE SCHEMA for names outside TargetSchema.
+// Export already omits those schemas. A desired file that still declares one
+// would try to create a schema that already exists.
+func FilterSchemas(ddls []DDL, config database.GeneratorConfig) []DDL {
+	if config.TargetSchema == nil {
+		return ddls
+	}
+	filtered := make([]DDL, 0, len(ddls))
+	for _, ddl := range ddls {
+		schema, ok := ddl.(*Schema)
+		if ok && !slices.Contains(config.TargetSchema, schema.schema.Name) {
+			continue
+		}
+		filtered = append(filtered, ddl)
+	}
+	return filtered
+}
+
 // FilterObjects applies the table and view filters, then drops the statements that belong to an
 // object the filters leave out: its ALTER ... OWNER TO, its triggers and its comments. None of
 // them can go through the filters themselves, because they name a table or a view and, running
@@ -7814,6 +8077,11 @@ func FilterObjects(ddls []DDL, config database.GeneratorConfig, mode GeneratorMo
 		case *SetTableOwner:
 			// An owner statement whose object was never created stays, so that aggregation still
 			// reports it as performed before CREATE TABLE.
+			if dropped[normalizeNameKey(stmt.tableName, "", GeneratorModePostgres, config.LegacyIgnoreQuotes, 0)] {
+				continue
+			}
+		case *SetColumnStatistics:
+			// A statistics target goes with its table the same way.
 			if dropped[normalizeNameKey(stmt.tableName, "", GeneratorModePostgres, config.LegacyIgnoreQuotes, 0)] {
 				continue
 			}
@@ -8187,9 +8455,10 @@ func matchManageObjectRule(rules []database.ManageObjectRule, name string) (data
 // is unset, all functions are managed (unchanged behavior).
 //
 // A rule's target matches against the function name only; manage.function is
-// scoped to the default schema (matching the manage: RFC, where a rule with no
-// schema field defaults to the default schema). Functions in other schemas are
-// left untouched. Schema-qualified rules are not implemented yet.
+// scoped to the schemas target_schema names, or to the default schema when
+// target_schema is unset (matching the manage: RFC, where a rule with no schema
+// field defaults to the default schema). Functions in other schemas are left
+// untouched. Schema-qualified rules are not implemented yet.
 func FilterFunctions(ddls []DDL, config database.GeneratorConfig, defaultSchema string) []DDL {
 	if config.ManageFunctions == nil {
 		return ddls
@@ -8204,7 +8473,10 @@ func FilterFunctions(ddls []DDL, config database.GeneratorConfig, defaultSchema 
 				continue
 			}
 		case *Comment:
-			if strings.EqualFold(stmt.comment.ObjectType, "FUNCTION") && len(stmt.comment.Object) > 0 {
+			// The parser writes the object type as OBJECT_FUNCTION, the form every other
+			// comparison in this package uses. Matching it against "FUNCTION" never held,
+			// so no comment was ever excluded here.
+			if stmt.comment.ObjectType == "OBJECT_FUNCTION" && len(stmt.comment.Object) > 0 {
 				schema := ""
 				if len(stmt.comment.Object) >= 2 {
 					schema = stmt.comment.Object[len(stmt.comment.Object)-2].Name
@@ -8220,11 +8492,122 @@ func FilterFunctions(ddls []DDL, config database.GeneratorConfig, defaultSchema 
 	return filtered
 }
 
+// FilterSequences drops the CREATE SEQUENCE, OWNER TO and COMMENT ON SEQUENCE DDLs of sequences
+// manage.sequence does not manage, on both the desired and the current side, so an
+// unmanaged sequence takes no part in the diff (allow-list model). With manage.sequence
+// unset every sequence is managed, which is the behavior without this setting.
+//
+// A rule's target is matched against the sequence name alone, and manage.sequence is scoped
+// by schema the same way manage.function is: see inManagedSchema. Sequences in a schema the
+// rules do not reach are left alone, and schema-qualified rules are not implemented yet.
+//
+// The comment of an unmanaged sequence is dropped here as well. A comment belongs to the
+// object it describes, and keeping it would compare a comment whose sequence is out of
+// scope -- which emits COMMENT ON SEQUENCE ... IS NULL, a statement that carries no DROP
+// for enable_drop to hold back and whose wording cannot be restored from a declaration
+// that was never made.
+func FilterSequences(ddls []DDL, config database.GeneratorConfig, defaultSchema string) []DDL {
+	if config.ManageSequences == nil {
+		return ddls
+	}
+
+	filtered := []DDL{}
+	for _, ddl := range ddls {
+		switch stmt := ddl.(type) {
+		case *CreateSequence:
+			if !isManagedSequence(config, defaultSchema, stmt.name.Schema.Name, stmt.name.Name.Name) {
+				slog.Debug("sequence is not managed by any manage.sequence rule; excluding it", "schema", stmt.name.Schema.Name, "sequence", stmt.name.Name.Name)
+				continue
+			}
+		case *SetTableOwner:
+			if stmt.sequence && !isManagedSequence(config, defaultSchema, stmt.tableName.Schema.Name, stmt.tableName.Name.Name) {
+				continue
+			}
+		case *Comment:
+			if stmt.comment.ObjectType == "OBJECT_SEQUENCE" && len(stmt.comment.Object) > 0 {
+				schema := ""
+				if len(stmt.comment.Object) >= 2 {
+					schema = stmt.comment.Object[len(stmt.comment.Object)-2].Name
+				}
+				name := stmt.comment.Object[len(stmt.comment.Object)-1].Name
+				if !isManagedSequence(config, defaultSchema, schema, name) {
+					continue
+				}
+			}
+		}
+		filtered = append(filtered, ddl)
+	}
+	return filtered
+}
+
+// sequenceDefaultBounds returns the MINVALUE and MAXVALUE PostgreSQL gives a sequence
+// whose declaration states neither, which depend on the sequence's type and on the sign of
+// its increment: counting up it starts at 1 and stops at the type's maximum, counting down
+// it starts at -1 and stops at the type's minimum.
+// https://www.postgresql.org/docs/current/sql-createsequence.html
+func sequenceDefaultBounds(current, desired *Sequence) (int64, int64) {
+	typ := current.Type
+	if desired.Type != "" {
+		typ = desired.Type
+	}
+	var low, high int64
+	switch normalizeTypeName(typ, GeneratorModePostgres) {
+	case "smallint":
+		low, high = math.MinInt16, math.MaxInt16
+	case "integer":
+		low, high = math.MinInt32, math.MaxInt32
+	default: // bigint, and whatever else PostgreSQL would have rejected
+		low, high = math.MinInt64, math.MaxInt64
+	}
+
+	increment := int64(1)
+	if current.IncrementBy != nil {
+		increment = *current.IncrementBy
+	}
+	if desired.IncrementBy != nil {
+		increment = *desired.IncrementBy
+	}
+	if increment < 0 {
+		return low, -1
+	}
+	return 1, high
+}
+
+func isManagedSequence(config database.GeneratorConfig, defaultSchema, schema, name string) bool {
+	if !inManagedSchema(config, defaultSchema, schema) {
+		return false
+	}
+	_, matched := matchManageObjectRule(*config.ManageSequences, name)
+	return matched
+}
+
+// inManagedSchema reports whether a manage.* rule can reach an object in schema: the
+// schemas target_schema names when it is set, and the default schema otherwise. An empty
+// schema means the default. manage.function and manage.sequence share it, so that a config
+// naming the schema it manages does not end up managing functions there but no sequences.
+func inManagedSchema(config database.GeneratorConfig, defaultSchema, schema string) bool {
+	if schema == "" {
+		schema = defaultSchema
+	}
+	if len(config.TargetSchema) > 0 {
+		return slices.Contains(config.TargetSchema, schema)
+	}
+	return schema == defaultSchema
+}
+
 // isManagedFunction reports whether a function is managed by manage.function: it
-// must live in the default schema (an empty schema means the default) and its
-// name must match a rule.
+// must live in a schema the rules reach (an empty schema means the default) and
+// its name must match a rule.
+//
+// The rules reach the schemas target_schema names when it is set, and the default
+// schema otherwise. The default schema is current_schema(), which comes from the
+// connection's search_path, so without this a config that names the schema it
+// manages would still have its functions selected by the session: on a database
+// whose functions live in the schema target_schema names, turning on
+// manage.function at all stops every function being diffed, and the apply still
+// succeeds.
 func isManagedFunction(config database.GeneratorConfig, defaultSchema, schema, name string) bool {
-	if schema != "" && schema != defaultSchema {
+	if !inManagedSchema(config, defaultSchema, schema) {
 		return false
 	}
 	_, matched := matchManageObjectRule(*config.ManageFunctions, name)
@@ -8293,6 +8676,8 @@ func (g *Generator) generateDropTableDDLsWithDependencies(tablesToDrop []*Table)
 				}
 			}
 		}
+
+		g.sequenceDropDependencies(tableMap, tableDependencies)
 
 		sorted := topologicalSort(tablesToDrop, tableDependencies, func(t *Table) string {
 			return t.name.RawString()

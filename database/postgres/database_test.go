@@ -3,15 +3,20 @@
 package postgres
 
 import (
+	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"os"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/lib/pq"
 	_ "github.com/lib/pq"
+	"github.com/lib/pq/pqerror"
 	"github.com/sqldef/sqldef/v3/database"
+	"github.com/sqldef/sqldef/v3/parser"
 	"github.com/sqldef/sqldef/v3/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -352,6 +357,79 @@ func setupTestDatabase(t *testing.T) *PostgresDatabase {
 	return db.(*PostgresDatabase)
 }
 
+func TestExportCheckConstraintDef(t *testing.T) {
+	assert.Equal(t, "CHECK (status = 'ready')", exportCheckConstraintDef("CHECK (status = 'ready') NOT VALID"))
+	assert.Equal(t, "CHECK (status = 'ready')", exportCheckConstraintDef("CHECK (status = 'ready')"))
+	assert.Equal(t,
+		"CHECK (start_at > time '09:00:00')",
+		exportCheckConstraintDef("CHECK (start_at > '09:00:00'::time without time zone) NOT VALID"),
+	)
+}
+
+func TestExportOmitsNotValidCheck(t *testing.T) {
+	db := setupTestDatabase(t)
+	defer db.Close()
+
+	_, err := db.DB().Exec(`
+		CREATE TABLE work_orders (scheduling_status text);
+		ALTER TABLE work_orders ADD CONSTRAINT work_orders_scheduling_status_check
+			CHECK (scheduling_status = ANY (ARRAY['ready', 'booked'])) NOT VALID;
+	`)
+	require.NoError(t, err)
+
+	db.SetGeneratorConfig(database.GeneratorConfig{LegacyIgnoreQuotes: true})
+	exported, err := db.ExportDDLs()
+	require.NoError(t, err)
+	assert.NotContains(t, exported, "NOT VALID")
+	assert.Contains(t, exported, "work_orders_scheduling_status_check")
+
+	_, err = database.NewParser(parser.ParserModePostgres).Parse(exported)
+	require.NoError(t, err)
+}
+
+func TestExportOmitsNotValidDomainCheck(t *testing.T) {
+	db := setupTestDatabase(t)
+	defer db.Close()
+
+	_, err := db.DB().Exec(`
+		CREATE DOMAIN positive_int AS integer;
+		ALTER DOMAIN positive_int ADD CONSTRAINT positive_int_check CHECK (VALUE > 0) NOT VALID;
+	`)
+	require.NoError(t, err)
+
+	db.SetGeneratorConfig(database.GeneratorConfig{LegacyIgnoreQuotes: true})
+	exported, err := db.ExportDDLs()
+	require.NoError(t, err)
+	assert.NotContains(t, exported, "NOT VALID")
+
+	_, err = database.NewParser(parser.ParserModePostgres).Parse(exported)
+	require.NoError(t, err)
+}
+
+func TestExportTargetSchemaSkipsOtherSchemas(t *testing.T) {
+	db := setupTestDatabase(t)
+	defer db.Close()
+
+	_, err := db.DB().Exec(`
+		CREATE SCHEMA kept;
+		CREATE SCHEMA other;
+		CREATE TABLE kept.widgets (id bigint);
+		CREATE TABLE other.widgets (id bigint);
+	`)
+	require.NoError(t, err)
+
+	db.SetGeneratorConfig(database.GeneratorConfig{
+		LegacyIgnoreQuotes: true,
+		TargetSchema:       []string{"kept"},
+	})
+	exported, err := db.ExportDDLs()
+	require.NoError(t, err)
+	assert.Contains(t, exported, `CREATE SCHEMA "kept";`)
+	assert.NotContains(t, exported, `CREATE SCHEMA "other"`)
+	assert.Contains(t, exported, `CREATE TABLE "kept"."widgets"`)
+	assert.NotContains(t, exported, `"other"."widgets"`)
+}
+
 func TestSplitInlineChecks(t *testing.T) {
 	check := func(name, column string) CheckConstraint {
 		return CheckConstraint{Name: name, Definition: "CHECK (" + name + ")", column: column}
@@ -401,4 +479,54 @@ func TestSplitInlineChecks(t *testing.T) {
 			assert.Equal(t, tc.wantInTable, gotInTable)
 		})
 	}
+}
+
+// sessionSetupConn is a driver connection whose SET check_function_bodies fails with setErr
+// and whose other statements succeed and are recorded.
+type sessionSetupConn struct {
+	setErr   error
+	executed *[]string
+}
+
+func (c sessionSetupConn) Prepare(string) (driver.Stmt, error) { panic("unreachable") }
+func (c sessionSetupConn) Close() error                        { return nil }
+func (c sessionSetupConn) Begin() (driver.Tx, error)           { panic("unreachable") }
+
+func (c sessionSetupConn) ExecContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Result, error) {
+	if strings.HasPrefix(query, "SET check_function_bodies") {
+		if c.setErr != nil {
+			return nil, c.setErr
+		}
+		return driver.ResultNoRows, nil
+	}
+	*c.executed = append(*c.executed, query)
+	return driver.ResultNoRows, nil
+}
+
+type sessionSetupConnector struct{ conn sessionSetupConn }
+
+func (c sessionSetupConnector) Connect(context.Context) (driver.Conn, error) { return c.conn, nil }
+func (c sessionSetupConnector) Driver() driver.Driver                        { panic("unreachable") }
+
+func runDDLsWithSetError(t *testing.T, setErr error) ([]string, error) {
+	var executed []string
+	db := sql.OpenDB(sessionSetupConnector{sessionSetupConn{setErr: setErr, executed: &executed}})
+	t.Cleanup(func() { db.Close() })
+	d := &PostgresDatabase{db: db, config: database.Config{DisableDdlTransaction: true}}
+	err := database.RunDDLs(d, []string{"CREATE TABLE t (id int)"}, "", "", database.NullLogger{})
+	return executed, err
+}
+
+func TestRunDDLsIgnoresUnsupportedCheckFunctionBodies(t *testing.T) {
+	executed, err := runDDLsWithSetError(t, &pq.Error{Code: pqerror.FeatureNotSupported})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"CREATE TABLE t (id int)"}, executed)
+}
+
+func TestRunDDLsStopsWhenSessionSetupFails(t *testing.T) {
+	executed, err := runDDLsWithSetError(t, &pq.Error{Code: pqerror.InsufficientPrivilege})
+	var pqErr *pq.Error
+	require.ErrorAs(t, err, &pqErr)
+	assert.Equal(t, pqerror.InsufficientPrivilege, pqErr.Code)
+	assert.Empty(t, executed)
 }

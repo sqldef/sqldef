@@ -172,6 +172,23 @@ func (s inputAlterTableStatement) Destructive() bool {
 	return false
 }
 
+// setColumnStatisticsStatement sets the statistics target of a column. ONLY keeps PostgreSQL
+// from setting the same target on the partitions and the inheritance children of the table.
+// Going back to the system default discards a setting, so enable_drop gates it like a removal.
+type setColumnStatisticsStatement struct {
+	statementDefaults
+	d      dialect
+	table  QualifiedName
+	column Ident
+	target int
+}
+
+func (s setColumnStatisticsStatement) Render() string {
+	return fmt.Sprintf("ALTER TABLE ONLY %s ALTER COLUMN %s SET STATISTICS %d", s.d.escapeQualifiedName(s.table), s.d.escapeSQLIdent(s.column), s.target)
+}
+
+func (s setColumnStatisticsStatement) Destructive() bool { return s.target == defaultStatisticsTarget }
+
 // createIndexStatement is a CREATE INDEX the generator builds from the index.
 type createIndexStatement struct {
 	statementDefaults
@@ -362,6 +379,21 @@ func (s addEnumValueStatement) Render() string {
 	return fmt.Sprintf("ALTER TYPE %s ADD VALUE %s", s.d.escapeQualifiedName(s.typeName), StringConstant(s.value))
 }
 
+// alterSequenceStatement changes the options of a sequence declared with
+// CREATE SEQUENCE. PostgreSQL takes them all in one statement, so unlike ALTER DOMAIN
+// this carries a list rather than a single action. None of them loses data: a MINVALUE or
+// MAXVALUE that excludes the sequence's current value is refused by PostgreSQL itself.
+type alterSequenceStatement struct {
+	statementDefaults
+	d        dialect
+	sequence QualifiedName
+	options  []string
+}
+
+func (s alterSequenceStatement) Render() string {
+	return fmt.Sprintf("ALTER SEQUENCE %s %s", s.d.escapeQualifiedName(s.sequence), strings.Join(s.options, " "))
+}
+
 // alterDomainStatement changes one thing about a PostgreSQL domain.
 type alterDomainStatement struct {
 	statementDefaults
@@ -530,21 +562,6 @@ func (s spRenameStatement) Render() string {
 		table = schema + "." + table
 	}
 	return fmt.Sprintf("EXEC sp_rename '%s.%s', '%s', '%s'", table, s.object, s.newName, s.kind)
-}
-
-// alterSequenceStatement changes the type of the sequence behind a PostgreSQL serial column.
-type alterSequenceStatement struct {
-	statementDefaults
-	d              dialect
-	table          QualifiedName
-	column         Ident
-	underlyingType string
-}
-
-func (s alterSequenceStatement) Render() string {
-	schema := s.d.normalizeDefaultSchema(s.table.Schema)
-	sequence := Ident{Name: fmt.Sprintf("%s_%s_seq", s.table.Name.Name, s.column.Name), Quoted: false}
-	return fmt.Sprintf("ALTER SEQUENCE %s.%s AS %s", s.d.escapeSQLIdent(schema), s.d.escapeSQLIdent(sequence), s.underlyingType)
 }
 
 // dropObjectStatement drops an object that its qualified name alone identifies.
@@ -1055,6 +1072,26 @@ type tableOptionAction struct {
 
 func (a tableOptionAction) render(dialect) string {
 	return fmt.Sprintf("%s = %s", a.key, a.value)
+}
+
+type setStorageParamsAction struct {
+	additive
+	params []string
+}
+
+func (a setStorageParamsAction) render(dialect) string {
+	return "SET (" + strings.Join(a.params, ", ") + ")"
+}
+
+// resetStorageParamsAction resets PostgreSQL storage parameters. It is a removal so that
+// parameters set on the database but absent from the schema survive without enable_drop.
+type resetStorageParamsAction struct {
+	removal
+	params []string
+}
+
+func (a resetStorageParamsAction) render(dialect) string {
+	return "RESET (" + strings.Join(a.params, ", ") + ")"
 }
 
 type addPartitionAction struct {

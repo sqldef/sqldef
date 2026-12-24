@@ -320,3 +320,46 @@ AddColumnWithDefaultSpellingDropColumnNotSkipped:
     ALTER TABLE public.users ADD COLUMN note text DEFAULT 'set before DROP COLUMN runs';
   down: |
     -- Skipped: ALTER TABLE public.users DROP COLUMN note;
+
+ResetTableStorageParameterSkipped:
+  enable_drop: false
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (
+      id integer
+    ) WITH (fillfactor = 70, parallel_workers = 0);
+  desired: |
+    CREATE TABLE t (
+      id integer
+    ) WITH (fillfactor = 80);
+  up: |
+    ALTER TABLE public.t SET (fillfactor = 80);
+    -- Skipped: ALTER TABLE public.t RESET (parallel_workers);
+  down: |
+    ALTER TABLE public.t SET (fillfactor = 70);
+
+ResetColumnStatisticsTargetSkipped:
+  enable_drop: false
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (id bigint, name text);
+    ALTER TABLE users ALTER COLUMN name SET STATISTICS 1000;
+  desired: |
+    CREATE TABLE users (id bigint, name text);
+  up: |
+    -- Skipped: ALTER TABLE ONLY public.users ALTER COLUMN name SET STATISTICS -1;
+  down: ""
+
+LowerColumnStatisticsTargetNotSkipped:
+  enable_drop: false
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (id bigint, name text);
+    ALTER TABLE users ALTER COLUMN name SET STATISTICS 1000;
+  desired: |
+    CREATE TABLE users (id bigint, name text);
+    ALTER TABLE users ALTER COLUMN name SET STATISTICS 500;
+  up: |
+    ALTER TABLE ONLY public.users ALTER COLUMN name SET STATISTICS 500;
+  down: |
+    ALTER TABLE ONLY public.users ALTER COLUMN name SET STATISTICS 1000;

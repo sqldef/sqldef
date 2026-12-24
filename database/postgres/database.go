@@ -2,7 +2,9 @@ package postgres
 
 import (
 	"cmp"
+	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -13,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/lib/pq"
+	"github.com/lib/pq/pqerror"
 	"github.com/sqldef/sqldef/v3/database"
 	schemaLib "github.com/sqldef/sqldef/v3/schema"
 	"github.com/sqldef/sqldef/v3/util"
@@ -142,12 +145,22 @@ func (d *PostgresDatabase) supportsIndexIncluding() bool {
 	return exists
 }
 
-// SessionSetupQueries turns off function body validation while the DDLs are applied. A function
+// SetupSession turns off function body validation while the DDLs are applied. A function
 // body is validated against the objects it references, and functions are created before the
 // tables they read, so a SQL-language function would fail to be created on an empty database.
-// pg_dump turns the check off for the same reason.
-func (d *PostgresDatabase) SessionSetupQueries() []string {
-	return []string{"SET check_function_bodies = off"}
+// pg_dump turns the check off for the same reason. A server that does not support the setting,
+// such as Aurora DSQL, has no check to turn off.
+func (d *PostgresDatabase) SetupSession(ctx context.Context, conn *sql.Conn) error {
+	_, err := conn.ExecContext(ctx, "SET check_function_bodies = off")
+	if isFeatureNotSupported(err) {
+		return nil
+	}
+	return err
+}
+
+func isFeatureNotSupported(err error) bool {
+	pqErr, ok := errors.AsType[*pq.Error](err)
+	return ok && pqErr.Code == pqerror.FeatureNotSupported
 }
 
 func (d *PostgresDatabase) GetTransactionQueries() database.TransactionQueries {
@@ -192,6 +205,12 @@ func (d *PostgresDatabase) ExportDDLs() (string, error) {
 		return "", err
 	}
 	ddls = append(ddls, domainDDLs...)
+
+	sequenceDDLs, err := d.sequences()
+	if err != nil {
+		return "", err
+	}
+	ddls = append(ddls, sequenceDDLs...)
 
 	functionDDLs, err := d.functions()
 	if err != nil {
@@ -688,11 +707,11 @@ func (d *PostgresDatabase) materializedViews() ([]string, error) {
 
 func (d *PostgresDatabase) schemas() ([]string, error) {
 	rows, err := d.db.Query(`
-		SELECT schema_name
-		FROM information_schema.schemata
-		WHERE schema_name NOT LIKE 'pg_%%'
-		AND schema_name not in ('information_schema', 'public', 'sys')
-		ORDER BY schema_name;
+		SELECT nspname
+		FROM pg_namespace
+		WHERE nspname NOT LIKE 'pg\_%'
+		AND nspname not in ('information_schema', 'public', 'sys')
+		ORDER BY nspname;
 	`)
 	if err != nil {
 		return nil, err
@@ -704,6 +723,10 @@ func (d *PostgresDatabase) schemas() ([]string, error) {
 		var name string
 		if err := rows.Scan(&name); err != nil {
 			return nil, err
+		}
+		// Apply the same TargetSchema filter as the other export helpers.
+		if d.config.TargetSchema != nil && !slices.Contains(d.config.TargetSchema, name) {
+			continue
 		}
 		ddls = append(
 			ddls, fmt.Sprintf(
@@ -789,6 +812,152 @@ func (d *PostgresDatabase) types() ([]string, error) {
 	return ddls, nil
 }
 
+// sequences returns the CREATE SEQUENCE statements of the sequences that a schema file has
+// to declare by name. A sequence that carries the name schema.SerialSequenceName gives it is left
+// out: the serial or IDENTITY column that created it already declares it, and emitting it
+// here as well would declare the same object twice.
+//
+// A sequence whose name differs from that -- a column renamed after creation leaves one
+// behind -- is emitted by name. Without this, the export of such a table does not describe
+// it: see the comment on schema.SerialSequenceName. OWNED BY is not part of what is emitted, so
+// the column keeps the sequence by naming it in its DEFAULT and not through pg_depend: the
+// comment on the statement below says why, and what that costs.
+//
+// Ownership is read from pg_depend, the same place getColumnsForTables reads it from, with
+// the direction reversed: there the question is whether the sequence behind a column's
+// default belongs to that column, here it is whether any column at all claims this
+// sequence. deptype 'a' covers serial, 'i' covers IDENTITY.
+//
+// IDENTITY is always left out, whatever its sequence is called. The sequence of an IDENTITY
+// column cannot be declared separately -- GENERATED AS IDENTITY names no sequence and
+// CREATE SEQUENCE cannot create one that an IDENTITY column would adopt -- so emitting it
+// would produce a schema file that does not apply.
+func (d *PostgresDatabase) sequences() ([]string, error) {
+	rows, err := d.db.Query(`
+		SELECT n.nspname AS sequence_schema,
+		       c.relname AS sequence_name,
+		       format_type(s.seqtypid, NULL) AS data_type,
+		       s.seqstart,
+		       s.seqincrement,
+		       s.seqmin,
+		       s.seqmax,
+		       s.seqcache,
+		       s.seqcycle,
+		       pg_get_userbyid(c.relowner),
+		       obj_description(c.oid, 'pg_class') AS sequence_comment,
+		       owner.table_name,
+		       owner.column_name,
+		       owner.deptype
+		  FROM pg_class c
+		  JOIN pg_namespace n ON n.oid = c.relnamespace
+		  JOIN pg_sequence s ON s.seqrelid = c.oid
+		  LEFT JOIN (
+		    SELECT dep.objid AS sequence_oid,
+		           tc.relname AS table_name,
+		           a.attname AS column_name,
+		           dep.deptype
+		      FROM pg_depend dep
+		      JOIN pg_class tc ON tc.oid = dep.refobjid
+		      JOIN pg_attribute a ON a.attrelid = dep.refobjid AND a.attnum = dep.refobjsubid
+		     WHERE dep.classid = 'pg_class'::regclass
+		       AND dep.refclassid = 'pg_class'::regclass
+		       AND (dep.deptype = 'i' OR dep.deptype = 'a' AND EXISTS (
+		         SELECT 1 FROM pg_depend used
+		           JOIN pg_attrdef def ON def.oid = used.objid
+		          WHERE used.classid = 'pg_attrdef'::regclass
+		            AND used.refclassid = 'pg_class'::regclass
+		            AND used.refobjid = dep.objid
+		            AND def.adrelid = dep.refobjid
+		            AND def.adnum = dep.refobjsubid
+		            -- Only such a column is exported as serial, which stands for the sequence
+		            AND a.atttypid IN ('smallint'::regtype, 'integer'::regtype, 'bigint'::regtype)
+		            AND pg_get_expr(def.adbin, def.adrelid) LIKE 'nextval(%'
+		       ))
+		  ) owner ON owner.sequence_oid = c.oid
+		 WHERE c.relkind = 'S'
+		   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
+		   AND n.nspname NOT LIKE 'pg_toast%'
+		   AND n.nspname NOT LIKE 'pg_temp%'
+		   AND NOT EXISTS (
+		     SELECT 1 FROM pg_depend ext
+		      WHERE ext.classid = 'pg_class'::regclass
+		        AND ext.objid = c.oid
+		        AND ext.deptype = 'e'
+		   )
+		 ORDER BY n.nspname, c.relname
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var ddls []string
+	for rows.Next() {
+		var schema, name, dataType, owner string
+		var start, increment, min, max, cache int64
+		var cycle bool
+		var comment, ownerTable, ownerColumn, ownerDeptype sql.NullString
+		if err := rows.Scan(&schema, &name, &dataType, &start, &increment, &min, &max, &cache, &cycle, &owner, &comment, &ownerTable, &ownerColumn, &ownerDeptype); err != nil {
+			return nil, err
+		}
+		if d.config.TargetSchema != nil && !slices.Contains(d.config.TargetSchema, schema) {
+			continue
+		}
+		// An IDENTITY column's sequence cannot be declared on its own, whatever it is
+		// called, and a sequence under the name a serial column gives it is already
+		// declared by that column. Everything else has to be declared by name.
+		if ownerDeptype.String == "i" ||
+			ownerTable.Valid && name == schemaLib.SerialSequenceName(ownerTable.String, ownerColumn.String) {
+			continue
+		}
+
+		var ddl strings.Builder
+		ddl.WriteString(fmt.Sprintf("CREATE SEQUENCE %s.%s", d.quoteIdentifierIfNeeded(schema), d.quoteIdentifierIfNeeded(name)))
+		// Every option is written out, as pg_dump does: a value left out would read as the
+		// default for the type, which is not what the sequence necessarily has.
+		ddl.WriteString(fmt.Sprintf(" AS %s", dataType))
+		ddl.WriteString(fmt.Sprintf(" START WITH %d", start))
+		ddl.WriteString(fmt.Sprintf(" INCREMENT BY %d", increment))
+		ddl.WriteString(fmt.Sprintf(" MINVALUE %d", min))
+		ddl.WriteString(fmt.Sprintf(" MAXVALUE %d", max))
+		ddl.WriteString(fmt.Sprintf(" CACHE %d", cache))
+		if cycle {
+			ddl.WriteString(" CYCLE")
+		} else {
+			ddl.WriteString(" NO CYCLE")
+		}
+		// OWNED BY is deliberately not written, even for a sequence a column owns. The
+		// ownership cannot be declared in one statement together with the column that needs
+		// the sequence: CREATE SEQUENCE ... OWNED BY requires the table, and the table's
+		// DEFAULT nextval() requires the sequence. pg_dump breaks that circle with a third
+		// statement, ALTER SEQUENCE ... OWNED BY, which psqldef does not parse. So the
+		// export round-trips the sequence's name -- which is what the schema needs, since a
+		// GRANT or a DEFAULT names it -- but not the pg_depend entry behind it.
+		ddl.WriteString(";")
+		ddls = append(ddls, ddl.String())
+
+		// The owner is read for the same reasons as those of tables: see objectOwners
+		if d.generatorConfig.ManagesOwners() || d.generatorConfig.ManagesPrivileges() {
+			ddls = append(ddls, fmt.Sprintf(
+				"ALTER SEQUENCE %s.%s OWNER TO %s;",
+				d.quoteIdentifierIfNeeded(schema), d.quoteIdentifierIfNeeded(name), d.quoteIdentifierIfNeeded(owner),
+			))
+		}
+
+		if comment.Valid {
+			ddls = append(ddls, fmt.Sprintf(
+				"COMMENT ON SEQUENCE %s.%s IS %s;",
+				d.quoteIdentifierIfNeeded(schema), d.quoteIdentifierIfNeeded(name), schemaLib.StringConstant(comment.String),
+			))
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	return ddls, nil
+}
+
 func (d *PostgresDatabase) domains() ([]string, error) {
 	rows, err := d.db.Query(`
 		SELECT n.nspname AS domain_schema,
@@ -867,7 +1036,7 @@ func (d *PostgresDatabase) domains() ([]string, error) {
 			continue
 		}
 		key := domainSchema + "." + domainName
-		constraintsMap[key] = append(constraintsMap[key], constraintDef)
+		constraintsMap[key] = append(constraintsMap[key], exportCheckConstraintDef(constraintDef))
 	}
 	if err := constraintRows.Err(); err != nil {
 		return nil, err
@@ -1047,6 +1216,7 @@ type TableDDLComponents struct {
 	CheckConstraints   []CheckConstraint
 	UniqueConstraints  map[string]string
 	PrivilegeDefs      []string
+	StorageParams      string
 	DefaultSchema      string
 }
 
@@ -1080,6 +1250,7 @@ func (d *PostgresDatabase) exportTableDDL(table string, cache *TableDDLComponent
 	components.ExclusionDefs = cache.exclusionDefs[table]
 	components.Comments = cache.comments[table]
 	components.PrivilegeDefs = cache.privilegeDefs[table]
+	components.StorageParams = cache.storageParams[table]
 	return d.buildExportTableDDL(components), nil
 }
 
@@ -1116,7 +1287,7 @@ func (d *PostgresDatabase) buildExportTableDDL(components TableDDLComponents) st
 			lastIdx := len(components.PrimaryKeyCols) - 1
 			var quotedCols []string
 			for i, col := range components.PrimaryKeyCols {
-				quoted := fmt.Sprintf("\"%s\"", col)
+				quoted := forceQuoteIdentifier(col)
 				if i == lastIdx {
 					quoted += " WITHOUT OVERLAPS"
 				}
@@ -1124,10 +1295,10 @@ func (d *PostgresDatabase) buildExportTableDDL(components TableDDLComponents) st
 			}
 			fmt.Fprintf(&queryBuilder, "CONSTRAINT %s PRIMARY KEY (%s)", d.quoteIdentifierIfNeeded(components.PrimaryKeyName), strings.Join(quotedCols, ", "))
 		} else {
-			fmt.Fprintf(&queryBuilder, "CONSTRAINT %s PRIMARY KEY (\"%s\")", d.quoteIdentifierIfNeeded(components.PrimaryKeyName), strings.Join(components.PrimaryKeyCols, "\", \""))
+			fmt.Fprintf(&queryBuilder, "CONSTRAINT %s PRIMARY KEY (%s)", d.quoteIdentifierIfNeeded(components.PrimaryKeyName), strings.Join(util.TransformSlice(components.PrimaryKeyCols, forceQuoteIdentifier), ", "))
 		}
 		if len(components.PrimaryKeyIncluded) > 0 {
-			fmt.Fprintf(&queryBuilder, " INCLUDE (\"%s\")", strings.Join(components.PrimaryKeyIncluded, "\", \""))
+			fmt.Fprintf(&queryBuilder, " INCLUDE (%s)", strings.Join(util.TransformSlice(components.PrimaryKeyIncluded, forceQuoteIdentifier), ", "))
 		}
 	}
 
@@ -1136,7 +1307,11 @@ func (d *PostgresDatabase) buildExportTableDDL(components TableDDLComponents) st
 		fmt.Fprintf(&queryBuilder, "CONSTRAINT %s %s", d.quoteIdentifierIfNeeded(check.Name), check.Definition)
 	}
 
-	fmt.Fprintf(&queryBuilder, "\n);\n")
+	fmt.Fprint(&queryBuilder, "\n)")
+	if components.StorageParams != "" {
+		fmt.Fprintf(&queryBuilder, " WITH (%s)", components.StorageParams)
+	}
+	fmt.Fprint(&queryBuilder, ";\n")
 	for _, v := range components.IndexDefs {
 		fmt.Fprintf(&queryBuilder, "%s;\n", v)
 	}
@@ -1148,6 +1323,13 @@ func (d *PostgresDatabase) buildExportTableDDL(components TableDDLComponents) st
 	}
 	for _, v := range components.RLSDefs {
 		fmt.Fprintf(&queryBuilder, "%s;\n", v)
+	}
+	for _, col := range components.Columns {
+		if col.StatisticsTarget != nil {
+			// ONLY, as pg_dump writes it: the partitions and the inheritance children keep their own target
+			fmt.Fprintf(&queryBuilder, "ALTER TABLE ONLY %s.%s ALTER COLUMN %s SET STATISTICS %d;\n",
+				d.quoteIdentifierIfNeeded(schema), d.quoteIdentifierIfNeeded(table), d.quoteIdentifierIfNeeded(col.Name), *col.StatisticsTarget)
+		}
 	}
 	for _, v := range components.PolicyDefs {
 		fmt.Fprintf(&queryBuilder, "%s;\n", v)
@@ -1175,6 +1357,7 @@ type column struct {
 	IsAutoIncrement    bool
 	IdentityGeneration string
 	Collation          string
+	StatisticsTarget   *int // nil is the system default
 }
 
 func (c *column) GetDataType() string {
@@ -1274,6 +1457,16 @@ func normalizeDatePartToExtract(sql string) string {
 	return sql
 }
 
+// exportCheckConstraintDef turns pg_get_constraintdef output into SQL that is
+// legal inside CREATE TABLE and CREATE DOMAIN. pg_get_constraintdef appends
+// " NOT VALID" to an unvalidated check, and that suffix is legal only on
+// ALTER TABLE and ALTER DOMAIN. Stripping it makes the exported check
+// validated. An existing NOT VALID check is left in place when the expression
+// matches.
+func exportCheckConstraintDef(constraintDef string) string {
+	return strings.TrimSuffix(normalizePostgresTypeCasts(constraintDef), " NOT VALID")
+}
+
 // normalizePostgresTypeCasts normalizes PostgreSQL's verbose type cast syntax for generic parser compatibility.
 // The generic parser has difficulty parsing ::time casts, so we convert them to TypedLiteral format (time 'value').
 func normalizePostgresTypeCasts(sql string) string {
@@ -1336,6 +1529,9 @@ func postgresBuildDSN(config database.Config) string {
 	}
 
 	options := url.Values{}
+	// lib/pq otherwise sends a query with parameters in two round trips, one to describe the
+	// statement and one to run it. This also sends []byte parameters as binary; psqldef passes none.
+	options.Set("binary_parameters", "yes")
 
 	if config.Socket == "" {
 		dsn.Host = fmt.Sprintf("%s:%d", config.Host, config.Port)
@@ -1475,6 +1671,7 @@ type TableDDLComponentsCache struct {
 	exclusionDefs     map[string][]string
 	comments          map[string][]string
 	privilegeDefs     map[string][]string
+	storageParams     map[string]string
 }
 
 func (d *PostgresDatabase) buildTableDDLComponentsCache(tableNames []string) (*TableDDLComponentsCache, error) {
@@ -1545,14 +1742,50 @@ func (d *PostgresDatabase) buildTableDDLComponentsCache(tableNames []string) (*T
 	if err != nil {
 		return nil, err
 	}
+	cache.storageParams, err = d.getStorageParamsForTables(tableNames)
+	if err != nil {
+		return nil, err
+	}
 	return cache, nil
+}
+
+func (d *PostgresDatabase) getStorageParamsForTables(tableNames []string) (map[string]string, error) {
+	// toast.* parameters are stored on the table's TOAST relation.
+	const query = `
+		SELECT
+		  n.nspname || '.' || c.relname AS qualified_table_name,
+		  array_to_string(array_cat(c.reloptions, ARRAY(SELECT 'toast.' || o FROM unnest(t.reloptions) AS o)), ', ')
+		FROM pg_class c
+		INNER JOIN pg_namespace n ON n.oid = c.relnamespace
+		LEFT JOIN pg_class t ON t.oid = c.reltoastrelid
+		WHERE n.nspname || '.' || c.relname = ANY($1::text[])
+		  AND (c.reloptions IS NOT NULL OR t.reloptions IS NOT NULL)
+	`
+	rows, err := d.db.Query(query, pq.Array(tableNames))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	result := make(map[string]string, len(tableNames))
+	for rows.Next() {
+		var qualifiedTableName, params string
+		if err := rows.Scan(&qualifiedTableName, &params); err != nil {
+			return nil, err
+		}
+		result[qualifiedTableName] = params
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 func (d *PostgresDatabase) getColumnsForTables(tableNames []string) (map[string][]column, error) {
 	const query = `SELECT
 	  n.nspname || '.' || c.relname AS qualified_table_name,
-	  s.column_name,
-	  s.column_default,
+	  f.attname,
+	  CASE WHEN f.attgenerated = '' THEN pg_get_expr(d.adbin, d.adrelid) END,
 	  -- information_schema says NO for a column of a NOT NULL domain, which itself is nullable
 	  CASE WHEN f.attnotnull THEN 'NO' ELSE 'YES' END,
 	  CASE
@@ -1562,8 +1795,9 @@ func (d *PostgresDatabase) getColumnsForTables(tableNames []string) (map[string]
 	      WHEN tn.nspname = 'public' THEN t.typname
 	      ELSE tn.nspname || '.' || t.typname
 	    END
-	  WHEN s.data_type IN ('ARRAY', 'USER-DEFINED') THEN format_type(f.atttypid, f.atttypmod)
-	  ELSE s.data_type
+	  -- A built-in type other than an array is named without its modifier, as information_schema.columns.data_type does
+	  WHEN tn.nspname = 'pg_catalog' AND NOT (t.typelem <> 0 AND t.typlen = -1) THEN format_type(f.atttypid, NULL)
+	  ELSE format_type(f.atttypid, f.atttypmod)
 	  END,
 	  -- formattedDataType: also return type name for domain and enum types
 	  CASE
@@ -1574,18 +1808,44 @@ func (d *PostgresDatabase) getColumnsForTables(tableNames []string) (map[string]
 	    END
 	  ELSE format_type(f.atttypid, f.atttypmod)
 	  END,
-	  s.identity_generation,
+	  CASE f.attidentity WHEN 'a' THEN 'ALWAYS' WHEN 'd' THEN 'BY DEFAULT' END,
 	  -- The collation is written only when it differs from the type's, as pg_dump does
 	  CASE WHEN f.attcollation <> t.typcollation THEN
 	    CASE WHEN cn.nspname = 'pg_catalog' THEN quote_ident(co.collname)
 	    ELSE quote_ident(cn.nspname) || '.' || quote_ident(co.collname) END
-	  END
+	  END,
+	  -- owned_sequence_name: the name of the sequence this column both owns and defaults to,
+	  -- or NULL. A column may own other sequences, and defaulting to one it does not own
+	  -- does not make it a serial column.
+	  -- The pg_class join keeps this to sequences on purpose: an index on the column
+	  -- carries an auto dependency on it as well, and would otherwise pass for one.
+	  (
+	    SELECT seq.relname FROM pg_depend dep
+	     JOIN pg_class seq ON seq.oid = dep.objid AND seq.relkind = 'S'
+	     WHERE dep.classid = 'pg_class'::regclass
+	       AND dep.refclassid = 'pg_class'::regclass
+	       AND dep.refobjid = c.oid
+	       AND dep.refobjsubid = f.attnum
+	       AND dep.deptype = 'a'
+	       AND EXISTS (
+	         SELECT 1 FROM pg_depend used
+	         WHERE used.classid = 'pg_attrdef'::regclass
+	           AND used.objid = d.oid
+	           AND used.refclassid = 'pg_class'::regclass
+	           AND used.refobjid = seq.oid
+	       )
+	     ORDER BY seq.relname
+	     LIMIT 1
+	  ),
+	  -- The table name on its own, which is what a serial column's sequence is named after
+	  c.relname,
+	  -- The system default is -1 until PostgreSQL 16 and NULL from 17
+	  CASE WHEN f.attstattarget >= 0 THEN f.attstattarget END
 	FROM pg_attribute f
 	JOIN pg_class c ON c.oid = f.attrelid JOIN pg_type t ON t.oid = f.atttypid
 	LEFT JOIN pg_namespace tn ON tn.oid = t.typnamespace
 	LEFT JOIN pg_attrdef d ON d.adrelid = c.oid AND d.adnum = f.attnum
 	LEFT JOIN pg_namespace n ON n.oid = c.relnamespace
-	LEFT JOIN information_schema.columns s ON s.column_name = f.attname AND s.table_name = c.relname AND s.table_schema = n.nspname
 	LEFT JOIN pg_collation co ON co.oid = f.attcollation
 	LEFT JOIN pg_namespace cn ON cn.oid = co.collnamespace
 	WHERE c.relkind in ('r', 'p')
@@ -1603,8 +1863,9 @@ func (d *PostgresDatabase) getColumnsForTables(tableNames []string) (map[string]
 	for rows.Next() {
 		col := column{}
 		var tableName, colName, isNullable, dataType, formattedDataType string
-		var colDefault, idGen, collation *string
-		err = rows.Scan(&tableName, &colName, &colDefault, &isNullable, &dataType, &formattedDataType, &idGen, &collation)
+		var colDefault, idGen, collation, ownedSequence *string
+		var relName string
+		err = rows.Scan(&tableName, &colName, &colDefault, &isNullable, &dataType, &formattedDataType, &idGen, &collation, &ownedSequence, &relName, &col.StatisticsTarget)
 		if err != nil {
 			return nil, err
 		}
@@ -1612,8 +1873,14 @@ func (d *PostgresDatabase) getColumnsForTables(tableNames []string) (map[string]
 		if colDefault != nil {
 			col.Default = *colDefault
 		}
-		if colDefault != nil && strings.HasPrefix(*colDefault, "nextval(") {
-			col.IsAutoIncrement = true
+		if colDefault != nil && strings.HasPrefix(*colDefault, "nextval(") && ownedSequence != nil {
+			// Fold the column into serial only when its sequence carries the name a serial
+			// column on this table would be given. A column renamed after it was created
+			// keeps the old name on its sequence, and folding would drop that name from the
+			// schema -- see schema.SerialSequenceName. Such a column is written out in full, as
+			// the type plus a DEFAULT nextval() naming the sequence, and sequences() emits
+			// the sequence itself.
+			col.IsAutoIncrement = *ownedSequence == schemaLib.SerialSequenceName(relName, col.Name)
 		}
 		col.Nullable = isNullable == "YES"
 		col.dataType = dataType
@@ -1631,15 +1898,16 @@ func (d *PostgresDatabase) getColumnsForTables(tableNames []string) (map[string]
 
 func (d *PostgresDatabase) getPrimaryKeyColumnsForTables(tableNames []string) (map[string][]string, error) {
 	const query = `SELECT
-	tc.table_schema || '.' || tc.table_name AS qualified_table_name,
-	kcu.column_name
-FROM
-	information_schema.table_constraints AS tc
-	JOIN information_schema.key_column_usage AS kcu
-		USING (table_schema, table_name, constraint_name)
-WHERE constraint_type = 'PRIMARY KEY'
-AND tc.table_schema || '.' || tc.table_name = ANY($1::text[])
-ORDER BY tc.table_schema, tc.table_name, kcu.ordinal_position`
+	n.nspname || '.' || c.relname AS qualified_table_name,
+	a.attname
+FROM pg_constraint con
+JOIN pg_class c ON c.oid = con.conrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+CROSS JOIN LATERAL unnest(con.conkey) WITH ORDINALITY AS key(attnum, ord)
+JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = key.attnum
+WHERE con.contype = 'p'
+AND n.nspname || '.' || c.relname = ANY($1::text[])
+ORDER BY n.nspname, c.relname, key.ord`
 
 	rows, err := d.db.Query(query, pq.Array(tableNames))
 	if err != nil {
@@ -1722,9 +1990,10 @@ func (d *PostgresDatabase) getIndexDefsForTables(tableNames []string) (map[strin
 	SELECT schemaname || '.' || tablename AS qualified_table_name, indexName, indexdef
 	FROM   pg_indexes
 	WHERE  schemaname || '.' || tablename = ANY($1::text[])
-	AND    indexName NOT IN (
-	    SELECT name FROM exclude_constraints
-	    WHERE  qualified_table_name = schemaname || '.' || tablename
+	AND    NOT EXISTS (
+	    SELECT 1 FROM exclude_constraints
+	    WHERE  name = indexName
+	    AND    qualified_table_name = schemaname || '.' || tablename
 	)
 	ORDER BY schemaname, tablename, indexdef
 	`
@@ -2002,9 +2271,7 @@ func (d *PostgresDatabase) getCheckConstraintsForTables(tableNames []string) (ma
 		if err != nil {
 			return nil, err
 		}
-		// Normalize type casts for generic parser compatibility
-		// PostgreSQL returns "::time without time zone" but the generic parser expects "::time"
-		constraintDef = normalizePostgresTypeCasts(constraintDef)
+		constraintDef = exportCheckConstraintDef(constraintDef)
 		check := CheckConstraint{
 			Name:       constraintName,
 			Definition: constraintDef,

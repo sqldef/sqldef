@@ -1,6 +1,7 @@
 package mssql
 
 import (
+	"context"
 	"database/sql"
 	"fmt"
 	"net/url"
@@ -573,6 +574,7 @@ func (d *MssqlDatabase) getIndexDefs(table string) []*indexDef {
 type foreignKeyInfo struct {
 	constraintName    string
 	columns           []string
+	foreignSchemaName string
 	foreignTableName  string
 	foreignColumns    []string
 	foreignUpdateRule string
@@ -587,6 +589,7 @@ func (d *MssqlDatabase) updateForeignDefs() error {
     obj.name as table_name,
     f.name as constraint_name,
     COL_NAME(obj.object_id, fc.parent_column_id) as column_name,
+    OBJECT_SCHEMA_NAME(f.referenced_object_id) as ref_schema_name,
     OBJECT_NAME(f.referenced_object_id) as ref_table_name,
     COL_NAME(f.referenced_object_id, fc.referenced_column_id) as ref_column_name,
     f.update_referential_action_desc,
@@ -611,11 +614,11 @@ ORDER BY SCHEMA_NAME(obj.schema_id), obj.name, f.name, fc.constraint_column_id`
 	tableConstraints := make(map[string][]string) // schema.table -> list of constraint names (in order)
 
 	for rows.Next() {
-		var schemaName, tableName, constraintName, columnName, foreignTableName, foreignColumnName, foreignUpdateRule, foreignDeleteRule string
+		var schemaName, tableName, constraintName, columnName, foreignSchemaName, foreignTableName, foreignColumnName, foreignUpdateRule, foreignDeleteRule string
 		var notForReplication bool
 		var columnId int
 
-		err = rows.Scan(&schemaName, &tableName, &constraintName, &columnName, &foreignTableName, &foreignColumnName, &foreignUpdateRule, &foreignDeleteRule, &notForReplication, &columnId)
+		err = rows.Scan(&schemaName, &tableName, &constraintName, &columnName, &foreignSchemaName, &foreignTableName, &foreignColumnName, &foreignUpdateRule, &foreignDeleteRule, &notForReplication, &columnId)
 		if err != nil {
 			return err
 		}
@@ -635,6 +638,7 @@ ORDER BY SCHEMA_NAME(obj.schema_id), obj.name, f.name, fc.constraint_column_id`
 			fkInfos[fkKey] = &foreignKeyInfo{
 				constraintName:    constraintName,
 				columns:           []string{columnName},
+				foreignSchemaName: foreignSchemaName,
 				foreignTableName:  foreignTableName,
 				foreignColumns:    []string{foreignColumnName},
 				foreignUpdateRule: foreignUpdateRule,
@@ -656,8 +660,8 @@ ORDER BY SCHEMA_NAME(obj.schema_id), obj.name, f.name, fc.constraint_column_id`
 			columns := d.joinQuotedIdentifiers(fk.columns)
 			foreignColumns := d.joinQuotedIdentifiers(fk.foreignColumns)
 
-			def := fmt.Sprintf("CONSTRAINT %s FOREIGN KEY (%s) REFERENCES %s (%s) ON UPDATE %s ON DELETE %s",
-				d.quoteIdentifier(fk.constraintName), columns, d.quoteIdentifier(fk.foreignTableName), foreignColumns,
+			def := fmt.Sprintf("CONSTRAINT %s FOREIGN KEY (%s) REFERENCES %s.%s (%s) ON UPDATE %s ON DELETE %s",
+				d.quoteIdentifier(fk.constraintName), columns, d.quoteIdentifier(fk.foreignSchemaName), d.quoteIdentifier(fk.foreignTableName), foreignColumns,
 				fk.foreignUpdateRule, fk.foreignDeleteRule)
 			if fk.notForReplication {
 				def += " NOT FOR REPLICATION"
@@ -894,7 +898,7 @@ func (d *MssqlDatabase) GetGeneratorConfig() database.GeneratorConfig {
 	return d.generatorConfig
 }
 
-func (d *MssqlDatabase) SessionSetupQueries() []string {
+func (d *MssqlDatabase) SetupSession(ctx context.Context, conn *sql.Conn) error {
 	return nil
 }
 

@@ -1,0 +1,46 @@
+# yaml-language-server: $schema=../../testutil/testcase.schema.json
+# Tests for manage.sequence (see object-management.md): which sequences are managed.
+# Every case states both up and down on
+# purpose: omitting them makes a case idempotency-only, which does not compare the
+# generated DDL at all.
+
+ManageSequenceCreatesMatched:
+  manage:
+    sequence:
+      - target: app_.*
+  current: ""
+  desired: |
+    CREATE SEQUENCE app_seq;
+  up: |
+    CREATE SEQUENCE app_seq;
+  down: ""
+
+ManageSequenceUnmatchedUntouched:
+  # external_seq matches no rule: it is absent from the desired schema yet must not be
+  # dropped, and it takes no part in the diff. Its comment goes with it -- a comment
+  # belongs to the object it describes, and comparing this one would emit
+  # COMMENT ON SEQUENCE ... IS NULL for a sequence sqldef does not manage.
+  manage:
+    sequence:
+      - target: app_.*
+  current: |
+    CREATE SEQUENCE app_seq;
+    CREATE SEQUENCE external_seq;
+    COMMENT ON SEQUENCE external_seq IS 'not ours';
+  desired: |
+    CREATE SEQUENCE app_seq;
+  up: ""
+  down: ""
+
+ManageSequenceUndeclaredIsLeftAlone:
+  enable_drop: true
+  manage:
+    sequence:
+      - target: app_.*
+  current: |
+    CREATE SEQUENCE app_keep;
+    CREATE SEQUENCE app_stale;
+  desired: |
+    CREATE SEQUENCE app_keep;
+  up: ""
+  down: ""

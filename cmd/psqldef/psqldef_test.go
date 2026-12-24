@@ -844,6 +844,59 @@ func TestPsqldefExportManageOwner(t *testing.T) {
 	})
 }
 
+// information_schema hides what the connecting role has no privilege on, though pg_catalog still lists it:
+// columns of a table it has no privilege on, primary keys of a table it can only SELECT, and a schema it has no USAGE on.
+func TestPsqldefExportWithoutPrivileges(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+		DROP ROLE IF EXISTS test_unprivileged_owner;
+		DROP ROLE IF EXISTS test_unprivileged_user;
+		CREATE ROLE test_unprivileged_owner;
+		CREATE ROLE test_unprivileged_user LOGIN;
+		CREATE SCHEMA private AUTHORIZATION test_unprivileged_owner;
+		CREATE TABLE private.users (
+		  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+		  name varchar(20) NOT NULL DEFAULT 'none',
+		  tags text[]
+		);
+		CREATE TABLE posts (
+		  user_id bigint,
+		  seq integer,
+		  PRIMARY KEY (user_id, seq)
+		);
+		ALTER TABLE private.users OWNER TO test_unprivileged_owner;
+		ALTER TABLE posts OWNER TO test_unprivileged_owner;
+		GRANT SELECT ON posts TO test_unprivileged_user;
+	`)
+	t.Cleanup(func() {
+		resetTestDatabase()
+		mustPgExec(testDatabaseName, `
+			DROP ROLE IF EXISTS test_unprivileged_owner;
+			DROP ROLE IF EXISTS test_unprivileged_user;
+		`)
+	})
+
+	actual := tu.MustExecute(t, "./psqldef", psqldefArgs("-U", "test_unprivileged_user", testDatabaseName, "--export")...)
+	assert.Equal(t, tu.StripHeredoc(`
+		CREATE SCHEMA "private";
+
+		CREATE TABLE "private"."users" (
+		    "id" bigint NOT NULL GENERATED ALWAYS AS IDENTITY,
+		    "name" character varying(20) NOT NULL DEFAULT 'none'::character varying,
+		    "tags" text[],
+		    CONSTRAINT "users_pkey" PRIMARY KEY ("id")
+		);
+
+		CREATE TABLE "public"."posts" (
+		    "user_id" bigint NOT NULL,
+		    "seq" integer NOT NULL,
+		    CONSTRAINT "posts_pkey" PRIMARY KEY ("user_id", "seq")
+		);
+		`,
+	), actual)
+}
+
 func TestPsqldefManageOwnerWithCurrentFile(t *testing.T) {
 	tu.WriteFile("current.sql", "CREATE TABLE users (id bigint);\n")
 	tu.WriteFile("schema.sql", "CREATE TABLE users (id bigint);\nALTER TABLE users OWNER TO app_owner;\n")
@@ -1193,6 +1246,168 @@ func TestPsqldefSkipPartition(t *testing.T) {
 	assert.Equal(t, exportRegularTable, exportOutput)
 }
 
+// A column whose DEFAULT is nextval() of a sequence that no column owns is not a
+// serial column. Folding it to serial/bigserial drops the sequence name from the
+// schema, so applying the export to a fresh database creates a different, per-table
+// sequence instead -- silently, and the export of either database then looks the same.
+func TestPsqldefUnownedSequenceColumnIsNotSerial(t *testing.T) {
+	resetTestDatabase()
+
+	// The fixture is set up with psql so that what --export reads was not written by
+	// psqldef itself.
+	mustPgExec(testDatabaseName, tu.StripHeredoc(`
+		CREATE SEQUENCE shared_seq;
+		CREATE TABLE a (
+		  id bigint NOT NULL DEFAULT nextval('shared_seq'),
+		  PRIMARY KEY (id)
+		);
+		CREATE TABLE b (
+		  id bigint NOT NULL DEFAULT nextval('shared_seq'),
+		  PRIMARY KEY (id)
+		);
+		CREATE TABLE indexed (
+		  id bigint NOT NULL DEFAULT nextval('shared_seq')
+		);
+		CREATE INDEX indexed_id_idx ON indexed (id);
+		CREATE TABLE owned (
+		  id bigserial NOT NULL,
+		  PRIMARY KEY (id)
+		);
+		CREATE TABLE owned_indexed (
+		  id bigserial NOT NULL
+		);
+		CREATE INDEX owned_indexed_id_idx ON owned_indexed (id);
+		`,
+	))
+
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export")...)
+
+	// Every table keeps the shared sequence by name, the indexed one included: an index
+	// carries an auto dependency on its column as well, and must not pass for a sequence
+	// the column owns.
+	assert.Contains(t, output, `"id" bigint NOT NULL DEFAULT nextval('shared_seq'::regclass)`)
+	assert.Equal(t, 3, strings.Count(output, `nextval('shared_seq'::regclass)`))
+	// A column that does own its sequence is still exported as bigserial, indexed or not.
+	assert.Equal(t, 2, strings.Count(output, `"id" bigserial NOT NULL`))
+	assert.NotContains(t, output, `"a" bigserial`)
+
+	// The export has to converge against the database it was taken from.
+	tu.WriteFile("schema.sql", output)
+	apply := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...)
+	assert.Equal(t, nothingModified, apply)
+}
+
+func TestPsqldefRenamedSerialColumnKeepsItsSequenceName(t *testing.T) {
+	resetTestDatabase()
+
+	// A column renamed after it was created keeps its sequence under the old column's name.
+	// psqldef parses no ALTER TABLE ... RENAME, so the fixture is set up with psql -- which
+	// is also why this case is here and not in the YAML tests.
+	mustPgExec(testDatabaseName, tu.StripHeredoc(`
+		CREATE TABLE app_group (
+		  f_group_no bigserial NOT NULL,
+		  PRIMARY KEY (f_group_no)
+		);
+		ALTER TABLE app_group RENAME COLUMN f_group_no TO f_app_group_no;
+		CREATE TABLE plain (
+		  id bigserial NOT NULL,
+		  PRIMARY KEY (id)
+		);
+		CREATE TABLE ident (
+		  id bigint NOT NULL GENERATED BY DEFAULT AS IDENTITY,
+		  PRIMARY KEY (id)
+		);
+		ALTER TABLE ident RENAME COLUMN id TO ident_no;
+		`,
+	))
+
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export")...)
+
+	// The renamed column is written out in full, with its sequence declared by name. Folding
+	// it into bigserial would drop the name, which the database still uses.
+	assert.Contains(t, output, `CREATE SEQUENCE "public"."app_group_f_group_no_seq"`)
+	assert.Contains(t, output, `"f_app_group_no" bigint NOT NULL DEFAULT nextval('app_group_f_group_no_seq'::regclass)`)
+	assert.NotContains(t, output, `"f_app_group_no" bigserial`)
+
+	// A column whose sequence carries the name a serial column is given stays serial. That
+	// is the common case, and it must keep exporting as it did.
+	assert.Contains(t, output, `"id" bigserial NOT NULL`)
+	assert.NotContains(t, output, `"public"."plain_id_seq"`)
+
+	// An IDENTITY column stays folded whatever its sequence is called: GENERATED AS IDENTITY
+	// names no sequence, and CREATE SEQUENCE cannot create one an IDENTITY column adopts, so
+	// declaring it would produce a schema file that does not apply.
+	assert.Contains(t, output, `"ident_no" bigint NOT NULL GENERATED BY DEFAULT AS IDENTITY`)
+	assert.NotContains(t, output, `"public"."ident_id_seq"`)
+
+	// The export converges against the database it was taken from.
+	tu.WriteFile("schema.sql", output)
+	apply := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...)
+	assert.Equal(t, nothingModified, apply)
+
+	// And rebuilding an empty database from it gives the serial column's sequence the same
+	// name, which is the point: a GRANT or a DEFAULT elsewhere names it, and on master that
+	// name is replaced by the derived one. The IDENTITY column's sequence is still renamed,
+	// which this asserts so that the remaining gap is not mistaken for a regression.
+	resetTestDatabase()
+	tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...)
+	sequences, err := pgQuery(testDatabaseName, "SELECT relname FROM pg_class WHERE relkind = 'S' ORDER BY relname")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Equal(t, "app_group_f_group_no_seq\nident_ident_no_seq\nplain_id_seq\n", sequences)
+}
+
+func TestPsqldefQuotedSerialColumnKeepsItsSequenceName(t *testing.T) {
+	resetTestDatabase()
+
+	// The name a serial column gives its sequence is not folded to lower case: an identifier
+	// that was quoted into existence keeps its letters, and makeObjectName() joins them as
+	// they are. Both halves of the rule have to hold for such a name -- the renamed column's
+	// sequence is declared, the one still carrying the derived name is not -- or a schema
+	// written in quoted identifiers exports wrong. The rename is set up with psql for the
+	// same reason as the test above. Measured on PostgreSQL 13.23, 16.14 and 18.4.
+	mustPgExec(testDatabaseName, tu.StripHeredoc(`
+		CREATE TABLE "MixedRenamed" (
+		  "OldName" bigserial NOT NULL,
+		  PRIMARY KEY ("OldName")
+		);
+		ALTER TABLE "MixedRenamed" RENAME COLUMN "OldName" TO "NewName";
+		CREATE TABLE "MixedPlain" (
+		  "Id" bigserial NOT NULL,
+		  PRIMARY KEY ("Id")
+		);
+		`,
+	))
+
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export")...)
+
+	// The renamed column's sequence is declared by name, and the column keeps the DEFAULT
+	// that names it rather than being folded back into bigserial.
+	assert.Contains(t, output, `CREATE SEQUENCE "public"."MixedRenamed_OldName_seq"`)
+	assert.Contains(t, output, `"NewName" bigint NOT NULL DEFAULT nextval('"MixedRenamed_OldName_seq"'::regclass)`)
+	assert.NotContains(t, output, `"NewName" bigserial`)
+
+	// The column whose sequence still carries the derived name stays bigserial, so nothing
+	// declares that sequence a second time.
+	assert.Contains(t, output, `"Id" bigserial NOT NULL`)
+	assert.NotContains(t, output, `"public"."MixedPlain_Id_seq"`)
+
+	// The export converges, and rebuilding an empty database from it reproduces both names.
+	tu.WriteFile("schema.sql", output)
+	apply := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...)
+	assert.Equal(t, nothingModified, apply)
+
+	resetTestDatabase()
+	tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...)
+	// COLLATE "C" so that the order does not depend on the server's locale.
+	sequences, err := pgQuery(testDatabaseName, `SELECT relname FROM pg_class WHERE relkind = 'S' ORDER BY relname COLLATE "C"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Equal(t, "MixedPlain_Id_seq\nMixedRenamed_OldName_seq\n", sequences)
+}
+
 func TestPsqldefBeforeApply(t *testing.T) {
 	resetTestDatabase()
 
@@ -1218,6 +1433,70 @@ func TestPsqldefBeforeApply(t *testing.T) {
 		t.Fatal(err)
 	}
 	assert.Equal(t, "dummy_owner_role\n", owner)
+}
+
+func TestPsqldefApplyStopsAtFailingStatement(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+		CREATE TABLE users (id bigint PRIMARY KEY, name text);
+		INSERT INTO users VALUES (1, NULL);
+	`)
+	tu.WriteFile("schema.sql", tu.StripHeredoc(`
+		CREATE TABLE tags (id bigint PRIMARY KEY);
+		CREATE TABLE users (id bigint PRIMARY KEY, name text NOT NULL, email text);
+		`,
+	))
+
+	out, err := tu.Execute("./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...)
+	assert.Error(t, err)
+	printed, logged, _ := strings.Cut(out, "ROLLBACK;\n")
+	assert.Equal(t, applyPrefix+tu.StripHeredoc(`
+		BEGIN;
+		CREATE TABLE tags (id bigint PRIMARY KEY);
+		ALTER TABLE "public"."users" ALTER COLUMN "name" SET NOT NULL;
+		`,
+	), printed)
+	assert.Contains(t, logged, `column "name" of relation "users" contains null values`)
+
+	tables, err := pgQuery(testDatabaseName, "SELECT string_agg(table_name || '.' || column_name, ',' ORDER BY table_name, ordinal_position) FROM information_schema.columns WHERE table_schema = 'public'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Equal(t, "users.id,users.name\n", tables)
+}
+
+func TestPsqldefBeforeApplyWhenStatementFails(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+		DROP ROLE IF EXISTS test_before_apply_role;
+		CREATE ROLE test_before_apply_role;
+		GRANT CREATE ON SCHEMA public TO test_before_apply_role;
+		CREATE TABLE users (id bigint PRIMARY KEY);
+	`)
+	t.Cleanup(func() {
+		resetTestDatabase()
+		mustPgExec(testDatabaseName, "DROP ROLE IF EXISTS test_before_apply_role;")
+	})
+	tu.WriteFile("schema.sql", tu.StripHeredoc(`
+		CREATE TABLE tags (id bigint PRIMARY KEY);
+		CREATE TABLE users (id bigint PRIMARY KEY, email text);
+		`,
+	))
+
+	beforeApply := "SET ROLE test_before_apply_role;"
+	out, err := tu.Execute("./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--before-apply", beforeApply)...)
+	assert.Error(t, err)
+	printed, logged, _ := strings.Cut(out, "ROLLBACK;\n")
+	assert.Equal(t, applyPrefix+tu.StripHeredoc(`
+		BEGIN;
+		SET ROLE test_before_apply_role;
+		CREATE TABLE tags (id bigint PRIMARY KEY);
+		ALTER TABLE "public"."users" ADD COLUMN "email" text;
+		`,
+	), printed)
+	assert.Contains(t, logged, "must be owner of table users")
 }
 
 func TestPsqldefConfigIncludesTargetTables(t *testing.T) {
@@ -1285,6 +1564,69 @@ func TestPsqldefConfigIncludesTargetSchema(t *testing.T) {
 	assert.Equal(t, nothingModified, apply)
 }
 
+// TestPsqldefManageFunctionWithTargetSchema covers manage.function together with
+// target_schema. The rules reach the schemas target_schema names, so a function
+// living there is diffed even though current_schema() is public. Without that the
+// two scopes do not intersect on a database whose functions live in the schema
+// target_schema names, and manage.function manages nothing while the apply still
+// succeeds.
+func TestPsqldefManageFunctionWithTargetSchema(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+		CREATE SCHEMA schema_a;
+		CREATE FUNCTION schema_a.app_touch() RETURNS integer AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;
+		CREATE FUNCTION schema_a.app_stale() RETURNS integer AS $$ BEGIN RETURN 2; END; $$ LANGUAGE plpgsql;
+		CREATE FUNCTION schema_a.other_fn() RETURNS integer AS $$ BEGIN RETURN 3; END; $$ LANGUAGE plpgsql;
+		CREATE FUNCTION public.app_outside() RETURNS integer AS $$ BEGIN RETURN 4; END; $$ LANGUAGE plpgsql;
+	`)
+
+	config := "target_schema: schema_a\nmanage: {function: [{target: app_.*}]}"
+
+	// Both app_ functions in schema_a are managed. other_fn is in that schema but
+	// matches no rule, and app_outside matches a rule but lives in public, which
+	// target_schema does not name.
+	export := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export", "--config-inline", config)...)
+	assert.Contains(t, export, "app_touch")
+	assert.Contains(t, export, "app_stale")
+	assert.NotContains(t, export, "other_fn")
+	assert.NotContains(t, export, "app_outside")
+
+	// A managed function missing from desired is a drop candidate, and the DROP is
+	// held back without drop:true on the rule. The unmanaged functions stay out of
+	// the diff either way.
+	tu.WriteFile("schema.sql", tu.StripHeredoc(`
+		CREATE SCHEMA schema_a;
+		CREATE FUNCTION schema_a.app_touch() RETURNS integer AS $$ BEGIN RETURN 1; END; $$ LANGUAGE plpgsql;
+		`,
+	))
+
+	dryRun := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--dry-run", "--file", "schema.sql", "--config-inline", config)...)
+	assert.Contains(t, dryRun, `-- Skipped: DROP FUNCTION "schema_a"."app_stale";`)
+	assert.NotContains(t, dryRun, "other_fn")
+	assert.NotContains(t, dryRun, "app_outside")
+}
+
+func TestPsqldefConfigTargetSchemaKeepsOtherCreateSchema(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+        CREATE SCHEMA kept;
+        CREATE SCHEMA other;
+        CREATE TABLE kept.widgets (id bigint);
+    `)
+
+	tu.WriteFile("schema.sql", `
+        CREATE SCHEMA kept;
+        CREATE SCHEMA other;
+        CREATE TABLE kept.widgets (id bigint);
+    `)
+	tu.WriteFile("config.yml", "target_schema: kept\n")
+
+	apply := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--config", "config.yml")...)
+	assert.Equal(t, nothingModified, apply)
+}
+
 func TestPsqldefConfigIncludesTargetSchemaWithViews(t *testing.T) {
 	resetTestDatabase()
 
@@ -1347,6 +1689,54 @@ func TestPsqldefConfigIncludesSkipTables(t *testing.T) {
 
 	apply := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--config", "config.yml")...)
 	assert.Equal(t, nothingModified, apply)
+}
+
+func TestPsqldefSkipTablesAlsoSkipsExportedStatisticsTarget(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+        CREATE TABLE users (id bigint PRIMARY KEY);
+        CREATE TABLE users_10 (id bigint PRIMARY KEY, name text);
+        ALTER TABLE users_10 ALTER COLUMN name SET STATISTICS 1000;
+    `)
+
+	tu.WriteFile("schema.sql", `
+        CREATE TABLE users (id bigint PRIMARY KEY);
+    `)
+
+	tu.WriteFile("config.yml", "skip_tables: |\n  public\\.users_10\n")
+
+	apply := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--config", "config.yml")...)
+	assert.Equal(t, nothingModified, apply)
+}
+
+func TestPsqldefStatisticsTargetIsNotSetOnPartitions(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+        CREATE TABLE logs (id bigint NOT NULL, message text) PARTITION BY RANGE (id);
+        CREATE TABLE logs_1 PARTITION OF logs FOR VALUES FROM (0) TO (100);
+        ALTER TABLE logs_1 ALTER COLUMN message SET STATISTICS 500;
+    `)
+
+	tu.WriteFile("schema.sql", `
+        CREATE TABLE logs (id bigint NOT NULL, message text) PARTITION BY RANGE (id);
+        CREATE TABLE logs_1 PARTITION OF logs FOR VALUES FROM (0) TO (100);
+        ALTER TABLE logs ALTER COLUMN message SET STATISTICS 1000;
+    `)
+
+	tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...)
+
+	targets, err := pgQuery(testDatabaseName, `
+		SELECT attrelid::regclass, attstattarget
+		FROM pg_attribute
+		WHERE attrelid IN ('logs'::regclass, 'logs_1'::regclass)
+		AND attname = 'message'
+		ORDER BY attrelid::regclass::text`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Equal(t, "logs\t1000\nlogs_1\t500\n", targets)
 }
 
 func TestPsqldefSkipTablesAlsoSkipsExportedOwner(t *testing.T) {

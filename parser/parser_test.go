@@ -631,6 +631,20 @@ func TestNowFunctionInDefaultExpression(t *testing.T) {
 	}
 }
 
+func TestCurrentUserInDefaultExpression(t *testing.T) {
+	sql := "CREATE TABLE test (id int primary key, created_by text default current_user not null)"
+
+	statement, err := ParseDDL(sql, ParserModePostgres)
+	if err != nil {
+		t.Fatalf("failed to parse CURRENT_USER default expression: %v", err)
+	}
+
+	got := String(statement)
+	if !strings.Contains(got, "default(current_user)") {
+		t.Fatalf("unexpected normalized SQL:\n%s", got)
+	}
+}
+
 func TestTypecastTimestampWithTimeZonePreserved(t *testing.T) {
 	// Regression: a cast to timestamp(p)/time(p) with time zone must keep the
 	// time zone modifier when re-serialized. Dropping it turns the cast into a
@@ -1085,6 +1099,11 @@ func TestDefaultFunctionExpressions(t *testing.T) {
 			mode: ParserModeMysql,
 		},
 		{
+			name: "MySQL now with precision default wrapped in parentheses",
+			sql:  "CREATE TABLE t (created_at datetime(6) DEFAULT (now(6)))",
+			mode: ParserModeMysql,
+		},
+		{
 			name: "Postgres uuid_generate_v4 default",
 			sql:  "CREATE TABLE t (id uuid DEFAULT uuid_generate_v4())",
 			mode: ParserModePostgres,
@@ -1169,6 +1188,31 @@ func TestSQLiteTableOptions(t *testing.T) {
 				t.Errorf("got:\n%s\nwant:\n%s", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestPostgresStorageParamsRoundTrip(t *testing.T) {
+	sql := `
+CREATE TABLE t (
+  id integer
+) PARTITION BY RANGE (id) WITH (fillfactor = 070, parallel_workers = +2, log_autovacuum_min_duration = -1, vacuum_truncate)`
+
+	statement, err := ParseDDL(sql, ParserModePostgres)
+	if err != nil {
+		t.Fatalf("parse error: %v", err)
+	}
+	got := String(statement)
+	want := "create table t (\n\tid integer\n)\npartition by range (id) WITH (fillfactor = 70, log_autovacuum_min_duration = -1, parallel_workers = 2, vacuum_truncate = true)"
+	if got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+
+	reparsed, err := ParseDDL(got, ParserModePostgres)
+	if err != nil {
+		t.Fatalf("formatted SQL does not parse: %v", err)
+	}
+	if String(reparsed) != got {
+		t.Fatalf("round trip changed the SQL:\n%s", String(reparsed))
 	}
 }
 

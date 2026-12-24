@@ -165,11 +165,52 @@ func abortParse(yylex yyLexer, err string) int {
   return 1
 }
 
+func newInlineUnique(name Ident, opts ConstraintOptions) *IndexDefinition {
+  return &IndexDefinition{
+    Info: &IndexInfo{Type: "unique", Name: name, Unique: true},
+    ConstraintOptions: &opts,
+  }
+}
+
+// newSetColumnStatistics builds ALTER TABLE ... ALTER COLUMN ... SET STATISTICS, which only
+// PostgreSQL has. STATISTICS arrives as an identifier instead of a keyword token, so that a
+// table or a column can still be named statistics.
+func newSetColumnStatistics(mode ParserMode, table TableName, column Ident, keyword Ident, target string) (*DDL, error) {
+  if keyword.Quoted || !strings.EqualFold(keyword.Name, "statistics") {
+    return nil, fmt.Errorf("syntax error around '%s'", keyword.Name)
+  }
+  if mode != ParserModePostgres {
+    return nil, fmt.Errorf("ALTER COLUMN ... SET STATISTICS is supported only by PostgreSQL")
+  }
+  value, err := strconv.ParseInt(target, 10, 32)
+  if err != nil {
+    return nil, fmt.Errorf("invalid statistics target '%s'", target)
+  }
+  if value < -1 {
+    return nil, fmt.Errorf("statistics target %d is too low", value)
+  }
+  return &DDL{
+    Action: SetColumnStatistics,
+    Table: table,
+    ColumnStatistics: &ColumnStatistics{Column: column, Target: int(value)},
+  }, nil
+}
+
 func newTableFunctionExpr(expr *FuncExpr, withOrdinality BoolVal, as Ident, columns Columns, lateral bool) (*AliasedTableExpr, error) {
   if as.IsEmpty() && columns != nil {
     return nil, fmt.Errorf("a column alias list requires a table alias")
   }
   return &AliasedTableExpr{Expr: expr, WithOrdinality: bool(withOrdinality), As: as, Columns: columns, Lateral: lateral}, nil
+}
+
+// canonicalStorageParamInteger formats an integer storage parameter the way pg_class.reloptions
+// stores it (070 as 70). Values outside int32 are not integers to PostgreSQL and stay as written.
+func canonicalStorageParamInteger(s string) string {
+  n, err := strconv.ParseInt(s, 10, 32)
+  if err != nil {
+    return s
+  }
+  return strconv.FormatInt(n, 10)
 }
 
 %}
@@ -366,6 +407,12 @@ func newTableFunctionExpr(expr *FuncExpr, withOrdinality BoolVal, as Ident, colu
 %nonassoc LOWER_THAN_WITH
 %left <str> WITH WITHOUT STRICT
 /* ---------------- End of Optional Timezone Resolution ------------------------ */
+/* ---------------- PostgreSQL WITH (...) Resolution ---------------------------
+ * After "CREATE TABLE t (...)", WITH could also start a table_opt_name.
+ * HIGHER_THAN_WITH on the empty table_partition_by_opt makes the parser reduce it and
+ * read WITH as the PostgreSQL storage parameter clause instead.                    */
+%nonassoc HIGHER_THAN_WITH
+/* ---------------- End of PostgreSQL Table Suffix Resolution ------------------ */
 /* ---------------- Optional IF NOT EXISTS Resolution ---------------------------
  * LOWER_THAN_IF is used to resolve shift/reduce conflicts in optional
  * if_not_exists_opt contexts. It has lower precedence than IF, causing the
@@ -538,7 +585,7 @@ func newTableFunctionExpr(expr *FuncExpr, withOrdinality BoolVal, as Ident, colu
 %type <expr> where_expression_opt exclude_where_opt
 %type <expr> condition
 %type <boolVal> boolean_value
-%type <str> int_value
+%type <str> int_value statistics_target
 %type <str> compare extract_field interval_unit
 %type <ins> insert_data
 %type <expr> value value_expression typed_literal
@@ -620,7 +667,8 @@ func newTableFunctionExpr(expr *FuncExpr, withOrdinality BoolVal, as Ident, colu
 %type <str> equal_opt
 %type <TableSpec> table_spec table_column_list
 %type <str> table_opt_name table_opt_value sqlite3_table_opt
-%type <tableOptions> table_option_list
+%type <tableOptions> table_option_list table_storage_param_list table_storage_param table_storage_param_opt
+%type <str> table_storage_param_name table_storage_param_value
 %type <indexInfo> index_info
 %type <indexColumn> index_column
 %type <str> operator_class
@@ -641,7 +689,7 @@ func newTableFunctionExpr(expr *FuncExpr, withOrdinality BoolVal, as Ident, colu
 %type <sequence> sequence_opt
 %type <boolVal> clustered_opt not_for_replication_opt
 %type <defaultExpression> default_definition
-%type <expr> default_value_expression
+%type <expr> default_value_expression current_user_default
 %type <optVal> srid_definition srid_val
 %type <optVal> on_off
 %type <optVal> index_distance_option_value
@@ -1014,6 +1062,40 @@ comment_statement:
       Action: CommentOn,
       Comment: &Comment{
         ObjectType: "OBJECT_DOMAIN",
+        Object: obj,
+        Comment: "",
+      },
+    }
+  }
+| COMMENT_KEYWORD ON SEQUENCE table_name IS STRING
+  {
+    var obj []Ident
+    if !$4.Schema.IsEmpty() {
+      obj = []Ident{$4.Schema, $4.Name}
+    } else {
+      obj = []Ident{$4.Name}
+    }
+    $$ = &DDL{
+      Action: CommentOn,
+      Comment: &Comment{
+        ObjectType: "OBJECT_SEQUENCE",
+        Object: obj,
+        Comment: $6,
+      },
+    }
+  }
+| COMMENT_KEYWORD ON SEQUENCE table_name IS NULL
+  {
+    var obj []Ident
+    if !$4.Schema.IsEmpty() {
+      obj = []Ident{$4.Schema, $4.Name}
+    } else {
+      obj = []Ident{$4.Name}
+    }
+    $$ = &DDL{
+      Action: CommentOn,
+      Comment: &Comment{
+        ObjectType: "OBJECT_SEQUENCE",
         Object: obj,
         Comment: "",
       },
@@ -1704,6 +1786,35 @@ create_statement:
     }
   }
 /* For PostgreSQL */
+| CREATE SEQUENCE object_name sequence_opt
+  {
+    if yylex.(*Tokenizer).mode != ParserModePostgres {
+      return abortParse(yylex, "CREATE SEQUENCE is supported only by PostgreSQL")
+    }
+    if $4.OwnedBy != "" && $4.OwnedBy != "NONE" {
+      return abortParse(yylex, "CREATE SEQUENCE ... OWNED BY a column is not supported")
+    }
+    $4.Name = $3
+    $$ = &DDL{
+      Action: CreateSequence,
+      SequenceDef: $4,
+    }
+  }
+| CREATE SEQUENCE IF NOT EXISTS object_name sequence_opt
+  {
+    if yylex.(*Tokenizer).mode != ParserModePostgres {
+      return abortParse(yylex, "CREATE SEQUENCE is supported only by PostgreSQL")
+    }
+    if $7.OwnedBy != "" && $7.OwnedBy != "NONE" {
+      return abortParse(yylex, "CREATE SEQUENCE ... OWNED BY a column is not supported")
+    }
+    $7.Name = $6
+    $7.IfNotExists = true
+    $$ = &DDL{
+      Action: CreateSequence,
+      SequenceDef: $7,
+    }
+  }
 | CREATE TYPE object_name AS column_type
   {
     $$ = &DDL{
@@ -2485,6 +2596,10 @@ alter_statement:
       OwnerRole: $8,
     }
   }
+| ALTER ignore_opt SEQUENCE table_name OWNER TO grantee
+  {
+    $$ = &DDL{Action: SetSequenceOwner, Table: $4, OwnerRole: $7}
+  }
 | ALTER ignore_opt TABLE IF EXISTS ONLY table_name OWNER TO grantee
   {
     $$ = &DDL{Action: SetTableOwner, IfExists: true, Table: $7, OwnerRole: $10}
@@ -2496,6 +2611,23 @@ alter_statement:
 | ALTER ignore_opt MATERIALIZED VIEW IF EXISTS table_name OWNER TO grantee
   {
     $$ = &DDL{Action: SetTableOwner, IfExists: true, Table: $7, OwnerRole: $10}
+  }
+/* For PostgreSQL: ALTER TABLE [ONLY] name ALTER [COLUMN] column SET STATISTICS { integer | DEFAULT } */
+| ALTER ignore_opt TABLE table_name ALTER column_opt reserved_sql_id SET ID statistics_target
+  {
+    ddl, err := newSetColumnStatistics(yylex.(*Tokenizer).mode, $4, $7, $9, $10)
+    if err != nil {
+      return abortParse(yylex, err.Error())
+    }
+    $$ = ddl
+  }
+| ALTER ignore_opt TABLE ONLY table_name ALTER column_opt reserved_sql_id SET ID statistics_target
+  {
+    ddl, err := newSetColumnStatistics(yylex.(*Tokenizer).mode, $5, $8, $10, $11)
+    if err != nil {
+      return abortParse(yylex, err.Error())
+    }
+    $$ = ddl
   }
 | ALTER ignore_opt TABLE table_name ENABLE ROW LEVEL SECURITY
   {
@@ -3345,6 +3477,10 @@ trigger_event:
   {
     $$ = TriggerEvent{Type: $1}
   }
+| TRUNCATE
+  {
+    $$ = TriggerEvent{Type: $1}
+  }
 /* For SQLite3 and PostgreSQL */
 | UPDATE OF column_list
   {
@@ -3724,20 +3860,96 @@ create_table_prefix:
   }
 
 table_spec:
-  '(' table_column_list ')' table_option_list table_partition_by_opt
+  '(' table_column_list ')' table_option_list table_partition_by_opt table_storage_param_opt
   {
     $$ = $2
     $$.Options = $4
     $$.Partition = $5
+    $$.StorageParams = $6
   }
-| '(' table_column_list ',' error ')' table_option_list table_partition_by_opt
+| '(' table_column_list ',' error ')' table_option_list table_partition_by_opt table_storage_param_opt
   {
     return abortParse(yylex, "trailing comma is not allowed in column definitions")
+  }
+
+// PostgreSQL storage parameters
+table_storage_param_opt:
+  {
+    $$ = nil
+  }
+| WITH '(' table_storage_param_list ')'
+  {
+    $$ = $3
+  }
+
+table_storage_param_list:
+  table_storage_param
+| table_storage_param_list ',' table_storage_param
+  {
+    $$ = $1
+    for name, value := range $3 {
+      $$[name] = value
+    }
+  }
+
+// Names and unquoted values are lowercased the way PostgreSQL stores them in pg_class.reloptions.
+table_storage_param:
+  table_storage_param_name '=' table_storage_param_value
+  {
+    $$ = map[string]string{$1: $3}
+  }
+/* A parameter without a value is set to true */
+| table_storage_param_name
+  {
+    $$ = map[string]string{$1: "true"}
+  }
+
+table_storage_param_name:
+  reserved_sql_id
+  {
+    $$ = strings.ToLower($1.Name)
+  }
+| FILLFACTOR
+  {
+    $$ = strings.ToLower($1)
+  }
+| reserved_sql_id '.' reserved_sql_id
+  {
+    $$ = strings.ToLower($1.Name) + "." + strings.ToLower($3.Name)
+  }
+
+table_storage_param_value:
+  reserved_sql_id
+  {
+    $$ = strings.ToLower($1.Name)
+  }
+| STRING
+| INTEGRAL
+  {
+    $$ = canonicalStorageParamInteger($1)
+  }
+| '+' INTEGRAL
+  {
+    $$ = canonicalStorageParamInteger($2)
+  }
+| '-' INTEGRAL
+  {
+    $$ = canonicalStorageParamInteger("-" + $2)
+  }
+| FLOAT
+| '+' FLOAT
+  {
+    $$ = $2
+  }
+| '-' FLOAT
+  {
+    $$ = "-" + $2
   }
 
 // PostgreSQL PARTITION BY clause for partitioned tables
 // Also supports MySQL partition syntax
 table_partition_by_opt:
+  %prec HIGHER_THAN_WITH
   {
     $$ = nil
   }
@@ -4212,6 +4424,21 @@ column_definition_type:
     $1.KeyOpt = colKeyUnique
     $$ = $1
   }
+| column_definition_type UNIQUE deferrable_option
+  {
+    $1.InlineUniques = append($1.InlineUniques, newInlineUnique(NewIdent("", false), $3))
+    $$ = $1
+  }
+| column_definition_type CONSTRAINT sql_id UNIQUE
+  {
+    $1.InlineUniques = append($1.InlineUniques, newInlineUnique($3, ConstraintOptions{}))
+    $$ = $1
+  }
+| column_definition_type CONSTRAINT sql_id UNIQUE deferrable_option
+  {
+    $1.InlineUniques = append($1.InlineUniques, newInlineUnique($3, $5))
+    $$ = $1
+  }
 | column_definition_type CHECK not_for_replication_opt '(' expression ')' no_inherit_opt
   {
     $1.Check = &CheckDefinition{
@@ -4377,6 +4604,22 @@ default_definition:
   DEFAULT default_value_expression
   {
     $$ = DefaultExpression{Expr: $2}
+  }
+| DEFAULT current_user_default
+  {
+    $$ = DefaultExpression{Expr: $2}
+  }
+
+// Apart from default_value_expression, which also takes parentheses: the expression in them already
+// covers CURRENT_USER, and a second way to read it there would be a reduce/reduce conflict.
+current_user_default:
+  CURRENT_USER
+  {
+    $$ = &ColName{Name: NewIdent($1, false)}
+  }
+| CURRENT_USER TYPECAST simple_convert_type array_opt
+  {
+    $$ = &CastExpr{Expr: &ColName{Name: NewIdent($1, false)}, Type: arrayCastType($3, $4)}
   }
 
 // Shared leaf so the supported <type> '<value>' forms can't drift between the
@@ -4646,6 +4889,11 @@ sequence_opt:
 | sequence_opt CYCLE
   {
     $1.Cycle = NewBoolVal(true)
+    $$ = $1
+  }
+| sequence_opt AS column_type
+  {
+    $1.Type = $3.Type
     $$ = $1
   }
 | sequence_opt OWNED BY NONE
@@ -5778,6 +6026,12 @@ index_option:
   {
     id := strings.Trim(strings.ToLower($1.Name), "`")
     $$ = &IndexOption{Name: id, Value: $3}
+  }
+/* PostgreSQL index storage parameters with a word value, e.g. deduplicate_items = off as
+ * pg_get_indexdef exports it */
+| ID '=' reserved_sql_id
+  {
+    $$ = &IndexOption{Name: strings.ToLower($1.Name), Value: NewStrVal(strings.ToLower($3.Name))}
   }
 
 
@@ -7794,9 +8048,9 @@ function_call_keyword:
   {
     $$ = &FuncExpr{Name: NewIdent($1, false)}
   }
-| NOW '(' ')'
+| NOW '(' select_expression_list_opt ')'
   {
-    $$ = &FuncExpr{Name: NewIdent($1, false)}
+    $$ = &FuncExpr{Name: NewIdent($1, false), Exprs: $3}
   }
 | GETDATE '(' ')'
   {
@@ -7813,6 +8067,11 @@ function_call_keyword:
 | TIMESTAMP '(' select_expression_list ')'
   {
     $$ = &FuncExpr{Name: NewIdent("timestamp", false), Exprs: $3}
+  }
+// SQLite3: datetime(time-value, modifier, ...), where every argument is optional
+| DATETIME '(' select_expression_list_opt ')'
+  {
+    $$ = &FuncExpr{Name: NewIdent("datetime", false), Exprs: $3}
   }
 | YEAR '(' select_expression_list ')'
   {
@@ -8448,6 +8707,19 @@ int_value:
 | '-' INTEGRAL
   {
     $$ = "-" + $2
+  }
+
+column_opt:
+  {}
+| COLUMN
+  {}
+
+/* DEFAULT is the system default, which every supported PostgreSQL version also spells -1 */
+statistics_target:
+  int_value
+| DEFAULT
+  {
+    $$ = "-1"
   }
 
 group_by_opt:

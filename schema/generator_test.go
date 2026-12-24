@@ -1443,6 +1443,54 @@ func TestIsManagedFunction(t *testing.T) {
 
 	// Default schema but no rule matches → not managed.
 	assert.False(t, isManagedFunction(config, "public", "public", "other_fn"))
+
+	// target_schema moves the scope to the schemas it names, so current_schema()
+	// no longer decides which functions the rules reach.
+	scoped := config
+	scoped.TargetSchema = []string{"s2"}
+	assert.True(t, isManagedFunction(scoped, "public", "s2", "app_touch"))
+	assert.False(t, isManagedFunction(scoped, "public", "public", "app_touch"))
+
+	// An unqualified function belongs to the default schema, which target_schema
+	// does not name here -- and does name in the second case.
+	assert.False(t, isManagedFunction(scoped, "public", "", "app_touch"))
+	assert.True(t, isManagedFunction(scoped, "s2", "", "app_touch"))
+
+	// Every schema target_schema names is reached; others are not.
+	multi := config
+	multi.TargetSchema = []string{"s2", "s3"}
+	assert.True(t, isManagedFunction(multi, "public", "s3", "app_touch"))
+	assert.False(t, isManagedFunction(multi, "public", "s4", "app_touch"))
+
+	// A rule still has to match the name inside target_schema.
+	assert.False(t, isManagedFunction(scoped, "public", "s2", "other_fn"))
+}
+
+func TestIsManagedSequence(t *testing.T) {
+	config := database.GeneratorConfig{ManageSequences: &[]database.ManageObjectRule{{Target: "app_.*"}}}
+
+	// Without target_schema the rules reach the default schema only.
+	assert.True(t, isManagedSequence(config, "public", "", "app_order_seq"))
+	assert.True(t, isManagedSequence(config, "public", "public", "app_order_seq"))
+	assert.False(t, isManagedSequence(config, "public", "s2", "app_order_seq"))
+	assert.False(t, isManagedSequence(config, "public", "public", "other_seq"))
+
+	// target_schema moves the scope the same way it does for manage.function: the
+	// schemas it names are reached, and the default schema is not unless it is named.
+	scoped := config
+	scoped.TargetSchema = []string{"s2"}
+	assert.True(t, isManagedSequence(scoped, "public", "s2", "app_order_seq"))
+	assert.False(t, isManagedSequence(scoped, "public", "public", "app_order_seq"))
+	assert.False(t, isManagedSequence(scoped, "public", "", "app_order_seq"))
+	assert.True(t, isManagedSequence(scoped, "s2", "", "app_order_seq"))
+	assert.False(t, isManagedSequence(scoped, "public", "s2", "other_seq"))
+
+	// The two share one scope rule, so they cannot drift apart.
+	both := scoped
+	both.ManageFunctions = &[]database.ManageObjectRule{{Target: "app_.*"}}
+	for _, schema := range []string{"", "public", "s2", "s3"} {
+		assert.Equal(t, isManagedFunction(both, "public", schema, "app_x"), isManagedSequence(both, "public", schema, "app_x"), "schema %q", schema)
+	}
 }
 
 func TestInsertOrReplaceIntoCreateFunction(t *testing.T) {
@@ -1852,6 +1900,15 @@ func TestFilterObjectsOwnerIdentity(t *testing.T) {
 			assert.Empty(t, FilterObjects(ddls, test.config, GeneratorModePostgres, "public"))
 		})
 	}
+}
+
+func TestFilterObjectsStatisticsTargetFollowsCaseFoldedTable(t *testing.T) {
+	sql := `CREATE TABLE "Users" (id bigint, name text); ALTER TABLE users ALTER COLUMN name SET STATISTICS 1000;`
+	config := database.GeneratorConfig{LegacyIgnoreQuotes: true, SkipTables: []string{`public\.Users`}}
+
+	ddls, err := ParseDDLs(GeneratorModePostgres, database.NewParser(parser.ParserModePostgres), sql, "public")
+	assert.NoError(t, err)
+	assert.Empty(t, FilterObjects(ddls, config, GeneratorModePostgres, "public"))
 }
 
 func TestFilterPrivilegesMergesGranteesOnce(t *testing.T) {

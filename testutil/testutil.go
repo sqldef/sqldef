@@ -40,6 +40,7 @@ type TestCase struct {
 	Offline            bool     `yaml:"offline"`
 	Config             struct { // Optional config settings for the test
 		CreateIndexConcurrently bool `yaml:"create_index_concurrently"`
+		ClusteredPrimaryKey     bool `yaml:"clustered_primary_key"`
 		DisableDdlTransaction   bool `yaml:"disable_ddl_transaction"`
 		BulkAlter               bool `yaml:"bulk_alter"`
 	} `yaml:"config"`
@@ -47,6 +48,7 @@ type TestCase struct {
 		Extension *[]database.ManageObjectRule `yaml:"extension"`
 		Function  *[]database.ManageObjectRule `yaml:"function"`
 		Privilege *[]database.ManageObjectRule `yaml:"privilege"`
+		Sequence  *[]database.ManageObjectRule `yaml:"sequence"`
 		Owner     any                          `yaml:"owner"` // parsed into ManageOwner by ReadTests
 	} `yaml:"manage"`
 	ManageOwner *database.ManageOwnerConfig `yaml:"-"`
@@ -223,9 +225,11 @@ func RunTest(t *testing.T, db database.Database, test TestCase, mode schema.Gene
 		ManageExtensions:        test.Manage.Extension,
 		ManageFunctions:         test.Manage.Function,
 		ManagePrivileges:        test.Manage.Privilege,
+		ManageSequences:         test.Manage.Sequence,
 		ManageOwner:             test.ManageOwner,
 		EnableDrop:              *test.EnableDrop,
 		CreateIndexConcurrently: test.Config.CreateIndexConcurrently,
+		ClusteredPrimaryKey:     test.Config.ClusteredPrimaryKey,
 		DisableDdlTransaction:   test.Config.DisableDdlTransaction,
 		BulkAlter:               test.Config.BulkAlter,
 		LegacyIgnoreQuotes:      legacyIgnoreQuotes,

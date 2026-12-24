@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"log/slog"
@@ -64,6 +65,7 @@ type GeneratorConfig struct {
 	ManagedRoles            []string // Roles whose privileges are managed by sqldef (empty means no privileges are managed)
 	EnableDrop              bool     // Whether to enable DROP/REVOKE operations
 	CreateIndexConcurrently bool     // Whether to add CONCURRENTLY to CREATE INDEX statements
+	ClusteredPrimaryKey     bool     // Whether primary keys are clustered and implicitly include every other column (Aurora DSQL)
 	DisableDdlTransaction   bool     // Do not use a transaction for DDL statements
 	BulkAlter               bool     // Bundle multiple ALTER TABLE actions on the same table into a single statement (MySQL only)
 	LegacyIgnoreQuotes      bool     // true = ignore quotes (legacy), false = preserve quotes
@@ -72,6 +74,7 @@ type GeneratorConfig struct {
 	ManageExtensions *[]ManageObjectRule
 	ManagePrivileges *[]ManageObjectRule // manage.privilege rules: which grantees' privileges are managed and whether REVOKE is allowed
 	ManageFunctions  *[]ManageObjectRule // manage.function rules: which functions are managed and whether DROP is allowed
+	ManageSequences  *[]ManageObjectRule // manage.sequence rules: which sequences are managed
 	ManageOwner      *ManageOwnerConfig  // manage.owner: whose ownership is managed; nil when omitted
 
 	// MySQL-specific: value of lower_case_table_names server variable.
@@ -271,11 +274,21 @@ type Database interface {
 	GetTransactionQueries() TransactionQueries
 	GetConfig() Config
 
-	// SessionSetupQueries returns the statements to run on the connection that applies the
-	// DDLs, before the first of them. They configure the session, so they must not be run on
-	// a connection the pool may hand to someone else.
-	SessionSetupQueries() []string
+	// SetupSession configures the connection that applies the DDLs, before the first of them.
+	// It changes session state, so it must not be run on a connection the pool may hand to
+	// someone else.
+	SetupSession(ctx context.Context, conn *sql.Conn) error
 }
+
+// DDLBatcher is a Database that can run several statements in one round trip.
+type DDLBatcher interface {
+	// ExecDDLs runs ddls in order in transaction until one fails. It returns how many succeeded,
+	// and the error of the one that failed as running it on its own would give it, or
+	// ErrDDLsNotRun when the server ran none of them and they have to run one at a time.
+	ExecDDLs(transaction *sql.Tx, ddls []string) (int, error)
+}
+
+var ErrDDLsNotRun = errors.New("the server ran none of the statements")
 
 func isDryRun(d Database) bool {
 	_, isDryRun := d.(*DryRunDatabase)
@@ -307,7 +320,7 @@ func RunDDLs(d Database, ddls []string, beforeApply string, ddlSuffix string, lo
 		logger.Println("-- Apply --")
 	}
 
-	// Every statement runs on one connection: a session setting made by SessionSetupQueries or
+	// Every statement runs on one connection: a session setting made by SetupSession or
 	// by beforeApply has to still be in effect when a later statement runs, and the pool would
 	// otherwise hand out a connection that never saw it.
 	conn, err := d.DB().Conn(context.Background())
@@ -318,10 +331,8 @@ func RunDDLs(d Database, ddls []string, beforeApply string, ddlSuffix string, lo
 
 	runner := ddlRunner{conn: conn, txQueries: d.GetTransactionQueries(), ddlSuffix: ddlSuffix, logger: logger}
 
-	for _, query := range d.SessionSetupQueries() {
-		if _, err := conn.ExecContext(context.Background(), query); err != nil {
-			return err
-		}
+	if err := d.SetupSession(context.Background(), conn); err != nil {
+		return err
 	}
 
 	if len(beforeApply) > 0 {
@@ -340,7 +351,11 @@ func RunDDLs(d Database, ddls []string, beforeApply string, ddlSuffix string, lo
 	// that cannot run inside a transaction, such as CREATE INDEX CONCURRENTLY, therefore end
 	// the transaction that precedes them rather than being deferred to the end.
 	inTransaction := !d.GetConfig().DisableDdlTransaction
-	for _, ddl := range ddls {
+	batcher, _ := d.(DDLBatcher)
+	// The statements before this index run one at a time, as the server ran none of them in a batch
+	sequentialUntil := 0
+	for i := 0; i < len(ddls); i++ {
+		ddl := ddls[i]
 		// A statement the generator commented out is only printed, so it must not decide
 		// whether the transaction around it stays open.
 		if isCommentedOut(ddl) {
@@ -351,6 +366,21 @@ func RunDDLs(d Database, ddls []string, beforeApply string, ddlSuffix string, lo
 		if inTransaction && TransactionSupported(ddl) {
 			if err := runner.begin(); err != nil {
 				return err
+			}
+			if batcher != nil && i >= sequentialUntil {
+				end := i + 1
+				for end < len(ddls) && (isCommentedOut(ddls[end]) || TransactionSupported(ddls[end])) {
+					end++
+				}
+				err := runner.execBatch(batcher, ddls[i:end])
+				if !errors.Is(err, ErrDDLsNotRun) {
+					if err != nil {
+						return err
+					}
+					i = end - 1
+					continue
+				}
+				sequentialUntil = end
 			}
 		} else if err := runner.commit(); err != nil {
 			return err
@@ -406,6 +436,38 @@ func (r *ddlRunner) rollback() {
 	_ = r.transaction.Rollback()
 	r.transaction = nil
 	r.logger.Printf("%s;\n", r.txQueries.Rollback)
+}
+
+// execBatch runs the statements in the open transaction in one round trip. It prints what exec
+// would have printed for them, but only after they have run: up to the one that failed, if any.
+func (r *ddlRunner) execBatch(batcher DDLBatcher, ddls []string) error {
+	var statements []string
+	for _, ddl := range ddls {
+		if !isCommentedOut(ddl) {
+			statements = append(statements, ddl)
+		}
+	}
+	succeeded, err := batcher.ExecDDLs(r.transaction, statements)
+	if errors.Is(err, ErrDDLsNotRun) {
+		return err
+	}
+
+	printed := 0
+	for _, ddl := range ddls {
+		if err != nil && printed > succeeded {
+			break
+		}
+		r.logger.Printf("%s;\n", ddl)
+		if !isCommentedOut(ddl) {
+			r.logger.Print(r.ddlSuffix)
+			printed++
+		}
+	}
+	if err != nil {
+		r.rollback()
+		return err
+	}
+	return nil
 }
 
 func (r *ddlRunner) exec(ddl string) error {
@@ -495,6 +557,9 @@ func MergeGeneratorConfig(base, override GeneratorConfig) GeneratorConfig {
 	if override.ManageFunctions != nil {
 		result.ManageFunctions = override.ManageFunctions
 	}
+	if override.ManageSequences != nil {
+		result.ManageSequences = override.ManageSequences
+	}
 	if override.ManagePrivileges != nil {
 		result.ManagePrivileges = override.ManagePrivileges
 	}
@@ -506,6 +571,9 @@ func MergeGeneratorConfig(base, override GeneratorConfig) GeneratorConfig {
 	}
 	if override.CreateIndexConcurrently {
 		result.CreateIndexConcurrently = override.CreateIndexConcurrently
+	}
+	if override.ClusteredPrimaryKey {
+		result.ClusteredPrimaryKey = override.ClusteredPrimaryKey
 	}
 	if override.DisableDdlTransaction {
 		result.DisableDdlTransaction = override.DisableDdlTransaction
@@ -531,6 +599,7 @@ func parseGeneratorConfigFromBytes(buf []byte, defaults GeneratorConfig) Generat
 		ManagedRoles            []string                   `yaml:"managed_roles"`
 		EnableDrop              bool                       `yaml:"enable_drop"`
 		CreateIndexConcurrently bool                       `yaml:"create_index_concurrently"`
+		ClusteredPrimaryKey     bool                       `yaml:"clustered_primary_key"`
 		DisableDdlTransaction   bool                       `yaml:"disable_ddl_transaction"`
 		BulkAlter               bool                       `yaml:"bulk_alter"`
 		LegacyIgnoreQuotes      *bool                      `yaml:"legacy_ignore_quotes"`
@@ -546,6 +615,7 @@ func parseGeneratorConfigFromBytes(buf []byte, defaults GeneratorConfig) Generat
 	manageExtensions := parseManageRules(config.Manage, "extension")
 	manageFunctions := parseManageRules(config.Manage, "function")
 	managePrivileges := parseManageRules(config.Manage, "privilege")
+	manageSequences := parseManageRules(config.Manage, "sequence")
 
 	var manageOwner *ManageOwnerConfig
 	if raw, ok := config.Manage["owner"]; ok {
@@ -605,11 +675,13 @@ func parseGeneratorConfigFromBytes(buf []byte, defaults GeneratorConfig) Generat
 		ManagedRoles:            config.ManagedRoles,
 		EnableDrop:              config.EnableDrop,
 		CreateIndexConcurrently: config.CreateIndexConcurrently,
+		ClusteredPrimaryKey:     config.ClusteredPrimaryKey,
 		DisableDdlTransaction:   config.DisableDdlTransaction,
 		BulkAlter:               config.BulkAlter,
 		LegacyIgnoreQuotes:      legacyIgnoreQuotes,
 		ManageExtensions:        manageExtensions,
 		ManageFunctions:         manageFunctions,
+		ManageSequences:         manageSequences,
 		ManagePrivileges:        managePrivileges,
 		ManageOwner:             manageOwner,
 	}
@@ -639,6 +711,7 @@ var manageImplementedKeys = map[string]bool{
 	"function":  true,
 	"owner":     true,
 	"privilege": true,
+	"sequence":  true,
 }
 
 func parseManageRules(manage map[string]yaml.RawMessage, want string) *[]ManageObjectRule {
@@ -653,7 +726,7 @@ func parseManageRules(manage map[string]yaml.RawMessage, want string) *[]ManageO
 				log.Fatalf("manage.%s is not a recognized manage: key (typo?)", key)
 			}
 			if !manageImplementedKeys[key] && want == "extension" { // warn once, not per implemented key
-				slog.Warn("manage key is not yet supported and will be ignored; only manage.extension, manage.function, manage.owner and manage.privilege are currently implemented", "key", key)
+				slog.Warn("manage key is not yet supported and will be ignored; only manage.extension, manage.function, manage.owner, manage.privilege and manage.sequence are currently implemented", "key", key)
 			}
 			continue
 		}
@@ -666,6 +739,9 @@ func parseManageRules(manage map[string]yaml.RawMessage, want string) *[]ManageO
 			}
 		}
 		for _, rule := range rules {
+			if want == "sequence" && rule.Drop {
+				log.Fatal("manage.sequence does not support drop: psqldef never drops a sequence")
+			}
 			if rule.Target == "" {
 				continue
 			}

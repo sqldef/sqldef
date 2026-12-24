@@ -128,3 +128,43 @@ PartitionOfDropPartition:
     CREATE TABLE logs_2024_02 PARTITION OF logs
       FOR VALUES FROM ('2024-02-01') TO ('2024-03-01');
 
+SetColumnStatisticsTargetOnPartitionedTable:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE logs (
+      id bigint NOT NULL,
+      message text
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+  desired: |
+    CREATE TABLE logs (
+      id bigint NOT NULL,
+      message text
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    ALTER TABLE logs ALTER COLUMN message SET STATISTICS 1000;
+  up: |
+    ALTER TABLE ONLY public.logs ALTER COLUMN message SET STATISTICS 1000;
+  down: |
+    ALTER TABLE ONLY public.logs ALTER COLUMN message SET STATISTICS -1;
+
+SetColumnStatisticsTargetOnPartition:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE logs (
+      id bigint NOT NULL,
+      message text
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+  desired: |
+    CREATE TABLE logs (
+      id bigint NOT NULL,
+      message text
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    ALTER TABLE logs_1 ALTER COLUMN message SET STATISTICS 1000;
+  error: "ALTER TABLE ... ALTER COLUMN ... SET STATISTICS is not supported for a partition: ALTER TABLE logs_1 ALTER COLUMN message SET STATISTICS 1000"

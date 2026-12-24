@@ -143,10 +143,10 @@ For TiDB testing:
 MYSQL_FLAVOR=tidb MYSQL_PORT=4000 go test ./cmd/mysqldef
 ```
 
-If you encounter `tls: handshake failure` errors with MySQL 5.7, enable RSA key exchange:
+For MySQL 5.7, disable TLS. It offers only key exchanges that Go no longer supports, so a TLS connection fails with `tls: handshake failure`:
 
 ```sh
-GODEBUG=tlsrsakex=1 go test ./cmd/mysqldef
+MYSQL_SSL_MODE=DISABLED go test ./cmd/mysqldef
 ```
 
 The tests for mssqldef are flaky due to SQL Server instance issues. In that case, restart it with `docker compose down mssql && docker compose up -d --wait mssql`, then run the tests again.

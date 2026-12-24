@@ -161,10 +161,19 @@ type SetRowLevelSecurity struct {
 // SetTableOwner represents PostgreSQL ALTER TABLE ... OWNER TO (tables and,
 // via the same syntax, views/materialized views).
 type SetTableOwner struct {
+	sequence  bool // ALTER SEQUENCE ... OWNER TO, with the sequence in tableName
 	ifExists  bool
 	statement string
 	tableName QualifiedName
 	owner     string
+}
+
+// SetColumnStatistics represents PostgreSQL ALTER TABLE ... ALTER COLUMN ... SET STATISTICS
+type SetColumnStatistics struct {
+	statement string
+	tableName QualifiedName
+	column    Ident
+	target    *int // nil: the system default
 }
 
 type GrantPrivilege struct {
@@ -206,20 +215,21 @@ type PartitionBound struct {
 }
 
 type Table struct {
-	name        QualifiedName
-	columns     map[string]*Column
-	indexes     []Index
-	checks      []CheckDefinition
-	foreignKeys []ForeignKey
-	exclusions  []Exclusion
-	policies    []Policy
-	privileges  []TablePrivilege
-	options     map[string]string
-	renamedFrom Ident           // Previous table name if renamed via @renamed annotation
-	partition   *TablePartition // Partition definition (MySQL/MariaDB)
-	rlsEnabled  bool            // PostgreSQL ROW LEVEL SECURITY enabled
-	rlsForced   bool            // PostgreSQL ROW LEVEL SECURITY forced
-	owner       string          // PostgreSQL owner role ("" = not tracked/declared)
+	name          QualifiedName
+	columns       map[string]*Column
+	indexes       []Index
+	checks        []CheckDefinition
+	foreignKeys   []ForeignKey
+	exclusions    []Exclusion
+	policies      []Policy
+	privileges    []TablePrivilege
+	options       map[string]string
+	renamedFrom   Ident             // Previous table name if renamed via @renamed annotation
+	partition     *TablePartition   // Partition definition (MySQL/MariaDB)
+	rlsEnabled    bool              // PostgreSQL ROW LEVEL SECURITY enabled
+	rlsForced     bool              // PostgreSQL ROW LEVEL SECURITY forced
+	owner         string            // PostgreSQL owner role ("" = not tracked/declared)
+	storageParams map[string]string // PostgreSQL storage parameters, keyed and valued as in pg_class.reloptions
 }
 
 // TablePartition represents partition information for a table
@@ -271,8 +281,24 @@ type Column struct {
 	sequence                   *Sequence
 	generated                  *Generated
 	renamedFrom                Ident // Previous column name if renamed via @renamed annotation
+	statisticsTarget           *int  // for Postgres SET STATISTICS; nil is the system default
 	// TODO: keyopt
 	// XXX: zerofill?
+}
+
+const (
+	// defaultStatisticsTarget is how SET STATISTICS spells the system default.
+	defaultStatisticsTarget = -1
+	// maxStatisticsTarget is the largest statistics target PostgreSQL keeps.
+	maxStatisticsTarget = 10000
+)
+
+// statisticsTargetValue returns the statistics target of the column as SET STATISTICS takes it.
+func (c *Column) statisticsTargetValue() int {
+	if c.statisticsTarget == nil {
+		return defaultStatisticsTarget
+	}
+	return *c.statisticsTarget
 }
 
 type Index struct {
@@ -418,10 +444,10 @@ type View struct {
 	owner        string // PostgreSQL owner role ("" = not tracked/declared)
 }
 
-// TriggerEvent represents a single trigger event (INSERT, UPDATE, DELETE, or UPDATE OF columns)
+// TriggerEvent represents a single trigger event (INSERT, UPDATE, DELETE, TRUNCATE, or UPDATE OF columns)
 type TriggerEvent struct {
-	eventType string  // "INSERT", "UPDATE", "DELETE"
-	columns   []Ident // For UPDATE OF col1, col2 - nil for INSERT/DELETE/plain UPDATE
+	eventType string  // "INSERT", "UPDATE", "DELETE", "TRUNCATE"
+	columns   []Ident // For UPDATE OF col1, col2 - nil for INSERT/DELETE/TRUNCATE/plain UPDATE
 }
 
 type Trigger struct {
@@ -513,17 +539,30 @@ type Identity struct {
 	notForReplication bool
 }
 
+// CreateSequence is a sequence declared in its own right with CREATE SEQUENCE. The
+// options of an identity column are a Sequence instead, which has no name of its own.
+type CreateSequence struct {
+	name      QualifiedName
+	statement string
+	// ifNotExists records whether the declaration said IF NOT EXISTS. It does not affect
+	// the diff -- an existing sequence is found through name either way -- but it is part
+	// of the statement that gets replayed when the sequence is missing.
+	ifNotExists bool
+	options     *Sequence
+	owner       string
+}
+
 type Sequence struct {
 	Name        string
 	IfNotExists bool
 	Type        string
-	IncrementBy *int
-	MinValue    *int
+	IncrementBy *int64
+	MinValue    *int64
 	NoMinValue  bool
-	MaxValue    *int
+	MaxValue    *int64
 	NoMaxValue  bool
-	StartWith   *int
-	Cache       *int
+	StartWith   *int64
+	Cache       *int64
 	Cycle       bool
 	NoCycle     bool
 	OwnedBy     string
@@ -611,6 +650,10 @@ func (c *CreateTable) Statement() string {
 	return c.statement
 }
 
+func (c *CreateSequence) Statement() string {
+	return c.statement
+}
+
 func (c *CreateIndex) Statement() string {
 	return c.statement
 }
@@ -640,6 +683,10 @@ func (s *SetTableOwner) Statement() string {
 }
 
 func (s *SetRowLevelSecurity) Statement() string {
+	return s.statement
+}
+
+func (s *SetColumnStatistics) Statement() string {
 	return s.statement
 }
 
