@@ -377,6 +377,33 @@ CREATE UNIQUE INDEX i ON t USING btree (a)
 	assert.Equal(t, ddls[0].IndexSpec.Options, ddls[1].IndexSpec.Options)
 }
 
+func TestConstraintIndexOptionsMatchAcrossParsers(t *testing.T) {
+	ddls := parseDDLWithEachParser(t, `
+CREATE TABLE t (
+  a int NOT NULL,
+  b int,
+  CONSTRAINT t_pkey PRIMARY KEY (a) WITH (fillfactor = 90),
+  CONSTRAINT t_b_key UNIQUE (b) WITH (deduplicate_items = off)
+);
+`)
+	for _, ddl := range ddls {
+		require.Len(t, ddl.TableSpec.Indexes, 2)
+		assert.NotEmpty(t, ddl.TableSpec.Indexes[0].Options)
+		assert.NotEmpty(t, ddl.TableSpec.Indexes[1].Options)
+	}
+	assert.Equal(t, ddls[0].TableSpec.Indexes[0].Options, ddls[1].TableSpec.Indexes[0].Options)
+	assert.Equal(t, ddls[0].TableSpec.Indexes[1].Options, ddls[1].TableSpec.Indexes[1].Options)
+
+	ddls = parseDDLWithEachParser(t, `
+ALTER TABLE t ADD CONSTRAINT t_b_key UNIQUE (b) WITH (fillfactor = 70, deduplicate_items = off) DEFERRABLE INITIALLY DEFERRED;
+`)
+	for _, ddl := range ddls {
+		assert.Len(t, ddl.IndexSpec.Options, 2)
+		assert.Equal(t, &parser.ConstraintOptions{Deferrable: true, InitiallyDeferred: true}, ddl.IndexSpec.ConstraintOptions)
+	}
+	assert.Equal(t, ddls[0].IndexSpec.Options, ddls[1].IndexSpec.Options)
+}
+
 func TestRangeSubselectWithPgquery(t *testing.T) {
 	t.Setenv("PSQLDEF_PARSER", "pgquery")
 	postgresParser := NewParserWithMode(PsqldefParserModePgquery)

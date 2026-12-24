@@ -677,7 +677,7 @@ func canonicalStorageParamInteger(s string) string {
 %type <indexPartition> index_partition_opt
 %type <indexOptions> index_option_opt
 %type <indexOption> index_option
-%type <indexOptions> index_option_list mssql_index_option_list
+%type <indexOptions> index_option_list mssql_index_option_list index_with_opt
 %type <str> policy_as_opt policy_for_opt
 %type <idents> policy_to_opt
 %type <convertType> character_cast_opt
@@ -2396,7 +2396,7 @@ alter_statement:
       IndexCols: $10,
     }
   }
-| ALTER ignore_opt TABLE table_name ADD UNIQUE nulls_not_distinct_opt '(' index_column_list ')' include_columns_opt deferrable_opt initially_deferred_opt
+| ALTER ignore_opt TABLE table_name ADD UNIQUE nulls_not_distinct_opt '(' index_column_list ')' include_columns_opt index_with_opt deferrable_opt initially_deferred_opt
   {
     $$ = &DDL{
       Action: AddIndex,
@@ -2409,15 +2409,16 @@ alter_statement:
         Constraint: true,
         NullsNotDistinct: bool($7),
         Included: $11,
+        Options: $12,
         ConstraintOptions: &ConstraintOptions{
-          Deferrable: $12 != nil && bool(*$12),
-          InitiallyDeferred: $13 != nil && bool(*$13),
+          Deferrable: $13 != nil && bool(*$13),
+          InitiallyDeferred: $14 != nil && bool(*$14),
         },
       },
       IndexCols: $9,
     }
   }
-| ALTER ignore_opt TABLE table_name ADD PRIMARY key_kw '(' index_column_list ')' include_columns_opt
+| ALTER ignore_opt TABLE table_name ADD PRIMARY key_kw '(' index_column_list ')' include_columns_opt index_with_opt
   {
     $$ = &DDL{
       Action: AddPrimaryKey,
@@ -2429,11 +2430,12 @@ alter_statement:
         Unique: true,
         Primary: true,
         Included: $11,
+        Options: $12,
       },
       IndexCols: $9,
     }
   }
-| ALTER ignore_opt TABLE ONLY table_name ADD CONSTRAINT sql_id PRIMARY key_kw '(' index_column_list ')' include_columns_opt
+| ALTER ignore_opt TABLE ONLY table_name ADD CONSTRAINT sql_id PRIMARY key_kw '(' index_column_list ')' include_columns_opt index_with_opt
   {
     $$ = &DDL{
       Action: AddPrimaryKey,
@@ -2445,11 +2447,12 @@ alter_statement:
         Unique: true,
         Primary: true,
         Included: $14,
+        Options: $15,
       },
       IndexCols: $12,
     }
   }
-| ALTER ignore_opt TABLE table_name ADD CONSTRAINT sql_id UNIQUE nulls_not_distinct_opt '(' index_column_list ')' include_columns_opt deferrable_opt initially_deferred_opt
+| ALTER ignore_opt TABLE table_name ADD CONSTRAINT sql_id UNIQUE nulls_not_distinct_opt '(' index_column_list ')' include_columns_opt index_with_opt deferrable_opt initially_deferred_opt
   {
     $$ = &DDL{
       Action: AddIndex,
@@ -2462,15 +2465,16 @@ alter_statement:
         Constraint: true,
         NullsNotDistinct: bool($9),
         Included: $13,
+        Options: $14,
         ConstraintOptions: &ConstraintOptions{
-          Deferrable: $14 != nil && bool(*$14),
-          InitiallyDeferred: $15 != nil && bool(*$15),
+          Deferrable: $15 != nil && bool(*$15),
+          InitiallyDeferred: $16 != nil && bool(*$16),
         },
       },
       IndexCols: $11,
     }
   }
-| ALTER ignore_opt TABLE ONLY table_name ADD CONSTRAINT sql_id UNIQUE nulls_not_distinct_opt '(' index_column_list ')' include_columns_opt deferrable_opt initially_deferred_opt
+| ALTER ignore_opt TABLE ONLY table_name ADD CONSTRAINT sql_id UNIQUE nulls_not_distinct_opt '(' index_column_list ')' include_columns_opt index_with_opt deferrable_opt initially_deferred_opt
   {
     $$ = &DDL{
       Action: AddIndex,
@@ -2483,9 +2487,10 @@ alter_statement:
         Constraint: true,
         NullsNotDistinct: bool($10),
         Included: $14,
+        Options: $15,
         ConstraintOptions: &ConstraintOptions{
-          Deferrable: $15 != nil && bool(*$15),
-          InitiallyDeferred: $16 != nil && bool(*$16),
+          Deferrable: $16 != nil && bool(*$16),
+          InitiallyDeferred: $17 != nil && bool(*$17),
         },
       },
       IndexCols: $12,
@@ -7422,6 +7427,15 @@ where_expression_opt:
 | WHERE expression
   {
     $$ = $2
+  }
+
+index_with_opt:
+  {
+    $$ = nil
+  }
+| WITH '(' mssql_index_option_list ')'
+  {
+    $$ = $3
   }
 
 include_columns_opt:
