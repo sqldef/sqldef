@@ -480,6 +480,24 @@ TableHint:
     select MAX(id) from Inserted with(tablock)
     select MAX(id) from Inserted with(readuncommitted)
     select MAX(id) from Inserted with(updlock);
+
+UnquotedTypeNameColumns:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE measurements (
+      id bigint NOT NULL,
+      value int NOT NULL,
+      text varchar(100),
+      date date NOT NULL,
+      time time,
+      datetime datetime,
+      timestamp datetime2,
+      year int,
+      CONSTRAINT pk_measurements PRIMARY KEY (id, date)
+    );
+    CREATE INDEX measurements_value ON measurements (value, year);
+    CREATE VIEW recent_measurements AS SELECT value, year, CONVERT(date, datetime) AS day FROM measurements WHERE timestamp IS NOT NULL;
+
 WhileLoopFetchIntoMulti:
   current: |
     CREATE TABLE users (

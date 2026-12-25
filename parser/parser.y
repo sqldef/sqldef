@@ -337,7 +337,11 @@ func canonicalStorageParamInteger(s string) string {
 %left <str> ON USING
 %token <empty> '(' ',' ')'
 %token <ident> ID
-%token <str> HEX STRING UNICODE_STRING INTEGRAL FLOAT HEXNUM VALUE_ARG LIST_ARG COMMENT COMMENT_KEYWORD BIT_LITERAL
+// LOWER_THAN_STRING makes DATE, TIME, TIMESTAMP and JSON followed by a string a typed literal,
+// as in DATE '2026-01-01', and not a column name.
+%nonassoc LOWER_THAN_STRING
+%nonassoc <str> STRING
+%token <str> HEX UNICODE_STRING INTEGRAL FLOAT HEXNUM VALUE_ARG LIST_ARG COMMENT COMMENT_KEYWORD BIT_LITERAL
 %token <str> NULL TRUE FALSE COLUMNS_UPDATED
 %token <str> OFF
 %token <str> MAX
@@ -509,7 +513,7 @@ func canonicalStorageParamInteger(s string) string {
 %token <str> CURRENT_TIME LOCALTIME LOCALTIMESTAMP
 %token <str> UTC_DATE UTC_TIME UTC_TIMESTAMP
 %token <str> REPLACE
-%token <str> CONVERT CAST TRY_CAST
+%token <str> CONVERT MSSQL_CONVERT CAST TRY_CAST
 %token <str> SUBSTR SUBSTRING EXTRACT TRIM
 %token <str> GROUP_CONCAT SEPARATOR WITHIN
 %token <str> INHERIT
@@ -626,7 +630,7 @@ func canonicalStorageParamInteger(s string) string {
 %type <str> ignore_opt default_opt
 %type <empty> if_not_exists_opt
 %type <expr> when_expression_opt
-%type <str> reserved_keyword non_reserved_keyword col_name_keyword type_func_name_keyword key_kw
+%type <str> reserved_keyword non_reserved_keyword col_name_keyword unreserved_col_name type_func_name_keyword key_kw
 %type <str> trim_direction
 %type <ident> sql_id reserved_sql_id extension_name, col_alias col_label as_ci_opt
 %type <boolVal> unique_opt
@@ -3355,7 +3359,7 @@ module_arguments:
 | float_type_keyword module_arguments
 | decimal_type_keyword module_arguments
 | money_type_keyword module_arguments
-| TEXT module_arguments
+| unreserved_col_name module_arguments
 | BLOB module_arguments
 | TINYBLOB module_arguments
 | MEDIUMBLOB module_arguments
@@ -4220,11 +4224,7 @@ column_definition:
   {
     $$ = &ColumnDefinition{Name: NewIdent($1, false), Type: $2}
   }
-| PG_KEY column_definition_type
-  {
-    $$ = &ColumnDefinition{Name: NewIdent($1, false), Type: $2}
-  }
-| PG_COMMENT column_definition_type
+| unreserved_col_name column_definition_type
   {
     $$ = &ColumnDefinition{Name: NewIdent($1, false), Type: $2}
   }
@@ -6924,10 +6924,6 @@ col_label:
   {
     $$ = NewIdent($1, false)
   }
-| TEXT
-  {
-    $$ = NewIdent($1, false)
-  }
 | INTERVAL
   {
     $$ = NewIdent($1, false)
@@ -7951,11 +7947,11 @@ function_call_keyword:
     $$ = &ConvertExpr{Expr: $3, Type: $5}
   }
 // for MSSQL
-| CONVERT '(' convert_type ',' expression ')'
+| MSSQL_CONVERT '(' convert_type ',' expression ')'
   {
     $$ = &ConvertExpr{Action: Type1stStr, Type: $3, Expr: $5}
   }
-| CONVERT '(' convert_type ',' expression ',' value_expression ')'
+| MSSQL_CONVERT '(' convert_type ',' expression ',' value_expression ')'
   {
     $$ = &ConvertExpr{Action: Type1stStr, Type: $3, Expr: $5, Style: $7}
    }
@@ -8634,17 +8630,13 @@ column_name:
   {
     $$ = &ColName{Name: NewIdent($1, false)}
   }
-| VALUE
+| unreserved_col_name
   {
-    $$ = &ColName{Name: NewIdent("VALUE", false)}
-  }
-| PG_COMMENT
-  {
-    $$ = &ColName{Name: NewIdent($1, false)}
-  }
-| PG_KEY
-  {
-    $$ = &ColName{Name: NewIdent($1, false)}
+    name := $1
+    if name == "value" && yylex.(*Tokenizer).mode == ParserModePostgres {
+      name = "VALUE" // as in the CHECK constraint of a domain
+    }
+    $$ = &ColName{Name: NewIdent(name, false)}
   }
 | table_id '.' reserved_sql_id
   {
@@ -8928,6 +8920,10 @@ ins_column:
   {
     $$ = NewIdent($1, false)
   }
+| unreserved_col_name
+  {
+    $$ = NewIdent($1, false)
+  }
 
 on_dup_opt:
   {
@@ -9097,19 +9093,7 @@ reserved_sql_id:
   {
     $$ = NewIdent($1, false)
   }
-| VALUE
-  {
-    $$ = NewIdent($1, false)
-  }
-| PG_COMMENT
-  {
-    $$ = NewIdent($1, false)
-  }
-| PG_KEY
-  {
-    $$ = NewIdent($1, false)
-  }
-| TEXT
+| unreserved_col_name
   {
     $$ = NewIdent($1, false)
   }
@@ -9297,6 +9281,7 @@ reserved_keyword:
 | COLLATE
 | COLUMNS_UPDATED
 | CONVERT
+| MSSQL_CONVERT
 | CREATE
 | CROSS
 | CURRENT_DATE
@@ -9508,9 +9493,9 @@ non_reserved_keyword:
 | LANGUAGE
 | UUID
 
-// key_kw matches both KEY (default) and PG_KEY (PostgreSQL mode), so contexts
+// key_kw matches both KEY (default) and PG_KEY (PostgreSQL and SQLite3 mode), so contexts
 // like PRIMARY KEY / FOREIGN KEY / VECTOR KEY work in both dialects while
-// PostgreSQL is free to lex bare `key` as a column name.
+// PostgreSQL and SQLite3 are free to lex bare `key` as a column name.
 key_kw:
   KEY
   {
@@ -9525,13 +9510,22 @@ key_kw:
 // PostgreSQL allows these as unquoted identifiers in certain contexts.
 // https://www.postgresql.org/docs/current/sql-keywords-appendix.html
 col_name_keyword:
-  DATE
-| KEY
+  KEY
+| unreserved_col_name
+
+// unreserved_col_name: keywords that no supported database reserves (KEY and COMMENT are PG_KEY and
+// PG_COMMENT only where that holds), so they are accepted as column names in every position.
+unreserved_col_name:
+  DATE %prec LOWER_THAN_STRING
+| DATETIME
+| JSON %prec LOWER_THAN_STRING
 | PG_KEY
 | PG_COMMENT
-| TIME
-| TIMESTAMP
+| TEXT
+| TIME %prec LOWER_THAN_STRING
+| TIMESTAMP %prec LOWER_THAN_STRING
 | VALUE
+| YEAR
 
 // type_func_name_keyword: keywords that are type or function names.
 // These can be used as identifiers in contexts like CREATE EXTENSION.
@@ -9546,7 +9540,6 @@ type_func_name_keyword:
 | BPCHAR
 | CHAR
 | CHARACTER
-| DATETIME
 | DATETIME2
 | DATETIMEOFFSET
 | DATERANGE
@@ -9559,7 +9552,6 @@ type_func_name_keyword:
 | INT4RANGE
 | INT8RANGE
 | INTEGER
-| JSON
 | JSONB
 | LONGBLOB
 | MEDIUMBLOB
@@ -9585,4 +9577,3 @@ type_func_name_keyword:
 | VARCHAR
 | VARYING
 | VECTOR
-| YEAR

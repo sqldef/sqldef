@@ -1019,21 +1019,27 @@ func (tkn *Tokenizer) scanIdentifier(firstChar rune, isDbSystemVariable bool) (i
 			}
 		}
 
-		// PostgreSQL treats KEY as a non-reserved keyword usable as an unquoted
-		// column name. Surface a distinct PG_KEY token so the grammar can accept
-		// `key text NOT NULL` without colliding with MySQL's inline `KEY idx_name (col)`.
-		if keywordID == KEY && tkn.mode == ParserModePostgres {
+		// PostgreSQL and SQLite3 accept KEY as an unquoted column name. Surface a
+		// distinct PG_KEY token so the grammar can accept `key text NOT NULL`
+		// without colliding with MySQL's inline `KEY idx_name (col)`.
+		if keywordID == KEY && (tkn.mode == ParserModePostgres || tkn.mode == ParserModeSQLite3) {
 			return PG_KEY, loweredStr
 		}
 
-		// PostgreSQL treats `comment` as a non-reserved keyword usable as an
-		// unquoted column name. Surface a distinct PG_COMMENT token so the
-		// grammar can accept it as an identifier — except when followed by ON,
-		// which starts a `COMMENT ON ...` statement that needs COMMENT_KEYWORD.
-		if keywordID == COMMENT_KEYWORD && tkn.mode == ParserModePostgres && !tkn.peeking {
+		// PostgreSQL and SQLite3 accept `comment` as an unquoted column name.
+		// Surface a distinct PG_COMMENT token so the grammar can accept it as an
+		// identifier — except when followed by ON, which starts a `COMMENT ON ...`
+		// statement that needs COMMENT_KEYWORD.
+		if keywordID == COMMENT_KEYWORD && (tkn.mode == ParserModePostgres || tkn.mode == ParserModeSQLite3) && !tkn.peeking {
 			if id1, _ := tkn.peekToken(); id1 != ON {
 				return PG_COMMENT, loweredStr
 			}
+		}
+
+		// CONVERT takes the type first in SQL Server and the expression first in MySQL. A distinct
+		// token keeps the two apart when the first argument is a column named like a type.
+		if keywordID == CONVERT && tkn.mode == ParserModeMssql {
+			return MSSQL_CONVERT, loweredStr
 		}
 
 		// mode() is PostgreSQL's ordered-set aggregate. Lexing it as an identifier lets the grammar
