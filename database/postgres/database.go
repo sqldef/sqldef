@@ -1239,6 +1239,9 @@ type TableDDLComponents struct {
 	PrivilegeDefs      []string
 	StorageParams      string
 	DefaultSchema      string
+
+	// PrimaryKeyStorageParams is the WITH (...) of the primary key's index, as in pg_class.reloptions
+	PrimaryKeyStorageParams string
 }
 
 func (d *PostgresDatabase) exportTableDDL(table string, cache *TableDDLComponentsCache) (string, error) {
@@ -1258,6 +1261,7 @@ func (d *PostgresDatabase) exportTableDDL(table string, cache *TableDDLComponent
 		components.PrimaryKeyName = pkInfo.name
 		components.PrimaryKeyPeriod = pkInfo.period
 		components.PrimaryKeyIncluded = pkInfo.included
+		components.PrimaryKeyStorageParams = pkInfo.storageParams
 	}
 	components.IndexDefs = cache.indexDefs[table]
 	components.ForeignDefs = cache.foreignDefs[table]
@@ -1320,6 +1324,9 @@ func (d *PostgresDatabase) buildExportTableDDL(components TableDDLComponents) st
 		}
 		if len(components.PrimaryKeyIncluded) > 0 {
 			fmt.Fprintf(&queryBuilder, " INCLUDE (%s)", strings.Join(util.TransformSlice(components.PrimaryKeyIncluded, forceQuoteIdentifier), ", "))
+		}
+		if components.PrimaryKeyStorageParams != "" {
+			fmt.Fprintf(&queryBuilder, " WITH (%s)", components.PrimaryKeyStorageParams)
 		}
 	}
 
@@ -1477,9 +1484,10 @@ func normalizePostgresTypeCasts(sql string) string {
 }
 
 type primaryKeyInfo struct {
-	name     string
-	period   bool
-	included []string
+	name          string
+	period        bool
+	included      []string
+	storageParams string
 }
 
 var (
@@ -1937,11 +1945,13 @@ func (d *PostgresDatabase) getPrimaryKeyInfosForTables(tableNames []string) (map
 		   WHERE key.ord > idx.indnkeyatts)`
 	}
 	query := fmt.Sprintf(`
-		SELECT nsp.nspname || '.' || cls.relname AS qualified_table_name, %s, %s
+		SELECT nsp.nspname || '.' || cls.relname AS qualified_table_name, %s, %s,
+		       coalesce(array_to_string(icls.reloptions, ', '), '')
 		FROM pg_constraint con
 		JOIN pg_class cls ON cls.oid = con.conrelid
 		JOIN pg_namespace nsp ON nsp.oid = cls.relnamespace
 		JOIN pg_index idx ON idx.indexrelid = con.conindid
+		JOIN pg_class icls ON icls.oid = con.conindid
 		WHERE nsp.nspname || '.' || cls.relname = ANY($1::text[])
 		AND con.contype = 'p'
 	`, selectCols, includedCols)
@@ -1954,17 +1964,18 @@ func (d *PostgresDatabase) getPrimaryKeyInfosForTables(tableNames []string) (map
 
 	result := make(map[string]primaryKeyInfo, len(tableNames))
 	for rows.Next() {
-		var tableName, keyName string
+		var tableName, keyName, storageParams string
 		var period bool
 		var included []string
-		err = rows.Scan(&tableName, &keyName, &period, pq.Array(&included))
+		err = rows.Scan(&tableName, &keyName, &period, pq.Array(&included), &storageParams)
 		if err != nil {
 			return nil, err
 		}
 		result[tableName] = primaryKeyInfo{
-			name:     keyName,
-			period:   period,
-			included: included,
+			name:          keyName,
+			period:        period,
+			included:      included,
+			storageParams: storageParams,
 		}
 	}
 	return result, nil
@@ -2299,10 +2310,14 @@ func splitInlineChecks(checks []CheckConstraint) (map[string]CheckConstraint, []
 }
 
 func (d *PostgresDatabase) getUniqueConstraintsForTables(tableNames []string) (map[string]map[string]string, error) {
-	const query = `SELECT nsp.nspname || '.' || cls.relname AS qualified_table_name, nsp.nspname, cls.relname, con.conname, pg_get_constraintdef(con.oid)
+	// pg_get_constraintdef leaves out the WITH (...) of the constraint's index, so it is read from
+	// pg_class.reloptions.
+	const query = `SELECT nsp.nspname || '.' || cls.relname AS qualified_table_name, nsp.nspname, cls.relname, con.conname, pg_get_constraintdef(con.oid),
+	       coalesce(array_to_string(icls.reloptions, ', '), '')
 	FROM   pg_constraint con
 	JOIN   pg_namespace nsp ON nsp.oid = con.connamespace
 	JOIN   pg_class cls ON cls.oid = con.conrelid
+	LEFT JOIN pg_class icls ON icls.oid = con.conindid
 	WHERE  con.contype = 'u'
 	AND    nsp.nspname || '.' || cls.relname = ANY($1::text[])`
 
@@ -2314,8 +2329,8 @@ func (d *PostgresDatabase) getUniqueConstraintsForTables(tableNames []string) (m
 
 	result := make(map[string]map[string]string, len(tableNames))
 	for rows.Next() {
-		var tableName, schema, table, constraintName, constraintDef string
-		err = rows.Scan(&tableName, &schema, &table, &constraintName, &constraintDef)
+		var tableName, schema, table, constraintName, constraintDef, storageParams string
+		err = rows.Scan(&tableName, &schema, &table, &constraintName, &constraintDef, &storageParams)
 		if err != nil {
 			return nil, err
 		}
@@ -2324,10 +2339,21 @@ func (d *PostgresDatabase) getUniqueConstraintsForTables(tableNames []string) (m
 		}
 		result[tableName][constraintName] = fmt.Sprintf("ALTER TABLE %s.%s ADD CONSTRAINT %s %s",
 			d.quoteIdentifierIfNeeded(schema), d.quoteIdentifierIfNeeded(table),
-			d.quoteIdentifierIfNeeded(constraintName), constraintDef,
+			d.quoteIdentifierIfNeeded(constraintName), withIndexStorageParams(constraintDef, storageParams),
 		)
 	}
 	return result, nil
+}
+
+// withIndexStorageParams puts WITH (...) into a UNIQUE constraint definition from
+// pg_get_constraintdef. It goes after the columns and INCLUDE, and before DEFERRABLE and
+// INITIALLY, which are the only words that follow the last parenthesis.
+func withIndexStorageParams(constraintDef, storageParams string) string {
+	if storageParams == "" {
+		return constraintDef
+	}
+	end := strings.LastIndex(constraintDef, ")") + 1
+	return constraintDef[:end] + " WITH (" + storageParams + ")" + constraintDef[end:]
 }
 
 func (d *PostgresDatabase) getExclusionDefsForTables(tableNames []string) (map[string][]string, error) {

@@ -220,6 +220,10 @@ func (p PostgresParser) parseCreateStmt(stmt *pgquery.CreateStmt) (parser.Statem
 				foreignKeys = append(foreignKeys, foreignKey)
 			}
 		case *pgquery.Node_Constraint:
+			indexOptions, err := parseIndexStorageParams(node.Constraint.Options)
+			if err != nil {
+				return nil, err
+			}
 			var indexCols []parser.IndexColumn
 			for _, key := range node.Constraint.Keys {
 				indexCol := parser.IndexColumn{
@@ -239,7 +243,7 @@ func (p PostgresParser) parseCreateStmt(stmt *pgquery.CreateStmt) (parser.Statem
 						Clustered: true,
 					},
 					Columns: indexCols,
-					Options: []*parser.IndexOption{},
+					Options: indexOptions,
 				}
 				indexes = append(indexes, index)
 			case pgquery.ConstrType_CONSTR_UNIQUE:
@@ -250,7 +254,7 @@ func (p PostgresParser) parseCreateStmt(stmt *pgquery.CreateStmt) (parser.Statem
 						Unique: true,
 					},
 					Columns: indexCols,
-					Options: []*parser.IndexOption{},
+					Options: indexOptions,
 					ConstraintOptions: &parser.ConstraintOptions{
 						Deferrable:        node.Constraint.Deferrable,
 						InitiallyDeferred: node.Constraint.Initdeferred,
@@ -386,14 +390,9 @@ func (p PostgresParser) parseIndexStmt(stmt *pgquery.IndexStmt) (parser.Statemen
 		included = append(included, NewIdentWithQuoteDetected(node.IndexElem.Name))
 	}
 
-	var options []*parser.IndexOption
-	for _, option := range stmt.Options {
-		def := option.GetDefElem()
-		value, err := parseStorageParamValue(def)
-		if err != nil {
-			return nil, err
-		}
-		options = append(options, &parser.IndexOption{Name: def.Defname, Value: value})
+	options, err := parseIndexStorageParams(stmt.Options)
+	if err != nil {
+		return nil, err
 	}
 
 	return &parser.DDL{
@@ -413,6 +412,21 @@ func (p PostgresParser) parseIndexStmt(stmt *pgquery.IndexStmt) (parser.Statemen
 		},
 		IndexCols: indexCols,
 	}, nil
+}
+
+// parseIndexStorageParams maps the WITH (...) of an index, or of the index a PRIMARY KEY or UNIQUE
+// constraint creates, the way the generic parser does.
+func parseIndexStorageParams(options []*pgquery.Node) ([]*parser.IndexOption, error) {
+	var result []*parser.IndexOption
+	for _, option := range options {
+		def := option.GetDefElem()
+		value, err := parseStorageParamValue(def)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, &parser.IndexOption{Name: def.Defname, Value: value})
+	}
+	return result, nil
 }
 
 func (p PostgresParser) parseViewStmt(stmt *pgquery.ViewStmt) (parser.Statement, error) {
@@ -1184,6 +1198,10 @@ func (p PostgresParser) parseAlterTableStmt(stmt *pgquery.AlterTableStmt) (parse
 func (p PostgresParser) parseConstraint(constraint *pgquery.Constraint, tableName parser.TableName) (parser.Statement, error) {
 	switch constraint.Contype {
 	case pgquery.ConstrType_CONSTR_UNIQUE:
+		options, err := parseIndexStorageParams(constraint.Options)
+		if err != nil {
+			return nil, err
+		}
 		cols := util.TransformSlice(constraint.Keys, func(key *pgquery.Node) parser.IndexColumn {
 			return parser.IndexColumn{
 				Column:    database.NewIdentWithQuoteDetected(key.Node.(*pgquery.Node_String_).String_.Sval),
@@ -1198,6 +1216,7 @@ func (p PostgresParser) parseConstraint(constraint *pgquery.Constraint, tableNam
 				Name:       database.NewIdentWithQuoteDetected(constraint.Conname),
 				Constraint: true,
 				Unique:     true,
+				Options:    options,
 				ConstraintOptions: &parser.ConstraintOptions{
 					Deferrable:        constraint.Deferrable,
 					InitiallyDeferred: constraint.Initdeferred,

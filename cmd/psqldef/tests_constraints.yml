@@ -2737,6 +2737,64 @@ PrimaryKeyWithIncludeColumns:
       CONSTRAINT t_pk PRIMARY KEY (a) INCLUDE (b)
     );
 
+PrimaryKeyWithStorageParameters:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE t (
+      a bigint NOT NULL,
+      b text,
+      CONSTRAINT t_pk PRIMARY KEY (a) INCLUDE (b) WITH (fillfactor = 90, deduplicate_items = off)
+    );
+
+UniqueConstraintWithStorageParameters:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE t (
+      a bigint NOT NULL,
+      b text,
+      CONSTRAINT t_b_key UNIQUE (b) INCLUDE (a) WITH (deduplicate_items = off)
+    );
+
+ChangeStorageParametersOfDeferrableUniqueConstraint:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (
+      a bigint NOT NULL,
+      c text
+    );
+    ALTER TABLE t ADD CONSTRAINT t_c_key UNIQUE (c) WITH (fillfactor = 80) DEFERRABLE INITIALLY DEFERRED;
+  desired: |
+    CREATE TABLE t (
+      a bigint NOT NULL,
+      c text
+    );
+    ALTER TABLE t ADD CONSTRAINT t_c_key UNIQUE (c) WITH (fillfactor = 70) DEFERRABLE INITIALLY DEFERRED;
+  up: |
+    ALTER TABLE public.t DROP CONSTRAINT t_c_key;
+    ALTER TABLE t ADD CONSTRAINT t_c_key UNIQUE (c) WITH (fillfactor = 70) DEFERRABLE INITIALLY DEFERRED;
+  down: |
+    ALTER TABLE public.t DROP CONSTRAINT t_c_key;
+    ALTER TABLE t ADD CONSTRAINT t_c_key UNIQUE (c) WITH (fillfactor = 80) DEFERRABLE INITIALLY DEFERRED;
+
+ChangeStorageParametersOfPrimaryKey:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (
+      a bigint NOT NULL,
+      CONSTRAINT t_pk PRIMARY KEY (a) WITH (fillfactor = 90)
+    );
+  desired: |
+    CREATE TABLE t (
+      a bigint NOT NULL,
+      CONSTRAINT t_pk PRIMARY KEY (a) WITH (fillfactor = 80)
+    );
+  up: |
+    ALTER TABLE public.t DROP CONSTRAINT t_pk;
+    ALTER TABLE public.t ADD CONSTRAINT t_pk PRIMARY KEY (a) WITH (fillfactor = 80);
+  down: |
+    ALTER TABLE public.t DROP CONSTRAINT t_pk;
+    ALTER TABLE public.t ADD CONSTRAINT t_pk PRIMARY KEY (a) WITH (fillfactor = 90);
+
 ChangeIncludeColumnsOfPrimaryKey:
   legacy_ignore_quotes: false
   current: |
