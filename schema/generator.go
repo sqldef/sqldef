@@ -325,6 +325,15 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	// bulkAlter fuses per-table ALTER TABLE actions when --bulk-alter is set (MySQL only).
 	bulkAlter := newAlterBundler(g, g.config.BulkAlter && g.mode == GeneratorModeMysql)
 
+	// Of MySQL, MariaDB and TiDB, only MariaDB keeps a CHECK in the column. Look before mergeTable
+	// replaces the current columns with the desired ones.
+	currentHasColumnCheck := false
+	for _, table := range g.currentTables {
+		for _, column := range util.CanonicalMapIter(table.columns) {
+			currentHasColumnCheck = currentHasColumnCheck || column.check != nil
+		}
+	}
+
 	// Incrementally examine desiredDDLs
 	for _, ddl := range desiredDDLs {
 		switch desired := ddl.(type) {
@@ -758,6 +767,10 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 				}
 			}
 		} else {
+			var columnsMissingCheck map[string]bool
+			if g.mode == GeneratorModeMysql && !currentHasColumnCheck {
+				columnsMissingCheck = g.mysqlColumnsMissingCheck(currentTable, desiredTable, ddls)
+			}
 			for _, check := range currentTable.checks {
 				// First try to find by name
 				if g.findCheckConstraintInTable(desiredTable, check.constraintName) != nil {
@@ -767,6 +780,12 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 				// Also check if this constraint matches any CHECK by definition
 				// This handles auto-generated constraint names for column-level CHECKs (MySQL/MSSQL).
 				if g.findCheckConstraintByDefinition(desiredTable, &check) != nil {
+					continue
+				}
+
+				// Keep the constraint that stands for a column's unnamed CHECK, one for each
+				if column := onlyReferencedColumn(check.definition); columnsMissingCheck[column] && mysqlGeneratedCheckName.MatchString(check.constraintName.Name) {
+					delete(columnsMissingCheck, column)
 					continue
 				}
 
@@ -5466,6 +5485,55 @@ func findIndexOptionByName(options []IndexOption, name string) *IndexOption {
 		}
 	}
 	return nil
+}
+
+// mysqlGeneratedCheckName matches the name MySQL and TiDB give an unnamed CHECK
+var mysqlGeneratedCheckName = regexp.MustCompile(`_chk_[0-9]+$`)
+
+// mysqlColumnsMissingCheck returns the columns, by lower-case name, that have an unnamed CHECK which no
+// constraint of the table matches. MySQL stores it as a table constraint and may rewrite the expression.
+// A column is left out when CHANGE COLUMN writes its CHECK again in this run.
+func (g *Generator) mysqlColumnsMissingCheck(currentTable *Table, desiredTable *Table, ddls []statement) map[string]bool {
+	columns := map[string]bool{}
+	for _, column := range util.CanonicalMapIter(desiredTable.columns) {
+		if column.check != nil && column.check.constraintName.IsEmpty() && g.findCheckConstraintByDefinitionInList(currentTable.checks, column.check) == nil {
+			columns[strings.ToLower(column.name.Name)] = true
+		}
+	}
+	key := g.alterTarget(desiredTable.name).key
+	for _, ddl := range ddls {
+		if alter, ok := ddl.(*alterTableStatement); ok && alter.table.key == key {
+			for _, action := range alter.actions {
+				if change, ok := action.(changeColumnAction); ok && change.column.check != nil {
+					delete(columns, strings.ToLower(change.column.name.Name))
+				}
+			}
+		}
+	}
+	return columns
+}
+
+// onlyReferencedColumn returns the lower-case name of the column expr refers to, or "" unless it refers
+// to exactly one
+func onlyReferencedColumn(expr parser.Expr) string {
+	columns := map[string]bool{}
+	var collect func(reflect.Value)
+	collect = func(v reflect.Value) {
+		v = unwrapInterface(v)
+		if !v.IsValid() || v.Kind() == reflect.Pointer && v.IsNil() {
+			return
+		}
+		if column, ok := v.Interface().(*parser.ColName); ok {
+			columns[strings.ToLower(column.Name.Name)] = true
+			return
+		}
+		visitChildren(v, collect)
+	}
+	collect(reflect.ValueOf(expr))
+	if len(columns) != 1 {
+		return ""
+	}
+	return slices.Collect(maps.Keys(columns))[0]
 }
 
 func (g *Generator) findCheckConstraintInTable(table *Table, constraintName Ident) *CheckDefinition {
