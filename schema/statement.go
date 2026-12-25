@@ -657,7 +657,7 @@ func (s revokeStatement) Render() string {
 	if s.grantOption {
 		ddl += "GRANT OPTION FOR "
 	}
-	ddl += fmt.Sprintf("%s ON %s %s FROM %s", privileges, grantObjectKeyword(s.objectType), s.d.escapeQualifiedName(s.object), s.d.escapeGrantee(s.grantee))
+	ddl += fmt.Sprintf("%s ON %s %s FROM %s", privileges, grantObjectKeyword(s.objectType), s.d.escapeGrantObject(s.objectType, s.object), s.d.escapeGrantee(s.grantee))
 	if s.cascade {
 		ddl += " CASCADE"
 	}

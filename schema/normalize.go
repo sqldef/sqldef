@@ -2100,6 +2100,11 @@ var postgresSequencePrivilegeList = []string{
 	"USAGE",
 }
 
+var postgresSchemaPrivilegeList = []string{
+	"CREATE",
+	"USAGE",
+}
+
 // privilegesFromNames builds table-level privileges from a list of keywords.
 func privilegesFromNames(names []string) []Privilege {
 	return util.TransformSlice(names, func(name string) Privilege {
@@ -2109,8 +2114,11 @@ func privilegesFromNames(names []string) []Privilege {
 
 func normalizePrivilegesForComparison(privileges []Privilege, objectType string) []Privilege {
 	if len(privileges) == 1 && (privileges[0].String() == "ALL" || privileges[0].String() == "ALL PRIVILEGES") {
-		if objectType == "SEQUENCE" {
+		switch objectType {
+		case "SEQUENCE":
 			return privilegesFromNames(postgresSequencePrivilegeList)
+		case "SCHEMA":
+			return privilegesFromNames(postgresSchemaPrivilegeList)
 		}
 		return privilegesFromNames(postgresTablePrivilegeList)
 	}

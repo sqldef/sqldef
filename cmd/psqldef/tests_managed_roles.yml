@@ -883,3 +883,19 @@ ManagedRolesRenameQuotedTableAndColumnOfColumnLevelGrant:
     );
     GRANT SELECT ("Secret", id), UPDATE ("Secret") ON TABLE public."OldLogs" TO "app_user";
     DROP TABLE public."NewLogs";
+
+ManagedRolesSchemaPrivilege:
+  # Schema privileges follow managed_roles too, and REVOKE follows enable_drop.
+  enable_drop: false
+  current: |
+    CREATE SCHEMA app;
+    GRANT CREATE, USAGE ON SCHEMA app TO readonly_user;
+    GRANT CREATE ON SCHEMA app TO app_user;
+  desired: |
+    CREATE SCHEMA app;
+    GRANT USAGE ON SCHEMA app TO readonly_user, app_user;
+  managed_roles:
+    - readonly_user
+  up: |
+    -- Skipped: REVOKE CREATE ON SCHEMA "app" FROM "readonly_user";
+  down: ""

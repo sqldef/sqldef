@@ -1857,9 +1857,10 @@ func (p PostgresParser) parseGrantStmt(stmt *pgquery.GrantStmt) (parser.Statemen
 		objectType = "TABLE"
 	case pgquery.ObjectType_OBJECT_SEQUENCE:
 		objectType = "SEQUENCE"
+	case pgquery.ObjectType_OBJECT_SCHEMA:
+		objectType = "SCHEMA"
 	default:
-		// For now, only support table and sequence grants
-		return nil, fmt.Errorf("only table and sequence grants are supported")
+		return nil, fmt.Errorf("only table, sequence and schema grants are supported")
 	}
 
 	if len(stmt.Objects) == 0 {
@@ -1883,6 +1884,9 @@ func (p PostgresParser) parseGrantStmt(stmt *pgquery.GrantStmt) (parser.Statemen
 				return nil, err
 			}
 			tableName = parsedName
+		} else if schemaName, ok := obj.Node.(*pgquery.Node_String_); ok && objectType == "SCHEMA" {
+			// As the generic parser does, name a schema by the Schema part alone
+			tableName = parser.TableName{Schema: database.NewIdentWithQuoteDetected(schemaName.String_.Sval)}
 		} else {
 			return nil, fmt.Errorf("unexpected object type in grant statement")
 		}

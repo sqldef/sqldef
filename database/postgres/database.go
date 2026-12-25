@@ -285,6 +285,12 @@ func (d *PostgresDatabase) ExportDDLs() (string, error) {
 	}
 	ddls = append(ddls, matViewDDLs...)
 
+	schemaPrivilegeDDLs, err := d.schemaPrivileges()
+	if err != nil {
+		return "", err
+	}
+	ddls = append(ddls, schemaPrivilegeDDLs...)
+
 	seqPrivilegeDDLs, err := d.sequencePrivileges()
 	if err != nil {
 		return "", err
@@ -393,6 +399,73 @@ func (d *PostgresDatabase) isExportedGrantee(grantee string) bool {
 	}
 	_, matched := database.MatchManageObjectRule(*d.generatorConfig.ManagePrivileges, grantee)
 	return matched
+}
+
+// schemaPrivileges exports GRANT ... ON SCHEMA statements for the managed
+// grantees, of the schemas that schemas() exports.
+func (d *PostgresDatabase) schemaPrivileges() ([]string, error) {
+	if !d.generatorConfig.ManagesPrivileges() {
+		return nil, nil
+	}
+
+	// The ACL holds one entry per grantor; see getPrivilegeDefsForTables.
+	const query = `
+		WITH schema_privileges AS (
+			SELECT
+				n.nspname AS schema_name,
+				CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(acl.grantee) END AS grantee,
+				bool_or(acl.is_grantable) AS is_grantable,
+				acl.privilege_type
+			FROM pg_namespace n
+			CROSS JOIN LATERAL aclexplode(n.nspacl) AS acl
+			WHERE n.nspname NOT LIKE 'pg\_%'
+			AND n.nspname NOT IN ('information_schema', 'sys')
+			AND acl.grantee <> n.nspowner
+			GROUP BY n.nspname, acl.grantee, acl.privilege_type
+		)
+		SELECT
+			schema_name, grantee, is_grantable,
+			string_agg(privilege_type, ', ' ORDER BY privilege_type) AS privileges
+		FROM schema_privileges
+		WHERE $1::text[] IS NULL OR grantee = ANY($1::text[])
+		GROUP BY schema_name, grantee, is_grantable
+		ORDER BY schema_name, grantee, is_grantable
+	`
+
+	rows, err := d.db.Query(query, d.managedGranteeArgs())
+	if err != nil {
+		return nil, fmt.Errorf("failed to query schema privileges: %w", err)
+	}
+	defer rows.Close()
+
+	var ddls []string
+	for rows.Next() {
+		var schemaName, grantee, privileges string
+		var isGrantable bool
+		if err := rows.Scan(&schemaName, &grantee, &isGrantable, &privileges); err != nil {
+			return nil, fmt.Errorf("failed to scan schema privilege row: %w", err)
+		}
+		if d.config.TargetSchema != nil && !slices.Contains(d.config.TargetSchema, schemaName) {
+			continue
+		}
+		if !d.isExportedGrantee(grantee) {
+			continue
+		}
+
+		escapedGrantee := grantee
+		if grantee != "PUBLIC" {
+			// PUBLIC is a special keyword and should not be quoted
+			escapedGrantee = d.quoteIdentifierIfNeeded(grantee)
+		}
+
+		grant := fmt.Sprintf("GRANT %s ON SCHEMA %s TO %s", privileges, d.quoteIdentifierIfNeeded(schemaName), escapedGrantee)
+		if isGrantable {
+			grant += " WITH GRANT OPTION"
+		}
+		ddls = append(ddls, grant+";")
+	}
+
+	return ddls, rows.Err()
 }
 
 func (d *PostgresDatabase) sequencePrivileges() ([]string, error) {

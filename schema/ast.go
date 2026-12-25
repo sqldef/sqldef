@@ -178,11 +178,11 @@ type SetColumnStatistics struct {
 
 type GrantPrivilege struct {
 	statement       string
-	tableName       QualifiedName
+	tableName       QualifiedName // a schema is named by the Schema part alone
 	grantees        []string
 	privileges      []Privilege
 	withGrantOption bool
-	objectType      string // "TABLE" or "SEQUENCE"
+	objectType      string // "TABLE", "SEQUENCE" or "SCHEMA"
 }
 
 type RevokePrivilege struct {
@@ -191,7 +191,7 @@ type RevokePrivilege struct {
 	grantees      []string
 	privileges    []Privilege
 	cascadeOption bool   // CASCADE option for REVOKE
-	objectType    string // "TABLE" or "SEQUENCE"
+	objectType    string // "TABLE", "SEQUENCE" or "SCHEMA"
 }
 
 // CreatePartitionOf represents a PostgreSQL CREATE TABLE ... PARTITION OF statement
