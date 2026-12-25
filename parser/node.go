@@ -1723,9 +1723,41 @@ type Grant struct {
 	Privileges      []Privilege // e.g., ["SELECT", "INSERT", "UPDATE"]
 	TableName       TableName
 	Grantees        []string
-	ObjectType      string // "" or "TABLE" for tables, "SEQUENCE" for sequences
+	ObjectType      string // "" or "TABLE" for tables, "SEQUENCE" for sequences, "SCHEMA" for schemas
 	WithGrantOption bool   // true for GRANT ... WITH GRANT OPTION
 	CascadeOption   bool   // true for REVOKE ... CASCADE (rejected downstream; not yet supported)
+}
+
+// NewSchemaGrants builds a GRANT or REVOKE ... ON SCHEMA statement for each of the schemas.
+// A schema has no name of its own inside a schema, so it is the Schema part of Table alone.
+func NewSchemaGrants(isGrant bool, privileges []Privilege, schemas []Ident, grantees []Ident, withGrantOption bool) Statement {
+	action := RevokePrivilege
+	if isGrant {
+		action = GrantPrivilege
+	}
+	granteeNames := make([]string, len(grantees))
+	for i, grantee := range grantees {
+		granteeNames[i] = grantee.Name
+	}
+
+	stmts := make([]Statement, len(schemas))
+	for i, schema := range schemas {
+		stmts[i] = &DDL{
+			Action: action,
+			Table:  TableName{Schema: schema},
+			Grant: &Grant{
+				IsGrant:         isGrant,
+				Privileges:      privileges,
+				Grantees:        granteeNames,
+				ObjectType:      "SCHEMA",
+				WithGrantOption: withGrantOption,
+			},
+		}
+	}
+	if len(stmts) == 1 {
+		return stmts[0]
+	}
+	return &MultiStatement{Statements: stmts}
 }
 
 type Permissive string

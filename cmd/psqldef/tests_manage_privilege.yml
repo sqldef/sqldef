@@ -926,3 +926,113 @@ ManagePrivilegeRenameQuotedTableAndColumnOfColumnLevelGrant:
     );
     GRANT SELECT ("Secret", id), UPDATE ("Secret") ON TABLE public."OldLogs" TO "app_user";
     DROP TABLE public."NewLogs";
+
+ManagePrivilegeSchema:
+  # Privileges on a schema are diffed like those on a table: per privilege, with
+  # the grant option, and a managed grantee the desired schema no longer names
+  # loses them. user1 matches no rule and is left alone.
+  manage:
+    privilege:
+      - target: readonly_user|app_user|admin_role
+        drop: true
+  current: |
+    CREATE SCHEMA app;
+    GRANT ALL ON SCHEMA app TO readonly_user;
+    GRANT USAGE ON SCHEMA app TO app_user WITH GRANT OPTION;
+    GRANT USAGE ON SCHEMA app TO admin_role, user1;
+  desired: |
+    CREATE SCHEMA app;
+    GRANT USAGE ON SCHEMA app TO readonly_user;
+    GRANT USAGE, CREATE ON SCHEMA app TO app_user;
+  up: |
+    REVOKE CREATE ON SCHEMA "app" FROM "readonly_user";
+    REVOKE GRANT OPTION FOR USAGE ON SCHEMA "app" FROM "app_user";
+    GRANT CREATE ON SCHEMA "app" TO "app_user";
+    REVOKE USAGE ON SCHEMA "app" FROM "admin_role";
+  down: |
+    GRANT CREATE ON SCHEMA "app" TO "readonly_user";
+    REVOKE CREATE ON SCHEMA "app" FROM "app_user";
+    GRANT USAGE ON SCHEMA "app" TO "app_user" WITH GRANT OPTION;
+    GRANT USAGE ON SCHEMA "app" TO "admin_role";
+
+ManagePrivilegeSchemaWithoutDeclaredGrant:
+  # A schema file written before GRANT ... ON SCHEMA was read grants nothing on
+  # a schema, so the privileges of such a schema are left alone rather than revoked.
+  manage:
+    privilege:
+      - target: readonly_user
+        drop: true
+  current: |
+    CREATE SCHEMA app;
+    CREATE SCHEMA other;
+    GRANT USAGE ON SCHEMA app TO readonly_user;
+    GRANT CREATE, USAGE ON SCHEMA other TO readonly_user;
+  desired: |
+    CREATE SCHEMA app;
+    CREATE SCHEMA other;
+    GRANT ALL PRIVILEGES ON SCHEMA other TO readonly_user;
+  up: ""
+  down: ""
+
+ManagePrivilegeSchemaCreatedWithGrant:
+  # The schema is created before it is granted on, and several schemas share a statement.
+  manage:
+    privilege:
+      - target: readonly_user
+  current: |
+    CREATE SCHEMA app;
+  desired: |
+    CREATE SCHEMA app;
+    GRANT USAGE ON SCHEMA app, fresh TO readonly_user, user1;
+    CREATE SCHEMA fresh;
+  up: |
+    CREATE SCHEMA fresh;
+    GRANT USAGE ON SCHEMA "app" TO "readonly_user";
+    GRANT USAGE ON SCHEMA "fresh" TO "readonly_user";
+  down: ""
+
+ManagePrivilegeSchemaNamedLikeDroppedTable:
+  # A schema and a table are different objects under one name: dropping the
+  # table neither drops the schema's privileges nor hides them from the diff.
+  enable_drop: true
+  manage:
+    privilege:
+      - target: readonly_user|app_user
+        drop: true
+  current: |
+    CREATE SCHEMA app;
+    CREATE TABLE app (id BIGINT PRIMARY KEY);
+    GRANT SELECT ON TABLE app TO readonly_user;
+    GRANT USAGE ON SCHEMA app TO readonly_user, app_user;
+  desired: |
+    CREATE SCHEMA app;
+    GRANT USAGE ON SCHEMA app TO readonly_user;
+  up: |
+    DROP TABLE "public"."app";
+    REVOKE USAGE ON SCHEMA "app" FROM "app_user";
+  down: |
+    CREATE TABLE app (id BIGINT PRIMARY KEY);
+    GRANT SELECT ON TABLE "public"."app" TO "readonly_user";
+    GRANT USAGE ON SCHEMA "app" TO "app_user";
+
+ManagePrivilegeSchemaQuoteAware:
+  # An unquoted schema name folds to lower case; a quoted one keeps its case.
+  legacy_ignore_quotes: false
+  manage:
+    privilege:
+      - target: readonly_user
+        drop: true
+  current: |
+    CREATE SCHEMA app;
+    CREATE SCHEMA "App";
+    GRANT USAGE ON SCHEMA app TO readonly_user;
+    GRANT CREATE, USAGE ON SCHEMA "App" TO readonly_user;
+  desired: |
+    CREATE SCHEMA app;
+    CREATE SCHEMA "App";
+    GRANT USAGE ON SCHEMA APP TO readonly_user;
+    GRANT USAGE ON SCHEMA "App" TO readonly_user;
+  up: |
+    REVOKE CREATE ON SCHEMA "App" FROM "readonly_user";
+  down: |
+    GRANT CREATE ON SCHEMA "App" TO "readonly_user";

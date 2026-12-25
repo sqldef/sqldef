@@ -207,7 +207,7 @@ Some can also be used in the input schema.sql file.
 - Schemas: CREATE SCHEMA, COMMENT ON SCHEMA. A comment that the schema file does not mention is left alone; write `COMMENT ON SCHEMA name IS NULL` to remove it. `--export` leaves out the comment `standard public schema`, which every new database has
 - Extensions: CREATE EXTENSION, CREATE EXTENSION IF NOT EXISTS, DROP EXTENSION
 - Types: CREATE TYPE, ENUM, ALTER TYPE ADD VALUE
-- Privileges: GRANT, REVOKE (with managed_roles configuration)
+- Privileges: GRANT, REVOKE on tables, sequences and schemas (with managed_roles configuration)
 
 ## Example
 ### CREATE TABLE
@@ -715,6 +715,8 @@ Rules are evaluated in order; the first match wins. `target` is a regular expres
 `drop` (default `false`) controls whether REVOKE statements are emitted for that grantee — for privileges that drifted or were removed from the desired schema, and for `REVOKE GRANT OPTION FOR` downgrades. Unlike the legacy behavior where REVOKE was tied to the global `enable_drop`, the rule's `drop` decides alone: a role with `drop: true` converges even when `enable_drop` is `false` (destructive object drops stay blocked), and a role with `drop: false` only ever gains privileges, with skipped revokes shown as `-- Skipped: ...`.
 
 When `manage.privilege` is set, the deprecated `managed_roles` option is ignored (a warning is logged if both are present). An empty `manage.privilege:` section manages all grantees with REVOKE disabled by default.
+
+Privileges on a schema (`GRANT ... ON SCHEMA`) are compared for the schemas that the desired schema grants a managed grantee something on. The privileges of any other schema are left alone, so a schema file written before they were managed revokes nothing. Removing the last `GRANT ... ON SCHEMA` of a schema therefore revokes nothing either. `--export` writes the schema privileges of every managed grantee. When a rule matches `PUBLIC`, they include the `GRANT USAGE ON SCHEMA public TO PUBLIC` that every new database has (`CREATE, USAGE` until PostgreSQL 14): a schema file that grants on `public` has to keep it, or it is revoked like any privilege the file does not declare.
 
 Ownership is configured separately with `manage.owner`; see [Managing Owners](#managing-owners). Until psqldef v4, `manage.privilege` or `managed_roles` without `manage.owner` also manages the owners of all roles, and a deprecation warning is logged.
 

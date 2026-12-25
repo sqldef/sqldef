@@ -2152,6 +2152,18 @@ create_statement:
       $$ = &MultiStatement{Statements: stmts}
     }
   }
+| GRANT privilege_list ON SCHEMA sql_id_list TO grantee_list
+  {
+    $$ = NewSchemaGrants(true, $2, $5, $7, false)
+  }
+| GRANT privilege_list ON SCHEMA sql_id_list TO grantee_list WITH GRANT OPTION
+  {
+    $$ = NewSchemaGrants(true, $2, $5, $7, true)
+  }
+| REVOKE privilege_list ON SCHEMA sql_id_list FROM grantee_list
+  {
+    $$ = NewSchemaGrants(false, $2, $5, $7, false)
+  }
 | REVOKE privilege_list ON TABLE table_name_list FROM grantee_list
   {
     privs := $2

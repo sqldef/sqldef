@@ -964,6 +964,9 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 			if g.isPrivilegeOnDroppedTable(currentPriv) {
 				continue
 			}
+			if currentPriv.objectType == "SCHEMA" && !g.declaresSchemaPrivileges(currentPriv.tableName) {
+				continue
+			}
 			// Check each grantee individually for orphaned privileges
 			for _, grantee := range currentPriv.grantees {
 				// Skip grantees whose privileges are not managed (manage.privilege
@@ -5031,10 +5034,21 @@ func appendGranteeToGrantStatement(statement, granteeText string) string {
 // grantObjectKeyword returns the SQL object keyword used in GRANT/REVOKE
 // statements for the given privilege object type ("TABLE" by default).
 func grantObjectKeyword(objectType string) string {
-	if objectType == "SEQUENCE" {
-		return "SEQUENCE"
+	switch objectType {
+	case "SEQUENCE", "SCHEMA":
+		return objectType
 	}
 	return "TABLE"
+}
+
+// escapeGrantObject renders the object of a GRANT or REVOKE. A schema is named by
+// the Schema part of its QualifiedName alone, which keeps it apart from every
+// table and sequence wherever privileges are matched by name.
+func (d dialect) escapeGrantObject(objectType string, name QualifiedName) string {
+	if objectType == "SCHEMA" {
+		return d.escapeSQLIdent(name.Schema)
+	}
+	return d.escapeQualifiedName(name)
 }
 
 // formatPrivilegeList renders privileges as they appear after GRANT or REVOKE.
@@ -5088,7 +5102,7 @@ func sameGranteeSet(a, b []string) bool {
 func (g *Generator) claimPrivilegeChanges(action string, desired *GrantPrivilege, grantee string, privileges []Privilege) []Privilege {
 	var claimed []Privilege
 	for _, priv := range privileges {
-		key := strings.Join([]string{action, desired.objectType, g.escapeQualifiedName(desired.tableName), grantee, priv.String()}, "|")
+		key := strings.Join([]string{action, desired.objectType, g.escapeGrantObject(desired.objectType, desired.tableName), grantee, priv.String()}, "|")
 		if !g.emittedPrivileges[key] {
 			g.emittedPrivileges[key] = true
 			claimed = append(claimed, priv)
@@ -5302,7 +5316,7 @@ func (g *Generator) generateDDLsForGrantPrivilege(desired *GrantPrivilege) ([]st
 		grant := fmt.Sprintf("GRANT %s ON %s %s TO %s",
 			formatPrivilegesForGrant(group.privileges),
 			grantObjectKeyword(desired.objectType),
-			g.escapeQualifiedName(desired.tableName),
+			g.escapeGrantObject(desired.objectType, desired.tableName),
 			strings.Join(escapedGrantees, ", "))
 		if desired.withGrantOption {
 			grant += " WITH GRANT OPTION"
@@ -6180,6 +6194,17 @@ func (g *Generator) findCommentByObject(comments []*Comment, targetComment *pars
 		}
 	}
 	return nil
+}
+
+// declaresSchemaPrivileges reports whether the desired schema grants a managed
+// grantee anything on the schema. The privileges of a schema it grants nothing on
+// are left alone, as its undeclared comment is: no schema file written before
+// GRANT ... ON SCHEMA was read declares them, and revoking USAGE would cut the
+// grantee off from every object in the schema.
+func (g *Generator) declaresSchemaPrivileges(schema QualifiedName) bool {
+	return slices.ContainsFunc(g.desiredPrivileges, func(desired *GrantPrivilege) bool {
+		return desired.objectType == "SCHEMA" && g.qualifiedNamesEqual(desired.tableName, schema)
+	})
 }
 
 // isPrivilegeOnDroppedTable checks if a privilege belongs to a table that this
@@ -8114,12 +8139,18 @@ func FilterInitialSchemaComment(ddls []DDL) []DDL {
 	})
 }
 
-// FilterSchemas drops CREATE SCHEMA and COMMENT ON SCHEMA for names outside TargetSchema.
+// FilterSchemas drops CREATE SCHEMA, COMMENT ON SCHEMA and GRANT/REVOKE ... ON SCHEMA for names outside TargetSchema.
 // Export already omits those schemas. A desired file that still declares one
 // would try to create a schema that already exists.
 func FilterSchemas(ddls []DDL, config database.GeneratorConfig) []DDL {
 	if config.TargetSchema == nil {
 		return ddls
+	}
+	targeted := func(name Ident) bool {
+		return slices.ContainsFunc(config.TargetSchema, func(target string) bool {
+			return normalizeIdentKey(name, GeneratorModePostgres, config.LegacyIgnoreQuotes, 0) ==
+				normalizeIdentKey(parser.NewIdent(target, true), GeneratorModePostgres, config.LegacyIgnoreQuotes, 0)
+		})
 	}
 	filtered := make([]DDL, 0, len(ddls))
 	for _, ddl := range ddls {
@@ -8128,10 +8159,13 @@ func FilterSchemas(ddls []DDL, config database.GeneratorConfig) []DDL {
 			continue
 		}
 		comment, ok := ddl.(*Comment)
-		if ok && comment.comment.ObjectType == "OBJECT_SCHEMA" && !slices.ContainsFunc(config.TargetSchema, func(target string) bool {
-			return normalizeIdentKey(comment.comment.Object[0], GeneratorModePostgres, config.LegacyIgnoreQuotes, 0) ==
-				normalizeIdentKey(parser.NewIdent(target, true), GeneratorModePostgres, config.LegacyIgnoreQuotes, 0)
-		}) {
+		if ok && comment.comment.ObjectType == "OBJECT_SCHEMA" && !targeted(comment.comment.Object[0]) {
+			continue
+		}
+		if grant, ok := ddl.(*GrantPrivilege); ok && grant.objectType == "SCHEMA" && !targeted(grant.tableName.Schema) {
+			continue
+		}
+		if revoke, ok := ddl.(*RevokePrivilege); ok && revoke.objectType == "SCHEMA" && !targeted(revoke.tableName.Schema) {
 			continue
 		}
 		filtered = append(filtered, ddl)

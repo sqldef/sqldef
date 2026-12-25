@@ -867,8 +867,54 @@ func TestParseGrantStmtWithPgquery(t *testing.T) {
 	}
 
 	// Unsupported object types surface as an error, not a crash.
-	_, err := postgresParser.Parse("GRANT USAGE ON SCHEMA public TO app_user;")
+	_, err := postgresParser.Parse("GRANT EXECUTE ON FUNCTION f() TO app_user;")
 	require.Error(t, err)
+}
+
+// A schema is named by the Schema part of the object name alone in both parsers, so that the
+// privileges of a schema never match those of a table or a sequence of the same name.
+func TestSchemaGrantsMatchAcrossParsers(t *testing.T) {
+	// An ambient PSQLDEF_PARSER would override both modes.
+	t.Setenv("PSQLDEF_PARSER", "")
+	for _, sql := range []string{
+		`GRANT USAGE ON SCHEMA app TO app_user;`,
+		`GRANT CREATE, USAGE ON SCHEMA app, "App", public TO app_user, PUBLIC WITH GRANT OPTION;`,
+		`GRANT ALL ON SCHEMA app TO app_user;`,
+		`GRANT ALL PRIVILEGES ON SCHEMA app TO app_user;`,
+		`REVOKE CREATE ON SCHEMA app, "App" FROM app_user;`,
+	} {
+		t.Run(sql, func(t *testing.T) {
+			var parsed [][]*parser.DDL
+			for _, mode := range []PsqldefParserMode{PsqldefParserModeGeneric, PsqldefParserModePgquery} {
+				statements, err := NewParserWithMode(mode).Parse(sql)
+				require.NoError(t, err)
+				require.Len(t, statements, 1)
+				// One statement per schema
+				grants := []parser.Statement{statements[0].Statement}
+				if multi, ok := statements[0].Statement.(*parser.MultiStatement); ok {
+					grants = multi.Statements
+				}
+				var ddls []*parser.DDL
+				for _, grant := range grants {
+					ddl := grant.(*parser.DDL)
+					assert.Equal(t, "SCHEMA", ddl.Grant.ObjectType)
+					assert.True(t, ddl.Table.Name.IsEmpty())
+					assert.False(t, ddl.Table.Schema.IsEmpty())
+					ddls = append(ddls, ddl)
+				}
+				parsed = append(parsed, ddls)
+			}
+			require.Len(t, parsed[1], len(parsed[0]))
+			for i, generic := range parsed[0] {
+				pgquery := parsed[1][i]
+				assert.Equal(t, generic.Action, pgquery.Action)
+				assert.Equal(t, generic.Table, pgquery.Table)
+				assert.Equal(t, generic.Grant.Privileges, pgquery.Grant.Privileges)
+				assert.Equal(t, generic.Grant.Grantees, pgquery.Grant.Grantees)
+				assert.Equal(t, generic.Grant.WithGrantOption, pgquery.Grant.WithGrantOption)
+			}
+		})
+	}
 }
 
 // TestParseIndexColumnWithPgquery covers the clauses the pgquery adapter used to drop. An index
