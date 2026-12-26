@@ -4767,7 +4767,7 @@ func (g *Generator) notNull(column Column) bool {
 	if column.notNull == nil {
 		switch g.mode {
 		case GeneratorModePostgres:
-			return column.typeName == "serial" || column.typeName == "bigserial"
+			return isPostgresSerialType(column.typeName)
 		default:
 			return false
 		}
