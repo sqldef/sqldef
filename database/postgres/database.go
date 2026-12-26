@@ -1482,11 +1482,6 @@ type primaryKeyInfo struct {
 	included []string
 }
 
-var (
-	policyRolesPrefixRegex = regexp.MustCompile(`^{`)
-	policyRolesSuffixRegex = regexp.MustCompile(`}$`)
-)
-
 func (d *PostgresDatabase) DB() *sql.DB {
 	return d.db
 }
@@ -2200,7 +2195,9 @@ func (d *PostgresDatabase) getRowLevelSecurityDefsForTables(tableNames []string)
 
 func (d *PostgresDatabase) getPolicyDefsForTables(tableNames []string) (map[string][]string, error) {
 	const query = `
-		SELECT schemaname || '.' || tablename AS qualified_table_name, schemaname, tablename, policyname, permissive, roles, cmd, qual, with_check
+		SELECT schemaname || '.' || tablename AS qualified_table_name, schemaname, tablename, policyname, permissive,
+			(SELECT string_agg(quote_ident(role), ', ' ORDER BY n) FROM unnest(roles) WITH ORDINALITY AS r(role, n)) AS roles,
+			cmd, qual, with_check
 		FROM pg_policies
 		WHERE schemaname || '.' || tablename = ANY($1::text[])
 	`
@@ -2220,13 +2217,11 @@ func (d *PostgresDatabase) getPolicyDefsForTables(tableNames []string) (map[stri
 		if err != nil {
 			return nil, err
 		}
-		roles = policyRolesPrefixRegex.ReplaceAllString(roles, "")
-		roles = policyRolesSuffixRegex.ReplaceAllString(roles, "")
 		// Qualify the table name with its schema; otherwise policies on tables
 		// outside the default schema resolve to the wrong table when re-parsed
 		def := fmt.Sprintf(
 			"CREATE POLICY %s ON %s.%s AS %s FOR %s TO %s",
-			policyName, d.quoteIdentifierIfNeeded(schemaName), d.quoteIdentifierIfNeeded(tableName), permissive, cmd, roles,
+			d.quoteIdentifierIfNeeded(policyName), d.quoteIdentifierIfNeeded(schemaName), d.quoteIdentifierIfNeeded(tableName), permissive, cmd, roles,
 		)
 		if using.Valid {
 			def += fmt.Sprintf(" USING (%s)", using.String)
