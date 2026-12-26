@@ -533,6 +533,14 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 	// If not specified (e.g., "REFERENCES table_name"), we leave it as-is
 	// for the database-specific parser to handle (it will infer the primary key).
 	for _, parsedCol := range stmt.TableSpec.Columns {
+		for _, ref := range parsedCol.Type.PriorReferences {
+			if len(ref.ReferenceColumns) == 0 {
+				continue
+			}
+			fk := parseForeignKey(mode, ref, defaultSchema)
+			fk.indexColumns = []Ident{parsedCol.Name}
+			foreignKeys = append(foreignKeys, fk)
+		}
 		// Skip if no inline foreign key reference or if it's missing column names
 		// (empty ReferenceNames means it will use the primary key, which is database-specific)
 		if parsedCol.Type.References.Name.IsEmpty() || len(parsedCol.Type.ReferenceNames) == 0 {
@@ -711,30 +719,7 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 	}
 
 	for _, foreignKeyDef := range stmt.TableSpec.ForeignKeys {
-		indexColumns := foreignKeyDef.IndexColumns
-		referenceColumns := foreignKeyDef.ReferenceColumns
-
-		var constraintOptions *ConstraintOptions
-		if foreignKeyDef.ConstraintOptions != nil {
-			constraintOptions = &ConstraintOptions{
-				deferrable:        foreignKeyDef.ConstraintOptions.Deferrable,
-				initiallyDeferred: foreignKeyDef.ConstraintOptions.InitiallyDeferred,
-			}
-		}
-
-		foreignKey := ForeignKey{
-			constraintName:     foreignKeyDef.ConstraintName,
-			indexName:          foreignKeyDef.IndexName,
-			indexColumns:       indexColumns,
-			referenceTableName: normalizeQualifiedName(mode, foreignKeyDef.ReferenceName, defaultSchema),
-			referenceColumns:   referenceColumns,
-			onDelete:           foreignKeyDef.OnDelete.Name,
-			onUpdate:           foreignKeyDef.OnUpdate.Name,
-			notForReplication:  foreignKeyDef.NotForReplication,
-			constraintOptions:  constraintOptions,
-			period:             foreignKeyDef.Period,
-		}
-		foreignKeys = append(foreignKeys, foreignKey)
+		foreignKeys = append(foreignKeys, parseForeignKey(mode, foreignKeyDef, defaultSchema))
 	}
 
 	for _, exclusionDef := range stmt.TableSpec.Exclusions {
@@ -1082,6 +1067,29 @@ func parseGenerated(genc *parser.GeneratedColumn) *Generated {
 		expr:          parser.String(genc.Expr),
 		exprAST:       genc.Expr,
 		generatedType: typ,
+	}
+}
+
+func parseForeignKey(mode GeneratorMode, fk *parser.ForeignKeyDefinition, defaultSchema string) ForeignKey {
+	var constraintOptions *ConstraintOptions
+	if fk.ConstraintOptions != nil {
+		constraintOptions = &ConstraintOptions{
+			deferrable:        fk.ConstraintOptions.Deferrable,
+			initiallyDeferred: fk.ConstraintOptions.InitiallyDeferred,
+		}
+	}
+
+	return ForeignKey{
+		constraintName:     fk.ConstraintName,
+		indexName:          fk.IndexName,
+		indexColumns:       fk.IndexColumns,
+		referenceTableName: normalizeQualifiedName(mode, fk.ReferenceName, defaultSchema),
+		referenceColumns:   fk.ReferenceColumns,
+		onDelete:           fk.OnDelete.Name,
+		onUpdate:           fk.OnUpdate.Name,
+		notForReplication:  fk.NotForReplication,
+		constraintOptions:  constraintOptions,
+		period:             fk.Period,
 	}
 }
 

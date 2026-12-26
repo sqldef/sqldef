@@ -63,3 +63,26 @@ func TestExtractFunctionCallNamesThroughConcat(t *testing.T) {
 		})
 	}
 }
+
+func TestSQLiteIdentifierComparison(t *testing.T) {
+	for _, tc := range []struct {
+		left, right string
+		equal       bool
+	}{
+		{"pid", "PID", true},
+		{"Äid", "ÄID", true},
+		{"Ä", "ä", false},
+		{"K", "K", false},
+		{"é", "e\u0301", false},
+	} {
+		a, b := Ident{Name: tc.left}, Ident{Name: tc.right, Quoted: true}
+		for _, legacy := range []bool{false, true} {
+			same := identsEqual(a, b, GeneratorModeSQLite3, legacy)
+			tables := qualifiedNamesEqual(QualifiedName{Name: a}, QualifiedName{Name: b}, "", GeneratorModeSQLite3, legacy, 0)
+			keys := normalizeIdentKey(a, GeneratorModeSQLite3, legacy, 0) == normalizeIdentKey(b, GeneratorModeSQLite3, legacy, 0)
+			if same != tc.equal || tables != tc.equal || keys != tc.equal {
+				t.Errorf("%q vs %q (legacy %t): identifiers %t, tables %t, keys %t, want %t", a.Name, b.Name, legacy, same, tables, keys, tc.equal)
+			}
+		}
+	}
+}

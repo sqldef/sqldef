@@ -1,0 +1,421 @@
+# yaml-language-server: $schema=../../testutil/testcase.schema.json
+
+ForeignKeyActionDelete:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER, CONSTRAINT fk FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE);
+  desired: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER, CONSTRAINT fk FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE SET NULL);
+  error: 'sqlite3def cannot automatically change foreign key fk on table child (ON DELETE CASCADE -> SET NULL). Rebuild the table manually'
+
+ForeignKeyActionUpdate:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER, CONSTRAINT fk FOREIGN KEY (pid) REFERENCES parent(id) ON UPDATE CASCADE);
+  desired: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER, CONSTRAINT fk FOREIGN KEY (pid) REFERENCES parent(id) ON UPDATE SET NULL);
+  error: 'sqlite3def cannot automatically change foreign key fk on table child (ON UPDATE CASCADE -> SET NULL). Rebuild the table manually'
+
+ForeignKeyActionBoth:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER, CONSTRAINT fk FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE ON UPDATE CASCADE);
+  desired: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER, CONSTRAINT "FK" FOREIGN KEY ("PID") REFERENCES "Parent"("ID") ON UPDATE SET NULL ON DELETE SET NULL);
+  error: 'sqlite3def cannot automatically change foreign key "FK" on table child (ON DELETE CASCADE -> SET NULL, ON UPDATE CASCADE -> SET NULL). Rebuild the table manually'
+
+ForeignKeyActionReverse:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER, CONSTRAINT fk FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE SET NULL);
+  desired: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER, CONSTRAINT fk FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE);
+  error: 'sqlite3def cannot automatically change foreign key fk on table child (ON DELETE SET NULL -> CASCADE). Rebuild the table manually'
+
+ForeignKeyActionInline:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER REFERENCES parent(id) ON UPDATE SET DEFAULT);
+  desired: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER REFERENCES parent(id));
+  error: 'sqlite3def cannot automatically change foreign key (pid) on table child (ON UPDATE SET DEFAULT -> NO ACTION). Rebuild the table manually'
+
+ForeignKeyActionDeferredRestrict:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER, FOREIGN KEY (pid) REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);
+  desired: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER, FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE RESTRICT DEFERRABLE INITIALLY DEFERRED);
+  error: 'sqlite3def cannot automatically change foreign key (pid) on table child (ON DELETE NO ACTION -> RESTRICT). Rebuild the table manually'
+
+ForeignKeyActionDefault:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER REFERENCES parent(id));
+  desired: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER REFERENCES parent(id) ON DELETE NO ACTION ON UPDATE NO ACTION);
+
+ForeignKeyActionReordered:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (a INTEGER, b INTEGER,
+      FOREIGN KEY (a) REFERENCES parent(id) ON DELETE CASCADE,
+      FOREIGN KEY (b) REFERENCES parent(id) ON DELETE RESTRICT);
+  desired: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (a INTEGER, b INTEGER,
+      FOREIGN KEY (b) REFERENCES parent(id) ON DELETE RESTRICT,
+      FOREIGN KEY (a) REFERENCES parent(id) ON DELETE CASCADE);
+
+ForeignKeyActionReorderedChange:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (a INTEGER, b INTEGER,
+      FOREIGN KEY (a) REFERENCES parent(id) ON DELETE CASCADE,
+      FOREIGN KEY (b) REFERENCES parent(id) ON DELETE RESTRICT);
+  desired: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (a INTEGER, b INTEGER,
+      FOREIGN KEY (b) REFERENCES parent(id) ON DELETE SET NULL,
+      FOREIGN KEY (a) REFERENCES parent(id) ON DELETE CASCADE);
+  error: 'sqlite3def cannot automatically change foreign key (b) on table child (ON DELETE RESTRICT -> SET NULL). Rebuild the table manually'
+
+ForeignKeyActionDuplicateMapping:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER,
+      FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE RESTRICT,
+      FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE);
+  desired: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER,
+      FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE,
+      FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE);
+  error: 'sqlite3def cannot automatically change foreign key (pid) on table child (ON DELETE RESTRICT -> CASCADE). Rebuild the table manually'
+
+ForeignKeyActionAmbiguousMapping:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER,
+      FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE RESTRICT,
+      FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE);
+  desired: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER,
+      FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE SET NULL,
+      FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE SET DEFAULT);
+
+ForeignKeyActionDifferentParentColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY, alt INTEGER UNIQUE);
+    CREATE TABLE child (pid INTEGER, CONSTRAINT fk FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE);
+  desired: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY, alt INTEGER UNIQUE);
+    CREATE TABLE child (pid INTEGER, CONSTRAINT fk FOREIGN KEY (pid) REFERENCES parent(alt) ON DELETE SET NULL);
+
+ForeignKeyActionDeferrabilityOnly:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER, CONSTRAINT fk FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE);
+  desired: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER, CONSTRAINT fk FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED);
+
+ForeignKeyActionBeforeParentKeyChange:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE parent (id INTEGER UNIQUE, x INTEGER PRIMARY KEY, y INTEGER);
+    CREATE TABLE child (pid INTEGER REFERENCES parent(id) ON DELETE CASCADE);
+  desired: |
+    CREATE TABLE parent (id INTEGER UNIQUE, x INTEGER, y INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER REFERENCES parent(id) ON DELETE SET NULL);
+  error: 'sqlite3def cannot automatically change foreign key (pid) on table child (ON DELETE CASCADE -> SET NULL). Rebuild the table manually'
+
+ForeignKeyActionReorderedInline:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER REFERENCES parent(id) ON DELETE CASCADE REFERENCES parent(id) ON DELETE RESTRICT);
+  desired: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER REFERENCES parent(id) ON DELETE RESTRICT REFERENCES parent(id) ON DELETE CASCADE);
+
+ForeignKeyActionRepeatedInline:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER REFERENCES parent(id) ON DELETE CASCADE REFERENCES parent(id) ON UPDATE RESTRICT);
+  desired: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER REFERENCES parent(id) ON UPDATE RESTRICT REFERENCES parent(id) ON DELETE SET NULL);
+  error: 'sqlite3def cannot automatically change foreign key (pid) on table child (ON DELETE CASCADE -> SET NULL). Rebuild the table manually'
+
+ForeignKeyActionRenameColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER, CONSTRAINT fk FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE);
+  desired: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (
+      pid2 INTEGER, -- @renamed from=pid
+      CONSTRAINT fk FOREIGN KEY (pid2) REFERENCES parent(id) ON DELETE SET NULL
+    );
+  error: 'sqlite3def cannot automatically change foreign key fk on table child (ON DELETE CASCADE -> SET NULL). Rebuild the table manually'
+
+ForeignKeyActionRenameParentTable:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER REFERENCES parent(id) ON DELETE CASCADE);
+  desired: |
+    CREATE TABLE parents /* @renamed from=parent */ (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER REFERENCES parents(id) ON DELETE RESTRICT);
+  error: 'sqlite3def cannot automatically change foreign key (pid) on table child (ON DELETE CASCADE -> RESTRICT). Rebuild the table manually'
+
+ForeignKeyActionRenameParentColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE parent (id INTEGER UNIQUE);
+    CREATE TABLE child (id INTEGER REFERENCES parent(id) ON UPDATE CASCADE);
+  desired: |
+    CREATE TABLE parent (
+      ref_id INTEGER UNIQUE -- @renamed from=id
+    );
+    CREATE TABLE child (id INTEGER REFERENCES parent(ref_id) ON UPDATE SET NULL);
+  error: 'sqlite3def cannot automatically change foreign key (id) on table child (ON UPDATE CASCADE -> SET NULL). Rebuild the table manually'
+
+ForeignKeyActionRenameChildTable:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER REFERENCES parent(id) ON UPDATE CASCADE);
+  desired: |
+    CREATE TABLE children /* @renamed from=child */ (pid INTEGER REFERENCES parent(id) ON UPDATE NO ACTION);
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+  error: 'sqlite3def cannot automatically change foreign key (pid) on table children (ON UPDATE CASCADE -> NO ACTION). Rebuild the table manually'
+
+ForeignKeyActionRenameDuplicateMapping:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER,
+      FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE RESTRICT,
+      FOREIGN KEY (pid) REFERENCES parent(id) ON DELETE CASCADE);
+  desired: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (
+      pid2 INTEGER, -- @renamed from=pid
+      FOREIGN KEY (pid2) REFERENCES parent(id) ON DELETE CASCADE,
+      FOREIGN KEY (pid2) REFERENCES parent(id) ON DELETE SET NULL);
+  error: 'sqlite3def cannot automatically change foreign key (pid2) on table child (ON DELETE RESTRICT -> SET NULL). Rebuild the table manually'
+
+ForeignKeyActionRenameExistingTarget:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER REFERENCES parent(id) ON DELETE CASCADE, pid2 INTEGER);
+  desired: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (
+      pid2 INTEGER REFERENCES parent(id) ON DELETE SET NULL -- @renamed from=pid
+    );
+
+ForeignKeyActionRenameColumnOnly:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER REFERENCES parent(id) ON DELETE CASCADE);
+  desired: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (
+      pid2 INTEGER REFERENCES parent(id) ON DELETE CASCADE -- @renamed from=pid
+    );
+
+ForeignKeyActionSeparateParentsReordered:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE q (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (a INTEGER, b INTEGER,
+      FOREIGN KEY (a) REFERENCES p(id) ON DELETE CASCADE,
+      FOREIGN KEY (b) REFERENCES q(id) ON DELETE RESTRICT);
+  desired: |
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE q (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (a INTEGER, b INTEGER,
+      FOREIGN KEY (b) REFERENCES q(id) ON DELETE RESTRICT,
+      FOREIGN KEY (a) REFERENCES p(id) ON DELETE CASCADE);
+
+ForeignKeyActionSeparateParentsReorderedChange:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE q (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (a INTEGER, b INTEGER,
+      FOREIGN KEY (a) REFERENCES p(id) ON DELETE CASCADE,
+      FOREIGN KEY (b) REFERENCES q(id) ON DELETE RESTRICT);
+  desired: |
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE q (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (a INTEGER, b INTEGER,
+      FOREIGN KEY (b) REFERENCES q(id) ON DELETE SET NULL,
+      FOREIGN KEY (a) REFERENCES p(id) ON DELETE CASCADE);
+  error: 'sqlite3def cannot automatically change foreign key (b) on table child (ON DELETE RESTRICT -> SET NULL). Rebuild the table manually'
+
+ForeignKeyActionRenameReusesOldTableName:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child (pid INTEGER REFERENCES parent(id) ON DELETE CASCADE);
+  desired: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE children /* @renamed from=child */ (pid INTEGER REFERENCES parent(id) ON DELETE CASCADE);
+    CREATE TABLE child (pid INTEGER REFERENCES parent(id) ON DELETE SET NULL);
+
+ForeignKeyActionUnicodeSwap:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child ("Ä" INTEGER, "ä" INTEGER,
+      FOREIGN KEY ("Ä") REFERENCES parent(id) ON DELETE CASCADE,
+      FOREIGN KEY ("ä") REFERENCES parent(id) ON DELETE SET NULL);
+  desired: |
+    CREATE TABLE parent (id INTEGER PRIMARY KEY);
+    CREATE TABLE child ("Ä" INTEGER, "ä" INTEGER,
+      FOREIGN KEY ("Ä") REFERENCES parent(id) ON DELETE SET NULL,
+      FOREIGN KEY ("ä") REFERENCES parent(id) ON DELETE CASCADE);
+  error: 'sqlite3def cannot automatically change foreign key ("Ä") on table child (ON DELETE CASCADE -> SET NULL). Rebuild the table manually'
+
+ForeignKeyActionUnicodeParentColumns:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE p ("Σ" INTEGER UNIQUE, "σ" INTEGER UNIQUE);
+    CREATE TABLE c (pid INTEGER REFERENCES p("Σ") ON UPDATE CASCADE REFERENCES p("σ") ON UPDATE SET NULL);
+  desired: |
+    CREATE TABLE p ("Σ" INTEGER UNIQUE, "σ" INTEGER UNIQUE);
+    CREATE TABLE c (pid INTEGER REFERENCES p("Σ") ON UPDATE SET NULL REFERENCES p("σ") ON UPDATE CASCADE);
+  error: 'sqlite3def cannot automatically change foreign key (pid) on table c (ON UPDATE CASCADE -> SET NULL). Rebuild the table manually'
+
+ForeignKeyActionUnicodeParentTables:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE "Ä" (id INTEGER PRIMARY KEY);
+    CREATE TABLE "ä" (id INTEGER PRIMARY KEY);
+    CREATE TABLE c (pid INTEGER REFERENCES "Ä"(id) ON DELETE CASCADE REFERENCES "ä"(id) ON DELETE SET NULL);
+  desired: |
+    CREATE TABLE "Ä" (id INTEGER PRIMARY KEY);
+    CREATE TABLE "ä" (id INTEGER PRIMARY KEY);
+    CREATE TABLE c (pid INTEGER REFERENCES "Ä"(id) ON DELETE SET NULL REFERENCES "ä"(id) ON DELETE CASCADE);
+  error: 'sqlite3def cannot automatically change foreign key (pid) on table c (ON DELETE CASCADE -> SET NULL). Rebuild the table manually'
+
+ForeignKeyActionUnicodeChildTables:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE "Ä" (pid INTEGER REFERENCES p(id));
+    CREATE TABLE "ä" (pid INTEGER REFERENCES p(id));
+  desired: |
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE "Ä" (pid INTEGER REFERENCES p(id));
+    CREATE TABLE "ä" (pid INTEGER REFERENCES p(id) ON DELETE RESTRICT);
+  error: 'sqlite3def cannot automatically change foreign key (pid) on table "ä" (ON DELETE NO ACTION -> RESTRICT). Rebuild the table manually'
+
+ForeignKeyActionUnicodeConstraintNames:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE c (pid INTEGER,
+      CONSTRAINT "Ä" FOREIGN KEY (pid) REFERENCES p(id) ON DELETE CASCADE,
+      CONSTRAINT "ä" FOREIGN KEY (pid) REFERENCES p(id) ON DELETE SET NULL);
+  desired: |
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE c (pid INTEGER,
+      CONSTRAINT "Ä" FOREIGN KEY (pid) REFERENCES p(id) ON DELETE SET NULL,
+      CONSTRAINT "ä" FOREIGN KEY (pid) REFERENCES p(id) ON DELETE CASCADE);
+  error: 'sqlite3def cannot automatically change foreign key "Ä" on table c (ON DELETE CASCADE -> SET NULL). Rebuild the table manually'
+
+ForeignKeyActionUnicodeCompositeDifferentColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE p (a INTEGER, b INTEGER, PRIMARY KEY (a, b));
+    CREATE TABLE c (x INTEGER, "Ä" INTEGER, "ä" INTEGER,
+      FOREIGN KEY (x, "Ä") REFERENCES p(a, b) ON DELETE CASCADE);
+  desired: |
+    CREATE TABLE p (a INTEGER, b INTEGER, PRIMARY KEY (a, b));
+    CREATE TABLE c (x INTEGER, "Ä" INTEGER, "ä" INTEGER,
+      FOREIGN KEY (x, "ä") REFERENCES p(a, b) ON DELETE SET NULL);
+
+ForeignKeyActionUnicodeRename:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE c ("Ä" INTEGER, "ä" INTEGER REFERENCES p(id) ON DELETE CASCADE);
+  desired: |
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE c ("Ä" INTEGER,
+      pid INTEGER REFERENCES p(id) ON DELETE SET NULL -- @renamed from="ä"
+    );
+  error: 'sqlite3def cannot automatically change foreign key (pid) on table c (ON DELETE CASCADE -> SET NULL). Rebuild the table manually'
+
+ForeignKeyActionAsciiCaseAndQuotes:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE p (qty INTEGER PRIMARY KEY);
+    CREATE TABLE c ("Äid" INTEGER REFERENCES p(qty));
+    CREATE INDEX i ON c("Äid");
+  desired: |
+    CREATE TABLE p ("QTY" INTEGER PRIMARY KEY);
+    CREATE TABLE c ("ÄID" INTEGER REFERENCES P("QTY") ON DELETE NO ACTION);
+    CREATE INDEX i ON c("ÄID");
+  up: ""
+  down: ""
+
+ForeignKeyActionUnicodeOneChange:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE c ("Äid" INTEGER REFERENCES p(id) ON DELETE CASCADE,
+                    "äid" INTEGER REFERENCES p(id) ON DELETE SET NULL);
+  desired: |
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE c ("ÄID" INTEGER REFERENCES p(id) ON DELETE CASCADE,
+                    "äID" INTEGER REFERENCES p(id) ON DELETE CASCADE);
+  error: 'sqlite3def cannot automatically change foreign key ("äID") on table c (ON DELETE SET NULL -> CASCADE). Rebuild the table manually'
+
+ForeignKeyActionIndexedColumnNamedNull:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE c ("NULL" INTEGER REFERENCES p(id));
+    CREATE UNIQUE INDEX i ON c ((NULL));
+  desired: |
+    CREATE TABLE p (id INTEGER PRIMARY KEY);
+    CREATE TABLE c ("NULL" INTEGER REFERENCES p(id));
+    CREATE UNIQUE INDEX i ON c ("NULL");
+  up: |
+    DROP INDEX i;
+    CREATE UNIQUE INDEX i ON c ("NULL");
+  down: |
+    DROP INDEX i;
+    CREATE UNIQUE INDEX i ON c ((NULL));

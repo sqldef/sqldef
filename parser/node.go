@@ -1297,6 +1297,8 @@ type ColumnType struct {
 	// InlineUniques holds column-level UNIQUEs that are named or DEFERRABLE; TableSpec turns them into table constraints.
 	InlineUniques []*IndexDefinition
 
+	// PriorReferences holds all SQLite references before the final one in References.
+	PriorReferences       []*ForeignKeyDefinition
 	References            TableName
 	ReferenceNames        Columns
 	ReferenceMatch        Ident // for Postgres: MATCH FULL, MATCH PARTIAL, MATCH SIMPLE
@@ -1438,6 +1440,9 @@ func (ct *ColumnType) Format(buf *nodeBuffer) {
 	}
 	if ct.Check != nil {
 		buf.Printf(" %s %s", keywordStrings[CHECK], String(&ct.Check.Where))
+	}
+	for _, fk := range ct.PriorReferences {
+		fk.formatReference(buf)
 	}
 	if !ct.References.Name.IsEmpty() {
 		buf.Printf(" references %v", ct.References)
@@ -1661,8 +1666,14 @@ func (fk *ForeignKeyDefinition) Format(buf *nodeBuffer) {
 		buf.Printf(" %v", fk.IndexName)
 	}
 	formatFKColumnList(buf, fk.IndexColumns, fk.Period)
+	fk.formatReference(buf)
+}
+
+func (fk *ForeignKeyDefinition) formatReference(buf *nodeBuffer) {
 	buf.Printf(" references %v", fk.ReferenceName)
-	formatFKColumnList(buf, fk.ReferenceColumns, fk.Period)
+	if len(fk.ReferenceColumns) > 0 {
+		formatFKColumnList(buf, fk.ReferenceColumns, fk.Period)
+	}
 	// Match / OnDelete / OnUpdate are fixed SQL keyword sequences (e.g.
 	// "MATCH FULL", "SET NULL"), not user identifiers, so emit Name directly
 	// to avoid Ident.Format quoting space-containing values.

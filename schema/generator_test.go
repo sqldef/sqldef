@@ -1822,6 +1822,18 @@ func TestAutoIndexName(t *testing.T) {
 	}
 }
 
+func TestFilterObjectsSQLiteUnicodeTables(t *testing.T) {
+	const sql = `CREATE TABLE "Ä" (id INTEGER);
+		CREATE TABLE "ä" (id INTEGER);
+		CREATE TRIGGER t AFTER INSERT ON "Ä" BEGIN DELETE FROM "Ä"; END;`
+	ddls, err := ParseDDLs(GeneratorModeSQLite3, database.NewParser(parser.ParserModeSQLite3), sql, "")
+	require.NoError(t, err)
+	for _, legacy := range []bool{false, true} {
+		config := database.GeneratorConfig{LegacyIgnoreQuotes: legacy, SkipTables: []string{"Ä"}}
+		require.Equal(t, []DDL{ddls[1]}, FilterObjects(ddls, config, GeneratorModeSQLite3, ""))
+	}
+}
+
 func TestFilterObjectsOwnerStatements(t *testing.T) {
 	const sql = `
 		CREATE TABLE users (id bigint);
