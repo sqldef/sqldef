@@ -23,8 +23,11 @@ var (
 //
 // For MySQL: Column/index/constraint names are always case-insensitive.
 // For PostgreSQL in quote-aware mode: unquoted identifiers are normalized to lowercase.
-// For other databases: always uses case-insensitive comparison.
+// SQLite folds only ASCII letters, even for quoted identifiers.
 func identsEqual(a, b Ident, mode GeneratorMode, legacyIgnoreQuotes bool) bool {
+	if mode == GeneratorModeSQLite3 {
+		return parser.FoldASCII(a.Name) == parser.FoldASCII(b.Name)
+	}
 	if legacyIgnoreQuotes {
 		return strings.EqualFold(a.Name, b.Name)
 	}
@@ -42,48 +45,18 @@ func identsEqual(a, b Ident, mode GeneratorMode, legacyIgnoreQuotes bool) bool {
 		}
 		return aName == bName
 	default:
-		// MySQL/MSSQL/SQLite3: always case-insensitive for non-table identifiers
+		// MySQL/MSSQL: always case-insensitive for non-table identifiers
 		return strings.EqualFold(a.Name, b.Name)
 	}
 }
 
-// tableIdentsEqual compares two table/schema name Idents with quote-awareness.
-// This respects MySQL's lower_case_table_names setting which only affects table names.
-//
-// For MySQL: respects mysqlLowerCaseTableNames setting:
-//   - 0 (Linux default): Case-sensitive comparison
-//   - 1 or 2 (Windows/macOS): Case-insensitive comparison
-//
-// For PostgreSQL in quote-aware mode: unquoted identifiers are normalized to lowercase.
-// For other databases: always uses case-insensitive comparison.
+// Only MySQL with lower_case_table_names=0 compares table names more
+// strictly than other identifiers in quote-aware mode.
 func tableIdentsEqual(a, b Ident, mode GeneratorMode, legacyIgnoreQuotes bool, mysqlLowerCaseTableNames int) bool {
-	if legacyIgnoreQuotes {
-		return strings.EqualFold(a.Name, b.Name)
+	if mode == GeneratorModeMysql && !legacyIgnoreQuotes && mysqlLowerCaseTableNames == 0 {
+		return a.Name == b.Name
 	}
-
-	switch mode {
-	case GeneratorModeMysql:
-		if mysqlLowerCaseTableNames == 0 {
-			// Case-sensitive: exact match required
-			return a.Name == b.Name
-		}
-		// Case-insensitive (1 or 2)
-		return strings.EqualFold(a.Name, b.Name)
-	case GeneratorModePostgres:
-		// Quote-aware comparison: normalize unquoted identifiers to lowercase
-		aName := a.Name
-		bName := b.Name
-		if !a.Quoted {
-			aName = strings.ToLower(aName)
-		}
-		if !b.Quoted {
-			bName = strings.ToLower(bName)
-		}
-		return aName == bName
-	default:
-		// MSSQL/SQLite3: always case-insensitive
-		return strings.EqualFold(a.Name, b.Name)
-	}
+	return identsEqual(a, b, mode, legacyIgnoreQuotes)
 }
 
 // qualifiedNamesEqual compares two QualifiedNames (table names) with quote-awareness.

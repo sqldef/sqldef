@@ -325,6 +325,19 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	// bulkAlter fuses per-table ALTER TABLE actions when --bulk-alter is set (MySQL only).
 	bulkAlter := newAlterBundler(g, g.config.BulkAlter && g.mode == GeneratorModeMysql)
 
+	// Resolve bindings before a simulated column or key change can erase them.
+	if g.mode == GeneratorModeSQLite3 {
+		targets := g.sqliteTableTargets()
+		if err := g.checkSQLiteForeignKeyActions(targets); err != nil {
+			return nil, err
+		}
+		drops, err := g.dropSQLiteReboundIndexes(targets)
+		if err != nil {
+			return nil, err
+		}
+		interDDLs = append(interDDLs, drops...)
+	}
+
 	// Incrementally examine desiredDDLs
 	for _, ddl := range desiredDDLs {
 		switch desired := ddl.(type) {
@@ -1246,9 +1259,7 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 					// 1. Add new column with new name and type
 					// 2. Copy data from old column to new column
 					// 3. Drop old column
-					if !g.haveSameDataType(*renameFromColumn, desiredColumn) ||
-						!g.areSameDefaultValue(renameFromColumn.defaultDef, desiredColumn.defaultDef, desiredColumn.typeName) ||
-						(g.notNull(*renameFromColumn) != g.notNull(desiredColumn)) {
+					if !g.sqliteCanRenameColumn(*renameFromColumn, desiredColumn) {
 
 						action, err := g.addColumn(desiredColumn, true, columnPosition{})
 						if err != nil {
@@ -7482,8 +7493,8 @@ func (g *Generator) areSamePrimaryKeyColumns(indexA Index, indexB Index) bool {
 			dirB = AscScr
 		}
 
-		normalizedA := g.formatIndexExprForComparison(indexA.columns[i].columnExpr)
-		normalizedB := g.formatIndexExprForComparison(indexB.columns[i].columnExpr)
+		normalizedA := g.formatIndexExprForComparison(nil, indexA.columns[i].columnExpr)
+		normalizedB := g.formatIndexExprForComparison(nil, indexB.columns[i].columnExpr)
 		if normalizedA != normalizedB || dirA != dirB {
 			return false
 		}
@@ -7576,8 +7587,8 @@ func (g *Generator) areSameIndexes(columns map[string]*Column, indexA Index, ind
 		// TODO: check length?
 		var normalizedA, normalizedB string
 		typedA, typedB := g.typed(indexA.columns[i].columnExpr, indexB.columns[i].columnExpr)
-		normalizedA = g.formatIndexExprForComparison(typedA)
-		normalizedB = g.formatIndexExprForComparison(typedB)
+		normalizedA = g.formatIndexExprForComparison(columns, typedA)
+		normalizedB = g.formatIndexExprForComparison(columns, typedB)
 		if normalizedA != normalizedB ||
 			indexAColumn.direction != indexB.columns[i].direction {
 			return false
@@ -7655,7 +7666,16 @@ func (g *Generator) areSameIndexes(columns map[string]*Column, indexA Index, ind
 	return true
 }
 
-func (g *Generator) formatIndexExprForComparison(expr parser.Expr) string {
+func (g *Generator) formatIndexExprForComparison(columns map[string]*Column, expr parser.Expr) string {
+	// Fold SQLite column names without confusing a quoted column such as "NULL"
+	// with the SQL expression NULL.
+	if col, ok := expr.(*parser.ColName); ok && g.mode == GeneratorModeSQLite3 && col.Qualifier.IsEmpty() {
+		if col.Name.Quoted && g.findColumnByName(columns, col.Name) == nil {
+			// SQLite accepts an unresolved double-quoted name as a string literal.
+			return g.formatLegacyExprForComparison(parser.NewStrVal(col.Name.Name))
+		}
+		return g.forceEscapeSQLName(parser.FoldASCII(col.Name.Name))
+	}
 	normalized := normalizeExpr(expr, g.mode)
 
 	if !g.legacyIgnoreQuotes {
@@ -7873,7 +7893,7 @@ func (g *Generator) areSamePolicies(policyA, policyB Policy) bool {
 func (g *Generator) normalizeReferenceOption(action string) string {
 	if g.mode == GeneratorModeMysql && action == "" {
 		return "RESTRICT"
-	} else if (g.mode == GeneratorModePostgres || g.mode == GeneratorModeMssql) && action == "" {
+	} else if (g.mode == GeneratorModePostgres || g.mode == GeneratorModeMssql || g.mode == GeneratorModeSQLite3) && action == "" {
 		return "NO ACTION"
 	} else {
 		return action
@@ -8150,9 +8170,24 @@ func FilterObjects(ddls []DDL, config database.GeneratorConfig, mode GeneratorMo
 		return filtered
 	}
 
-	declared := createdObjectNames(ddls, config)
+	// Keep the existing filter keys for other dialects. SQLite must distinguish
+	// tables whose names differ only in non-ASCII letters.
+	keyMode := GeneratorModePostgres
+	if mode == GeneratorModeSQLite3 {
+		keyMode = mode
+	}
+	objectKey := func(name QualifiedName) string {
+		return normalizeNameKey(name, "", keyMode, config.LegacyIgnoreQuotes, 0)
+	}
+	collect := func(stmts []DDL) map[string]bool {
+		if mode == GeneratorModeSQLite3 {
+			return createdObjectNamesByKey(stmts, objectKey)
+		}
+		return createdObjectNames(stmts, config)
+	}
+	declared := collect(ddls)
 	dropped := maps.Clone(declared)
-	for name := range util.CanonicalMapIter(createdObjectNames(filtered, config)) {
+	for name := range util.CanonicalMapIter(collect(filtered)) {
 		delete(dropped, name)
 	}
 
@@ -8164,7 +8199,7 @@ func FilterObjects(ddls []DDL, config database.GeneratorConfig, mode GeneratorMo
 	// object out, and the statements it still carries for it have to go the same way as the ones
 	// the other schema carries, or the two stop agreeing about an object neither manages.
 	excluded := func(name database.QualifiedName) bool {
-		key := normalizeNameKey(name, "", GeneratorModePostgres, config.LegacyIgnoreQuotes, 0)
+		key := objectKey(name)
 		if declared[key] {
 			return dropped[key]
 		}
@@ -8178,12 +8213,12 @@ func FilterObjects(ddls []DDL, config database.GeneratorConfig, mode GeneratorMo
 		case *SetTableOwner:
 			// An owner statement whose object was never created stays, so that aggregation still
 			// reports it as performed before CREATE TABLE.
-			if dropped[normalizeNameKey(stmt.tableName, "", GeneratorModePostgres, config.LegacyIgnoreQuotes, 0)] {
+			if dropped[objectKey(stmt.tableName)] {
 				continue
 			}
 		case *SetColumnStatistics:
 			// A statistics target goes with its table the same way.
-			if dropped[normalizeNameKey(stmt.tableName, "", GeneratorModePostgres, config.LegacyIgnoreQuotes, 0)] {
+			if dropped[objectKey(stmt.tableName)] {
 				continue
 			}
 		case *Trigger:
@@ -8296,15 +8331,21 @@ func qualifiedNameOf(object []Ident) (database.QualifiedName, bool) {
 
 // createdObjectNames collects the names of the tables and views that the DDLs create.
 func createdObjectNames(ddls []DDL, config database.GeneratorConfig) map[string]bool {
+	return createdObjectNamesByKey(ddls, func(name QualifiedName) string {
+		return normalizeNameKey(name, "", GeneratorModePostgres, config.LegacyIgnoreQuotes, 0)
+	})
+}
+
+func createdObjectNamesByKey(ddls []DDL, objectKey func(QualifiedName) string) map[string]bool {
 	names := map[string]bool{}
 	for _, ddl := range ddls {
 		switch stmt := ddl.(type) {
 		case *CreateTable:
-			names[normalizeNameKey(stmt.table.name, "", GeneratorModePostgres, config.LegacyIgnoreQuotes, 0)] = true
+			names[objectKey(stmt.table.name)] = true
 		case *CreatePartitionOf:
-			names[normalizeNameKey(stmt.tableName, "", GeneratorModePostgres, config.LegacyIgnoreQuotes, 0)] = true
+			names[objectKey(stmt.tableName)] = true
 		case *View:
-			names[normalizeNameKey(stmt.name, "", GeneratorModePostgres, config.LegacyIgnoreQuotes, 0)] = true
+			names[objectKey(stmt.name)] = true
 		}
 	}
 	return names

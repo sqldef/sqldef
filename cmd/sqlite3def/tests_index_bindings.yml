@@ -1,0 +1,57 @@
+IndexStringBecomesColumnWithoutDrop:
+  legacy_ignore_quotes: false
+  enable_drop: false
+  current: |
+    CREATE TABLE t (id INTEGER PRIMARY KEY);
+    CREATE INDEX idx ON t ("QTY");
+  desired: |
+    CREATE TABLE t (id INTEGER PRIMARY KEY, qty INTEGER);
+    CREATE INDEX idx ON t (qty);
+  error: 'sqlite3def cannot add column "QTY" to table "t" because index "idx" would read the column instead of a string literal. Use --enable-drop to drop the index first'
+
+IndexStringCase:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id INTEGER PRIMARY KEY);
+    CREATE INDEX idx ON t ("QTY");
+  desired: |
+    CREATE TABLE t (id INTEGER PRIMARY KEY);
+    CREATE INDEX idx ON t ("qty");
+  up: |
+    DROP INDEX idx;
+    CREATE INDEX idx ON t ("qty");
+  down: |
+    DROP INDEX idx;
+    CREATE INDEX idx ON t ("QTY");
+
+IndexColumnCase:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (qty INTEGER);
+    CREATE INDEX idx ON t ("QTY");
+  desired: |
+    CREATE TABLE t (qty INTEGER);
+    CREATE INDEX idx ON t (qty);
+
+PartialIndexStringBecomesColumnWithoutDrop:
+  enable_drop: false
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id INTEGER PRIMARY KEY);
+    CREATE INDEX idx ON t (id) WHERE "QTY" = 7;
+  desired: |
+    CREATE TABLE t (id INTEGER PRIMARY KEY, qty INTEGER);
+    CREATE INDEX idx ON t (id) WHERE "QTY" = 7;
+  error: 'sqlite3def cannot add column "QTY" to table "t" because index "idx" would read the column instead of a string literal. Use --enable-drop to drop the index first'
+
+IndexColumnBecomesStringWithoutDrop:
+  legacy_ignore_quotes: false
+  enable_drop: false
+  current: |
+    CREATE TABLE t (old_qty INTEGER);
+    CREATE UNIQUE INDEX idx ON t ("OLD_QTY");
+  desired: |
+    CREATE TABLE t (qty INTEGER -- @renamed from=old_qty
+    );
+    CREATE UNIQUE INDEX idx ON t ("old_qty");
+  error: 'sqlite3def cannot change index "idx" on table "t" from a column reference to the string "old_qty" without rebuilding it. Use --enable-drop to drop the index first'
