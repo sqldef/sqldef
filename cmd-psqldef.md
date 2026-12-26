@@ -643,24 +643,36 @@ CREATE SEQUENCE "public"."app_group_f_group_no_seq" AS bigint START WITH 1 INCRE
 CREATE TABLE "public"."app_group" (
     "f_app_group_no" bigint NOT NULL DEFAULT nextval('app_group_f_group_no_seq'::regclass)
 );
+
+ALTER SEQUENCE "public"."app_group_f_group_no_seq" OWNED BY "public"."app_group"."f_app_group_no";
 ```
 
 Exporting it as `bigserial` instead would drop the name, and a database rebuilt from that export would get a sequence called `app_group_f_app_group_no_seq`, breaking anything that names the original.
 
-psqldef never drops a sequence. One that the schema file does not declare is left alone, even with `--enable-drop`.
+PostgreSQL drops an owned sequence when its column is dropped. A default that calls `nextval()` does not establish that dependency. A column can own a sequence even without a default. `--export` reads the dependency from `pg_depend` and writes `ALTER SEQUENCE ... OWNED BY` after the table, so the default can refer to the sequence and the sequence can then refer to the column.
+
+For a declared sequence, use `ALTER SEQUENCE s OWNED BY [schema.]table.column` to set or move the dependency, or `ALTER SEQUENCE s OWNED BY NONE` to remove it. Declare the target table and column in the desired schema. The table and sequence must be in the same schema and have the same role owner. The role is managed separately with `manage.owner` and `OWNER TO`. Changing just the dependency preserves the sequence value.
+
+Omitting `OWNED BY` keeps the existing dependency, so older schema files still work. When the plan drops an owning column and the file still declares the sequence without a binding, psqldef detaches it first. This includes dropping a parent column inherited by a partition. psqldef never emits `DROP SEQUENCE`. An undeclared sequence may still disappear when PostgreSQL drops its owning column.
+
+Table filters also exclude bindings to those tables. When reading a live database, psqldef uses the catalog to check whether a planned drop would remove an excluded sequence. For example, dropping a parent column can remove a sequence owned by a partition in another schema. In that case psqldef rejects the plan before executing any DDL. A partition-local default such as `nextval('c_id_seq')` can hide the dependency from the schema export. The live check still considers it.
+
+For ordinary `INHERITS`, the live check covers a column inherited directly from a single parent with no local definition. Check deeper inheritance chains and multiple parents manually before dropping a column. An offline diff can only check dependencies recorded in its input.
+
+Sequence filters and `OWNED BY` resolve unquoted PostgreSQL names in lowercase. Quoted names keep their case. For example, `T.id` refers to `t.id`, while `t."ID"` names a different column. An unqualified sequence uses the exact schema name returned by `current_schema()`.
 
 These are not covered:
 
-- `OWNED BY` a column. `CREATE SEQUENCE ... OWNED BY table.column` is an error, and `--export` does not write which column owns a sequence. PostgreSQL drops an owned sequence along with its column; psqldef detaches it first when the schema declares the sequence and no other column draws from it.
+- Inline `CREATE SEQUENCE ... OWNED BY table.column`. Use a separate `ALTER SEQUENCE` after declaring the table.
+- Setting a new binding to a view or to a child declared with `CREATE TABLE ... PARTITION OF`. An existing binding can be exported, but applying that export to a fresh database with psqldef reports an error.
+- Sequence management with `PSQLDEF_PARSER=pgquery`. This mode ignores sequence declarations and rejects explicit `ALTER SEQUENCE ... OWNED BY`. Use the generic parser to export and manage sequence bindings.
 - The sequences of `IDENTITY` columns, because `GENERATED AS IDENTITY` names no sequence. A renamed `IDENTITY` column's sequence name is not preserved.
 - `COMMENT ON SEQUENCE` for the sequence of a `serial` or `IDENTITY` column, which is an error.
 - Carrying values over. A `serial` column whose schema names a sequence that does not exist yet, as in an export from a database where the column was renamed, moves to a new sequence that starts from its `START` value. psqldef logs a warning; set the value with `setval()`.
 - Options that exclude the current value of a sequence, such as raising `MINVALUE` above it. PostgreSQL refuses them, and psqldef does not restart a sequence.
 - A `search_path` of several schemas. PostgreSQL writes a sequence in any of them without its schema, so such an export needs the same `search_path` where it is applied.
 
-A sequence is created before the tables, because a column's `DEFAULT nextval()` needs it to exist already. With `manage.owner`, its owner is managed with `ALTER SEQUENCE ... OWNER TO`.
-
-`manage.sequence` restricts sequence management to those matching a rule, leaving everything else untouched. This is useful when some sequences are maintained outside of psqldef:
+`manage.sequence` restricts sequence management to those matching a rule, leaving everything else untouched. Rules match the sequence name as PostgreSQL resolves it. For example, a rule for `s` matches `public.S` and `public."s"`. It excludes `public."S"`, even in legacy quoting mode.
 
 ```yaml
 manage:

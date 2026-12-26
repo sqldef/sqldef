@@ -385,9 +385,10 @@ func (s addEnumValueStatement) Render() string {
 // MAXVALUE that excludes the sequence's current value is refused by PostgreSQL itself.
 type alterSequenceStatement struct {
 	statementDefaults
-	d        dialect
-	sequence QualifiedName
-	options  []string
+	d              dialect
+	sequence       QualifiedName
+	options        []string
+	changesBinding bool
 }
 
 func (s alterSequenceStatement) Render() string {

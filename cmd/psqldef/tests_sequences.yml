@@ -541,3 +541,87 @@ SerialColumnAndItsSequenceDeclared:
     CREATE SEQUENCE a_id_seq;
     CREATE TABLE a (id serial NOT NULL);
   error: "CREATE SEQUENCE public.a_id_seq declares the sequence that the serial column public.a.id creates"
+
+SequenceOwnedByColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE SEQUENCE "Ticket.No";
+    CREATE TABLE tickets ("Id" bigint, n bigint DEFAULT nextval('"Ticket.No"'));
+    ALTER SEQUENCE "Ticket.No" OWNED BY NONE;
+  desired: |
+    CREATE SEQUENCE "Ticket.No";
+    CREATE TABLE tickets ("Id" bigint, n bigint DEFAULT nextval('"Ticket.No"'));
+    ALTER SEQUENCE "Ticket.No" OWNED BY tickets."Id";
+  up: |
+    ALTER SEQUENCE public."Ticket.No" OWNED BY public.tickets."Id";
+  down: |
+    ALTER SEQUENCE public."Ticket.No" OWNED BY NONE;
+
+SequenceOwnedByReplacementColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE SEQUENCE s;
+    CREATE TABLE t (a bigint, n text);
+    ALTER SEQUENCE s OWNED BY t.a;
+  desired: |
+    CREATE SEQUENCE s;
+    CREATE TABLE t (b bigint, n text);
+    ALTER SEQUENCE s OWNED BY public.t.b;
+  up: |
+    ALTER TABLE public.t ADD COLUMN b bigint;
+    ALTER SEQUENCE public.s OWNED BY public.t.b;
+    ALTER TABLE public.t DROP COLUMN a;
+  down: |
+    ALTER TABLE public.t ADD COLUMN a bigint;
+    ALTER SEQUENCE public.s OWNED BY public.t.a;
+    ALTER TABLE public.t DROP COLUMN b;
+
+SequenceOwnedByOmitted:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE SEQUENCE s;
+    CREATE TABLE t (id bigint, n bigint DEFAULT nextval('s'));
+    ALTER SEQUENCE s OWNED BY t.id;
+  desired: |
+    CREATE SEQUENCE s;
+    CREATE TABLE t (id bigint, n bigint DEFAULT nextval('s'));
+  up: ""
+  down: ""
+
+SequenceOwnedByDifferentRole:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE SEQUENCE s;
+    CREATE TABLE t (id bigint);
+    ALTER TABLE t OWNER TO readonly_user;
+  desired: |
+    CREATE SEQUENCE s;
+    CREATE TABLE t (id bigint);
+    ALTER SEQUENCE s OWNED BY t.id;
+  error: "sequence public.s and table public.t must have the same owner"
+
+SequenceOwnedByUnmanagedDrop:
+  legacy_ignore_quotes: false
+  manage:
+    sequence:
+      - target: other
+  current: |
+    CREATE SEQUENCE s;
+    CREATE TABLE t (id bigint);
+    ALTER SEQUENCE s OWNED BY t.id;
+  desired: ""
+  error: "dropping public.t.id would drop unmanaged sequence public.s"
+
+SequenceOwnedByImplicitRoleChange:
+  legacy_ignore_quotes: false
+  manage:
+    owner: true
+  current: |
+    CREATE SEQUENCE s;
+    CREATE TABLE t (id bigint);
+    ALTER SEQUENCE s OWNED BY t.id;
+  desired: |
+    CREATE SEQUENCE s;
+    CREATE TABLE t (id bigint);
+    ALTER SEQUENCE s OWNER TO readonly_user;
+  error: "sequence public.s and table public.t must have the same owner"

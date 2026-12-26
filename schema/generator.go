@@ -127,6 +127,7 @@ type Generator struct {
 	desiredSequences []*CreateSequence
 	currentSequences []*CreateSequence
 	sequenceUsers    []sequenceUser // in the current schema
+	sequenceOwners   []sequenceOwner
 
 	desiredPartitionOfs []*CreatePartitionOf
 	currentPartitionOfs []*CreatePartitionOf
@@ -208,7 +209,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	if err != nil {
 		return nil, err
 	}
-	sequenceUsers := collectSequenceUsers(currentDDLs, mode)
+	unfilteredCurrent := currentDDLs
 	currentDDLs = FilterObjects(currentDDLs, config, mode, defaultSchema)
 	currentDDLs = FilterSchemas(currentDDLs, config)
 	currentDDLs = FilterPrivileges(currentDDLs, config)
@@ -277,12 +278,13 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 		postgresIndexPlans:  make(map[string]*postgresIndexMatchPlan),
 	}
 	if mode == GeneratorModePostgres {
+		generator.sequenceUsers = collectSequenceUsers(unfilteredCurrent, mode)
+		generator.collectSequenceOwners(unfilteredCurrent)
 		generator.desiredSizedVarcharColumns = sizedVarcharColumns(desiredAggregated.Tables, mode)
 		generator.resolveExpressionTypes()
 	}
 	// Build index-to-table mapping before any tables are dropped
 	generator.buildIndexToTableMap()
-	generator.sequenceUsers = sequenceUsers
 	for _, user := range collectSequenceUsers(desiredDDLs, mode) {
 		if user.serial && generator.findSequenceByName(generator.desiredSequences, user.sequence) != nil {
 			return nil, fmt.Errorf("CREATE SEQUENCE %s declares the sequence that the serial column %s.%s creates", user.sequence.RawString(), user.table.RawString(), user.column.Name)
@@ -320,6 +322,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	ownerDDLs := []statement{} // Owners must come after CREATE VIEW, which resets them
 	// PostgreSQL refuses to give a sequence another owner than that of the table it is tied to
 	sequenceOwnerDDLs := []statement{}
+	sequenceBindings := []statement{}
 	metadataDDLs := []statement{}
 
 	// bulkAlter fuses per-table ALTER TABLE actions when --bulk-alter is set (MySQL only).
@@ -501,6 +504,18 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 			interDDLs = append(interDDLs, domainDDLs...)
 		case *CreateSequence:
 			interDDLs = append(interDDLs, g.generateDDLsForCreateSequence(desired)...)
+			detach, bind, err := g.sequenceBinding(desired)
+			if err != nil {
+				return nil, err
+			}
+			if detach {
+				interDDLs = append(interDDLs, g.alterSequenceOwnership(desired.name, nil))
+			}
+			if bind != nil {
+				sequenceBindings = append(sequenceBindings, bind)
+			}
+		case *SetSequenceOwnedBy:
+			// Already folded into the declaration by aggregateDDLsToSchema.
 		case *Comment:
 			commentDDLs, err := g.generateDDLsForComment(desired)
 			if err != nil {
@@ -559,6 +574,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	// After viewDDLs: a recreated view is owned by the connecting role until this runs.
 	ddls = append(ddls, ownerDDLs...)
 	ddls = append(ddls, sequenceOwnerDDLs...)
+	ddls = append(ddls, sequenceBindings...)
 	ddls = append(ddls, indexDDLs...)
 	ddls = append(ddls, indexCommentDDLs...) // Index comments must come after CREATE INDEX
 	ddls = append(ddls, foreignKeyDDLs...)
@@ -998,6 +1014,10 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 		if heldBack(g.config, ddl) {
 			ddls[i] = skipped{ddl}
 		}
+	}
+	ddls, err := g.protectSequenceOwners(ddls)
+	if err != nil {
+		return nil, err
 	}
 	return renderStatements(ddls, generatorModeToParserMode(g.mode)), nil
 }
@@ -3617,7 +3637,7 @@ func (g *Generator) generateDDLsForCreateSequence(desired *CreateSequence) []sta
 
 	if currentSequence := g.findSequenceByName(g.currentSequences, desired.name); currentSequence != nil {
 		if options := sequenceOptionChanges(currentSequence.options, desired.options); len(options) > 0 {
-			ddls = append(ddls, alterSequenceStatement{d: g.dialect, sequence: desired.name, options: options})
+			ddls = append(ddls, alterSequenceStatement{d: g.dialect, sequence: foldedQualifiedName(desired.name), options: options})
 		}
 	} else if g.isSerialSequence(desired.name) {
 		if options := sequenceOptionChanges(&Sequence{}, desired.options); len(options) > 0 {
@@ -3625,9 +3645,6 @@ func (g *Generator) generateDDLsForCreateSequence(desired *CreateSequence) []sta
 		}
 	} else {
 		ddls = append(ddls, inputStatement{statement: desired.statement})
-	}
-	if g.losesOwner(desired.name) {
-		ddls = append(ddls, alterSequenceStatement{d: g.dialect, sequence: desired.name, options: []string{"OWNED BY NONE"}})
 	}
 	if g.findSequenceByName(g.desiredSequences, desired.name) == nil {
 		g.desiredSequences = append(g.desiredSequences, desired)
@@ -4697,6 +4714,12 @@ func (g *Generator) qualifiedNamesEqual(a, b QualifiedName) bool {
 // the default schema appears without quotes. For non-default schemas, the original
 // quote status is preserved.
 func (d dialect) normalizeDefaultSchema(schema Ident) Ident {
+	if d.mode == GeneratorModePostgres {
+		if schema.IsEmpty() || schema.Quoted && schema.Name == d.defaultSchema {
+			return defaultSchemaIdent(d.mode, d.defaultSchema)
+		}
+		return schema
+	}
 	if schema.IsEmpty() {
 		return Ident{Name: d.defaultSchema, Quoted: false}
 	}
@@ -4840,6 +4863,9 @@ func aggregateDDLsToSchema(ddls []DDL, mode GeneratorMode, defaultSchema string,
 		Privileges:   []*GrantPrivilege{},
 	}
 
+	findSequence := func(name QualifiedName) *CreateSequence {
+		return findSequenceQuoteAware(aggregated.Sequences, name, defaultSchema, mode, legacyIgnoreQuotes, mysqlLowerCaseTableNames)
+	}
 	for _, ddl := range ddls {
 		switch stmt := ddl.(type) {
 		case *CreateTable:
@@ -4904,15 +4930,19 @@ func aggregateDDLsToSchema(ddls []DDL, mode GeneratorMode, defaultSchema string,
 			}
 
 			table.policies = append(table.policies, stmt.policy)
+		case *SetSequenceOwnedBy:
+			sequence := findSequence(stmt.sequence)
+			if sequence == nil {
+				return nil, fmt.Errorf("ALTER SEQUENCE ... OWNED BY requires CREATE SEQUENCE: %s", ddl.Statement())
+			}
+			sequence.ownedBy = stmt
 		case *SetTableOwner:
 			if stmt.sequence {
-				index := slices.IndexFunc(aggregated.Sequences, func(sequence *CreateSequence) bool {
-					return qualifiedNamesEqual(sequence.name, stmt.tableName, defaultSchema, mode, legacyIgnoreQuotes, mysqlLowerCaseTableNames)
-				})
-				if index < 0 {
+				sequence := findSequence(stmt.tableName)
+				if sequence == nil {
 					return nil, fmt.Errorf("ALTER SEQUENCE ... OWNER TO performed before CREATE SEQUENCE: %s", ddl.Statement())
 				}
-				aggregated.Sequences[index].owner = stmt.owner
+				sequence.owner = stmt.owner
 			} else if table := findTableQuoteAware(aggregated.Tables, stmt.tableName, defaultSchema, mode, legacyIgnoreQuotes, mysqlLowerCaseTableNames); table != nil {
 				table.owner = stmt.owner
 			} else if view := findViewQuoteAware(aggregated.Views, stmt.tableName, defaultSchema, mode, legacyIgnoreQuotes, mysqlLowerCaseTableNames); view != nil {
@@ -6158,8 +6188,17 @@ func (g *Generator) findDomainByName(domains []*Domain, name QualifiedName) *Dom
 
 // findSequenceByName finds a sequence using quote-aware comparison including schema
 func (g *Generator) findSequenceByName(sequences []*CreateSequence, name QualifiedName) *CreateSequence {
+	return findSequenceQuoteAware(sequences, name, g.defaultSchema, g.mode, g.legacyIgnoreQuotes, g.config.MysqlLowerCaseTableNames)
+}
+
+func findSequenceQuoteAware(sequences []*CreateSequence, name QualifiedName, defaultSchema string, mode GeneratorMode, legacyIgnoreQuotes bool, mysqlLowerCaseTableNames int) *CreateSequence {
+	// Sequence rules and OWNED BY must distinguish s from "S" even when
+	// legacy output quotes every identifier.
+	if mode == GeneratorModePostgres {
+		legacyIgnoreQuotes = false
+	}
 	for _, sequence := range sequences {
-		if g.qualifiedNamesEqual(sequence.name, name) {
+		if qualifiedNamesEqual(sequence.name, name, defaultSchema, mode, legacyIgnoreQuotes, mysqlLowerCaseTableNames) {
 			return sequence
 		}
 	}
@@ -8593,10 +8632,10 @@ func FilterFunctions(ddls []DDL, config database.GeneratorConfig, defaultSchema 
 	return filtered
 }
 
-// FilterSequences drops the CREATE SEQUENCE, OWNER TO and COMMENT ON SEQUENCE DDLs of sequences
+// FilterSequences drops the declarations, owners, column dependencies and comments of sequences
 // manage.sequence does not manage, on both the desired and the current side, so an
 // unmanaged sequence takes no part in the diff (allow-list model). With manage.sequence
-// unset every sequence is managed, which is the behavior without this setting.
+// unset every sequence in target_schema is managed, or all schemas if neither is set.
 //
 // A rule's target is matched against the sequence name alone, and manage.sequence is scoped
 // by schema the same way manage.function is: see inManagedSchema. Sequences in a schema the
@@ -8608,33 +8647,28 @@ func FilterFunctions(ddls []DDL, config database.GeneratorConfig, defaultSchema 
 // for enable_drop to hold back and whose wording cannot be restored from a declaration
 // that was never made.
 func FilterSequences(ddls []DDL, config database.GeneratorConfig, defaultSchema string) []DDL {
-	if config.ManageSequences == nil {
+	if config.ManageSequences == nil && config.TargetSchema == nil {
 		return ddls
 	}
 
-	filtered := []DDL{}
+	filtered := make([]DDL, 0, len(ddls))
 	for _, ddl := range ddls {
+		var sequence QualifiedName
 		switch stmt := ddl.(type) {
 		case *CreateSequence:
-			if !isManagedSequence(config, defaultSchema, stmt.name.Schema.Name, stmt.name.Name.Name) {
-				slog.Debug("sequence is not managed by any manage.sequence rule; excluding it", "schema", stmt.name.Schema.Name, "sequence", stmt.name.Name.Name)
-				continue
-			}
+			sequence = stmt.name
+		case *SetSequenceOwnedBy:
+			sequence = stmt.sequence
 		case *SetTableOwner:
-			if stmt.sequence && !isManagedSequence(config, defaultSchema, stmt.tableName.Schema.Name, stmt.tableName.Name.Name) {
-				continue
+			if stmt.sequence {
+				sequence = stmt.tableName
 			}
 		case *Comment:
-			if stmt.comment.ObjectType == "OBJECT_SEQUENCE" && len(stmt.comment.Object) > 0 {
-				schema := ""
-				if len(stmt.comment.Object) >= 2 {
-					schema = stmt.comment.Object[len(stmt.comment.Object)-2].Name
-				}
-				name := stmt.comment.Object[len(stmt.comment.Object)-1].Name
-				if !isManagedSequence(config, defaultSchema, schema, name) {
-					continue
-				}
-			}
+			sequence, _ = commentedSequence(stmt)
+		}
+		if !sequence.IsEmpty() && !isManagedSequence(config, defaultSchema, foldedIdentName(sequence.Schema), foldedIdentName(sequence.Name)) {
+			slog.Debug("sequence is outside the managed scope", "sequence", sequence.RawString())
+			continue
 		}
 		filtered = append(filtered, ddl)
 	}
@@ -8677,6 +8711,9 @@ func sequenceDefaultBounds(current, desired *Sequence) (int64, int64) {
 func isManagedSequence(config database.GeneratorConfig, defaultSchema, schema, name string) bool {
 	if !inManagedSchema(config, defaultSchema, schema) {
 		return false
+	}
+	if config.ManageSequences == nil {
+		return true
 	}
 	_, matched := matchManageObjectRule(*config.ManageSequences, name)
 	return matched

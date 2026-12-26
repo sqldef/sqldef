@@ -920,7 +920,8 @@ type DDL struct {
 	Extension     *Extension
 	Schema        *Schema
 	Grant         *Grant
-	OwnerRole     Ident // for SetTableOwner (ALTER TABLE ... OWNER TO)
+	OwnerRole     Ident    // ALTER TABLE or ALTER SEQUENCE ... OWNER TO
+	OwnedBy       *ColName // ALTER SEQUENCE ... OWNED BY, nil for NONE
 	// for SetColumnStatistics (ALTER TABLE ... ALTER COLUMN ... SET STATISTICS)
 	ColumnStatistics *ColumnStatistics
 }
@@ -981,6 +982,7 @@ const (
 	SetTableOwner
 	SetSequenceOwner
 	SetColumnStatistics
+	SetSequenceOwnedBy
 )
 
 // View types

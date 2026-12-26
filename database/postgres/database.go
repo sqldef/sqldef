@@ -39,6 +39,8 @@ type PostgresDatabase struct {
 	hasConperiod     *bool           // cached: whether pg_constraint has conperiod column (PG18+)
 	hasIndnkeyatts   *bool           // cached: whether pg_index has indnkeyatts column (PG11+)
 	defaultOpclasses map[string]bool // cached: see defaultOperatorClasses()
+
+	sequenceDependencies database.PostgresSequenceDependencies
 }
 
 func NewDatabase(config database.Config) (database.Database, error) {
@@ -51,6 +53,9 @@ func NewDatabase(config database.Config) (database.Database, error) {
 	return &PostgresDatabase{
 		db:     db,
 		config: config,
+		generatorConfig: database.GeneratorConfig{
+			PostgresRelationOwners: make(map[[2]string]string),
+		},
 	}, nil
 }
 
@@ -59,9 +64,12 @@ func (d *PostgresDatabase) SetGeneratorConfig(config database.GeneratorConfig) {
 		d.defaultOpclasses = map[string]bool{}
 	}
 	config.PostgresDefaultOperatorClasses = d.defaultOpclasses
+	config.PostgresRelationOwners = d.generatorConfig.PostgresRelationOwners
+	config.PostgresSequenceDependencies = &d.sequenceDependencies
 	config.PostgresDatePartIsExtractAlias = false
+	config.PostgresCurrentUser = ""
 	var serverVersionNum int
-	if err := d.db.QueryRow("SHOW server_version_num").Scan(&serverVersionNum); err != nil {
+	if err := d.db.QueryRow("SELECT current_setting('server_version_num'), current_user").Scan(&serverVersionNum, &config.PostgresCurrentUser); err != nil {
 		slog.Warn(
 			"Failed to get PostgreSQL server_version_num; EXTRACT and date_part are compared as different expressions",
 			"error", err,
@@ -201,6 +209,11 @@ func (d *PostgresDatabase) ExportDDLs() (string, error) {
 	// The generator compares the exported DDLs right after this, so the catalog is read here to
 	// pick up operator classes registered since the generator config was built.
 	d.refreshDefaultOperatorClasses()
+	clear(d.generatorConfig.PostgresRelationOwners)
+	d.sequenceDependencies = database.PostgresSequenceDependencies{
+		PartitionParents: make(map[[2]string]QualifiedName),
+		InheritedFrom:    make(map[[2]string]QualifiedName),
+	}
 
 	var ddls []string
 
@@ -228,7 +241,7 @@ func (d *PostgresDatabase) ExportDDLs() (string, error) {
 	}
 	ddls = append(ddls, domainDDLs...)
 
-	sequenceDDLs, err := d.sequences()
+	sequenceDDLs, ownedByDDLs, err := d.sequences()
 	if err != nil {
 		return "", err
 	}
@@ -296,6 +309,13 @@ func (d *PostgresDatabase) ExportDDLs() (string, error) {
 		return "", err
 	}
 	ddls = append(ddls, ownerDDLs...)
+	// A default may need the sequence before CREATE TABLE, but OWNED BY needs both
+	// objects to exist and to have the same role owner.
+	// Pgquery-only mode ignores CREATE SEQUENCE. Omit the catalog binding there
+	// so an explicit OWNED BY in the input can still be rejected.
+	if parserModeFromEnv() != PsqldefParserModePgquery {
+		ddls = append(ddls, ownedByDDLs...)
+	}
 
 	return strings.Join(ddls, "\n\n"), nil
 }
@@ -471,7 +491,8 @@ func (d *PostgresDatabase) tableNames() ([]string, error) {
 	}
 
 	query := fmt.Sprintf(`
-		SELECT n.nspname AS table_schema, relname AS table_name FROM pg_catalog.pg_class c
+		SELECT n.nspname AS table_schema, c.relname AS table_name, pg_get_userbyid(c.relowner)
+		FROM pg_catalog.pg_class c
 		INNER JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
 		WHERE n.nspname NOT IN ('information_schema', 'pg_catalog', 'sys')
 		AND %s
@@ -489,13 +510,14 @@ func (d *PostgresDatabase) tableNames() ([]string, error) {
 
 	tables := []string{}
 	for rows.Next() {
-		var schema, name string
-		if err := rows.Scan(&schema, &name); err != nil {
+		var schema, name, owner string
+		if err := rows.Scan(&schema, &name, &owner); err != nil {
 			return nil, err
 		}
 		if d.config.TargetSchema != nil && !slices.Contains(d.config.TargetSchema, schema) {
 			continue
 		}
+		d.generatorConfig.PostgresRelationOwners[[2]string{schema, name}] = owner
 		tables = append(tables, schema+"."+name)
 	}
 	if err := rows.Err(); err != nil {
@@ -543,6 +565,9 @@ func (d *PostgresDatabase) partitionChildTables() ([]string, error) {
 		if err := rows.Scan(&partitionSchema, &partitionName, &parentSchema, &parentName, &partitionBound); err != nil {
 			return nil, err
 		}
+		// A parent drop reaches children outside target_schema too. Pgquery
+		// also loses PARTITION OF on children that are visible.
+		d.sequenceDependencies.PartitionParents[[2]string{partitionSchema, partitionName}] = catalogName(parentSchema, parentName)
 		if d.config.TargetSchema != nil && !slices.Contains(d.config.TargetSchema, partitionSchema) {
 			continue
 		}
@@ -833,27 +858,14 @@ func (d *PostgresDatabase) types() ([]string, error) {
 	return ddls, nil
 }
 
-// sequences returns the CREATE SEQUENCE statements of the sequences that a schema file has
-// to declare by name. A sequence that carries the name schema.SerialSequenceName gives it is left
-// out: the serial or IDENTITY column that created it already declares it, and emitting it
-// here as well would declare the same object twice.
-//
-// A sequence whose name differs from that -- a column renamed after creation leaves one
-// behind -- is emitted by name. Without this, the export of such a table does not describe
-// it: see the comment on schema.SerialSequenceName. OWNED BY is not part of what is emitted, so
-// the column keeps the sequence by naming it in its DEFAULT and not through pg_depend: the
-// comment on the statement below says why, and what that costs.
-//
-// Ownership is read from pg_depend, the same place getColumnsForTables reads it from, with
-// the direction reversed: there the question is whether the sequence behind a column's
-// default belongs to that column, here it is whether any column at all claims this
-// sequence. deptype 'a' covers serial, 'i' covers IDENTITY.
-//
-// IDENTITY is always left out, whatever its sequence is called. The sequence of an IDENTITY
-// column cannot be declared separately -- GENERATED AS IDENTITY names no sequence and
-// CREATE SEQUENCE cannot create one that an IDENTITY column would adopt -- so emitting it
-// would produce a schema file that does not apply.
-func (d *PostgresDatabase) sequences() ([]string, error) {
+func catalogName(schema, name string) QualifiedName {
+	return QualifiedName{Schema: NewIdentWithQuoteDetected(schema), Name: NewIdentWithQuoteDetected(name)}
+}
+
+// sequences returns declarations and, separately, the OWNED BY statements that
+// must follow the tables. A column can own a sequence it never uses. Its default
+// matters only to decide whether the column already declares it as serial.
+func (d *PostgresDatabase) sequences() ([]string, []string, error) {
 	rows, err := d.db.Query(`
 		SELECT n.nspname AS sequence_schema,
 		       c.relname AS sequence_name,
@@ -868,32 +880,47 @@ func (d *PostgresDatabase) sequences() ([]string, error) {
 		       obj_description(c.oid, 'pg_class') AS sequence_comment,
 		       owner.table_name,
 		       owner.column_name,
-		       owner.deptype
+		       owner.deptype,
+		       owner.serial_default,
+		       owner.relispartition,
+		       owner.parent_schema,
+		       owner.parent_name
 		  FROM pg_class c
 		  JOIN pg_namespace n ON n.oid = c.relnamespace
 		  JOIN pg_sequence s ON s.seqrelid = c.oid
 		  LEFT JOIN (
 		    SELECT dep.objid AS sequence_oid,
 		           tc.relname AS table_name,
+		           tc.relispartition,
+		           pn.nspname AS parent_schema,
+		           parent.relname AS parent_name,
 		           a.attname AS column_name,
-		           dep.deptype
+		           dep.deptype,
+		           EXISTS (
+		             SELECT 1 FROM pg_depend used
+		               JOIN pg_attrdef def ON def.oid = used.objid
+		              WHERE used.classid = 'pg_attrdef'::regclass
+		                AND used.refclassid = 'pg_class'::regclass
+		                AND used.refobjid = dep.objid
+		                AND def.adrelid = dep.refobjid
+		                AND def.adnum = dep.refobjsubid
+		                AND a.atttypid IN ('smallint'::regtype, 'integer'::regtype, 'bigint'::regtype)
+		                AND pg_get_expr(def.adbin, def.adrelid) LIKE 'nextval(%'
+		           ) AS serial_default
 		      FROM pg_depend dep
 		      JOIN pg_class tc ON tc.oid = dep.refobjid
 		      JOIN pg_attribute a ON a.attrelid = dep.refobjid AND a.attnum = dep.refobjsubid
+		      -- A locally defined or multiply inherited column survives a single parent drop.
+		      LEFT JOIN pg_inherits i ON i.inhrelid = tc.oid AND NOT tc.relispartition
+		        AND NOT a.attislocal AND a.attinhcount = 1 AND i.inhseqno = 1
+		        AND NOT EXISTS (SELECT FROM pg_inherits other WHERE other.inhrelid = tc.oid AND other.inhseqno > 1)
+		      LEFT JOIN pg_class parent ON parent.oid = i.inhparent
+		      LEFT JOIN pg_namespace pn ON pn.oid = parent.relnamespace
 		     WHERE dep.classid = 'pg_class'::regclass
 		       AND dep.refclassid = 'pg_class'::regclass
-		       AND (dep.deptype = 'i' OR dep.deptype = 'a' AND EXISTS (
-		         SELECT 1 FROM pg_depend used
-		           JOIN pg_attrdef def ON def.oid = used.objid
-		          WHERE used.classid = 'pg_attrdef'::regclass
-		            AND used.refclassid = 'pg_class'::regclass
-		            AND used.refobjid = dep.objid
-		            AND def.adrelid = dep.refobjid
-		            AND def.adnum = dep.refobjsubid
-		            -- Only such a column is exported as serial, which stands for the sequence
-		            AND a.atttypid IN ('smallint'::regtype, 'integer'::regtype, 'bigint'::regtype)
-		            AND pg_get_expr(def.adbin, def.adrelid) LIKE 'nextval(%'
-		       ))
+		       AND dep.objsubid = 0 AND dep.refobjsubid > 0
+		       AND NOT a.attisdropped
+		       AND dep.deptype IN ('a', 'i')
 		  ) owner ON owner.sequence_oid = c.oid
 		 WHERE c.relkind = 'S'
 		   AND n.nspname NOT IN ('pg_catalog', 'information_schema')
@@ -908,32 +935,50 @@ func (d *PostgresDatabase) sequences() ([]string, error) {
 		 ORDER BY n.nspname, c.relname
 	`)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer rows.Close()
 
-	var ddls []string
+	var ddls, ownedBy []string
+	pgqueryOnly := parserModeFromEnv() == PsqldefParserModePgquery
 	for rows.Next() {
 		var schema, name, dataType, owner string
 		var start, increment, min, max, cache int64
 		var cycle bool
 		var comment, ownerTable, ownerColumn, ownerDeptype sql.NullString
-		if err := rows.Scan(&schema, &name, &dataType, &start, &increment, &min, &max, &cache, &cycle, &owner, &comment, &ownerTable, &ownerColumn, &ownerDeptype); err != nil {
-			return nil, err
+		var serialDefault, partition sql.NullBool
+		var parentSchema, parentName sql.NullString
+		if err := rows.Scan(&schema, &name, &dataType, &start, &increment, &min, &max, &cache, &cycle,
+			&owner, &comment, &ownerTable, &ownerColumn, &ownerDeptype, &serialDefault, &partition, &parentSchema, &parentName); err != nil {
+			return nil, nil, err
 		}
-		if d.config.TargetSchema != nil && !slices.Contains(d.config.TargetSchema, schema) {
+		outside := d.config.TargetSchema != nil && !slices.Contains(d.config.TargetSchema, schema)
+		serial := serialDefault.Bool && name == schemaLib.SerialSequenceName(ownerTable.String, ownerColumn.String)
+		if parentName.Valid {
+			d.sequenceDependencies.InheritedFrom[[2]string{schema, name}] = catalogName(parentSchema.String, parentName.String)
+		}
+		// PARTITION OF exports no column declaration to carry a serial-like dependency.
+		if ownerDeptype.String == "a" && (outside || pgqueryOnly || serial && (partition.Bool || parentName.Valid)) {
+			d.sequenceDependencies.Owners = append(d.sequenceDependencies.Owners, database.PostgresSequenceOwner{
+				Sequence: catalogName(schema, name),
+				Table:    catalogName(schema, ownerTable.String),
+				Column:   NewIdentWithQuoteDetected(ownerColumn.String),
+			})
+		}
+		if outside {
 			continue
 		}
+		d.generatorConfig.PostgresRelationOwners[[2]string{schema, name}] = owner
 		// An IDENTITY column's sequence cannot be declared on its own, whatever it is
 		// called, and a sequence under the name a serial column gives it is already
 		// declared by that column. Everything else has to be declared by name.
-		if ownerDeptype.String == "i" ||
-			ownerTable.Valid && name == schemaLib.SerialSequenceName(ownerTable.String, ownerColumn.String) {
+		if ownerDeptype.String == "i" || serial {
 			continue
 		}
 
+		qualifiedName := d.quoteIdentifierIfNeeded(schema) + "." + d.quoteIdentifierIfNeeded(name)
 		var ddl strings.Builder
-		ddl.WriteString(fmt.Sprintf("CREATE SEQUENCE %s.%s", d.quoteIdentifierIfNeeded(schema), d.quoteIdentifierIfNeeded(name)))
+		ddl.WriteString("CREATE SEQUENCE " + qualifiedName)
 		// Every option is written out, as pg_dump does: a value left out would read as the
 		// default for the type, which is not what the sequence necessarily has.
 		ddl.WriteString(fmt.Sprintf(" AS %s", dataType))
@@ -947,36 +992,28 @@ func (d *PostgresDatabase) sequences() ([]string, error) {
 		} else {
 			ddl.WriteString(" NO CYCLE")
 		}
-		// OWNED BY is deliberately not written, even for a sequence a column owns. The
-		// ownership cannot be declared in one statement together with the column that needs
-		// the sequence: CREATE SEQUENCE ... OWNED BY requires the table, and the table's
-		// DEFAULT nextval() requires the sequence. pg_dump breaks that circle with a third
-		// statement, ALTER SEQUENCE ... OWNED BY, which psqldef does not parse. So the
-		// export round-trips the sequence's name -- which is what the schema needs, since a
-		// GRANT or a DEFAULT names it -- but not the pg_depend entry behind it.
 		ddl.WriteString(";")
 		ddls = append(ddls, ddl.String())
 
 		// The owner is read for the same reasons as those of tables: see objectOwners
 		if d.generatorConfig.ManagesOwners() || d.generatorConfig.ManagesPrivileges() {
-			ddls = append(ddls, fmt.Sprintf(
-				"ALTER SEQUENCE %s.%s OWNER TO %s;",
-				d.quoteIdentifierIfNeeded(schema), d.quoteIdentifierIfNeeded(name), d.quoteIdentifierIfNeeded(owner),
-			))
+			ddls = append(ddls, fmt.Sprintf("ALTER SEQUENCE %s OWNER TO %s;", qualifiedName, d.quoteIdentifierIfNeeded(owner)))
 		}
 
 		if comment.Valid {
-			ddls = append(ddls, fmt.Sprintf(
-				"COMMENT ON SEQUENCE %s.%s IS %s;",
-				d.quoteIdentifierIfNeeded(schema), d.quoteIdentifierIfNeeded(name), schemaLib.StringConstant(comment.String),
-			))
+			ddls = append(ddls, fmt.Sprintf("COMMENT ON SEQUENCE %s IS %s;", qualifiedName, schemaLib.StringConstant(comment.String)))
+		}
+		if ownerDeptype.String == "a" {
+			// PostgreSQL requires the table and sequence to share a schema.
+			ownedBy = append(ownedBy, fmt.Sprintf("ALTER SEQUENCE %s OWNED BY %s.%s.%s;",
+				qualifiedName, d.quoteIdentifierIfNeeded(schema), d.quoteIdentifierIfNeeded(ownerTable.String), d.quoteIdentifierIfNeeded(ownerColumn.String)))
 		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	return ddls, nil
+	return ddls, ownedBy, nil
 }
 
 func (d *PostgresDatabase) domains() ([]string, error) {
