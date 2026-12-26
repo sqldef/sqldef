@@ -600,7 +600,7 @@ func canonicalStorageParamInteger(s string) string {
 %type <funcExpr> table_function
 %type <columns> table_column_list_opt
 %type <boolVal> with_ordinality_opt
-%type <colName> column_name
+%type <colName> column_name sequence_owner_column
 %type <whens> when_expression_list
 %type <when> when_expression
 %type <expr> expression_opt else_expression_opt
@@ -2607,6 +2607,13 @@ alter_statement:
 | ALTER ignore_opt SEQUENCE table_name OWNER TO grantee
   {
     $$ = &DDL{Action: SetSequenceOwner, Table: $4, OwnerRole: $7}
+  }
+| ALTER ignore_opt SEQUENCE table_name OWNED BY sequence_owner_column
+  {
+    if yylex.(*Tokenizer).mode != ParserModePostgres {
+      return abortParse(yylex, "ALTER SEQUENCE ... OWNED BY is supported only by PostgreSQL")
+    }
+    $$ = &DDL{Action: SetSequenceOwnedBy, Table: $4, OwnedBy: $7}
   }
 | ALTER ignore_opt TABLE IF EXISTS ONLY table_name OWNER TO grantee
   {
@@ -4838,6 +4845,19 @@ identity_behavior:
 | BY DEFAULT
   {
     $$ = $1+" "+$2
+  }
+
+sequence_owner_column:
+  NONE
+  {
+    $$ = nil
+  }
+| column_name
+  {
+    if $1.Qualifier.IsEmpty() {
+      return abortParse(yylex, "OWNED BY requires table.column or NONE")
+    }
+    $$ = $1
   }
 
 sequence_opt:
