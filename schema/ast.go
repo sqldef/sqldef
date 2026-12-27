@@ -23,8 +23,11 @@ var (
 //
 // For MySQL: Column/index/constraint names are always case-insensitive.
 // For PostgreSQL in quote-aware mode: unquoted identifiers are normalized to lowercase.
-// For other databases: always uses case-insensitive comparison.
+// SQLite folds ASCII letters only, regardless of quoting.
 func identsEqual(a, b Ident, mode GeneratorMode, legacyIgnoreQuotes bool) bool {
+	if mode == GeneratorModeSQLite3 {
+		return parser.FoldASCII(a.Name) == parser.FoldASCII(b.Name)
+	}
 	if legacyIgnoreQuotes {
 		return strings.EqualFold(a.Name, b.Name)
 	}
@@ -42,7 +45,7 @@ func identsEqual(a, b Ident, mode GeneratorMode, legacyIgnoreQuotes bool) bool {
 		}
 		return aName == bName
 	default:
-		// MySQL/MSSQL/SQLite3: always case-insensitive for non-table identifiers
+		// MySQL/MSSQL: always case-insensitive for non-table identifiers
 		return strings.EqualFold(a.Name, b.Name)
 	}
 }

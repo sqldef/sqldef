@@ -329,7 +329,14 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	for _, ddl := range desiredDDLs {
 		switch desired := ddl.(type) {
 		case *CreateTable:
-			if currentTable := g.findTableByName(g.currentTables, desired.table.name); currentTable != nil {
+			currentTable := g.findTableByName(g.currentTables, desired.table.name)
+			if currentTable == nil && g.mode == GeneratorModeSQLite3 {
+				// A new table uses the original CREATE statement, but still needs binding checks.
+				if _, err := g.sqliteGeneratedColumns(nil, &desired.table, getSortedColumns(desired.table.columns)); err != nil {
+					return nil, err
+				}
+			}
+			if currentTable != nil {
 				// Table already exists, guess required DDLs.
 				tableDDLs, mergedIndexes, err := g.generateDDLsForCreateTable(*currentTable, *desired)
 				if err != nil {
@@ -1140,20 +1147,23 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 		desiredColumns[col.position] = col
 	}
 
+	if g.mode == GeneratorModeSQLite3 {
+		var err error
+		desiredColumns, err = g.sqliteGeneratedColumns(&currentTable, &desired.table, desiredColumns)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
 	// Examine each column
 	for _, desiredColumnPtr := range desiredColumns {
 		// deep copy to avoid modifying the original
 		desiredColumn := *desiredColumnPtr
 
-		if !desiredColumn.renamedFrom.IsEmpty() {
-			// Check for conflict: can't rename a column if the old name still exists
-			if g.findColumnByName(desired.table.columns, desiredColumn.renamedFrom) != nil {
-				return ddls, nil, fmt.Errorf("cannot rename column '%s' to '%s' - column '%s' still exists",
-					desiredColumn.renamedFrom.Name, desiredColumn.name.Name, desiredColumn.renamedFrom.Name)
-			}
+		currentColumn, renameFromColumn, err := g.matchColumn(&currentTable, &desired.table, desiredColumnPtr)
+		if err != nil {
+			return ddls, nil, err
 		}
-
-		currentColumn := g.findColumnByName(currentTable.columns, desiredColumn.name)
 		if currentColumn == nil || !currentColumn.autoIncrement {
 			// We may not be able to add AUTO_INCREMENT yet. It will be added after adding keys (primary or not) at the "Add new AUTO_INCREMENT" place.
 			// prevent to
@@ -1163,12 +1173,6 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 			desiredColumn.autoRandom = false
 		}
 		if currentColumn == nil {
-			// Check if this is a renamed column
-			var renameFromColumn *Column
-			if !desiredColumn.renamedFrom.IsEmpty() {
-				renameFromColumn = g.findColumnByName(currentTable.columns, desiredColumn.renamedFrom)
-			}
-
 			if renameFromColumn != nil {
 				// Generate RENAME COLUMN DDL
 				// Use quote info from renamedFrom annotation, not from the found column
@@ -1246,10 +1250,7 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 					// 1. Add new column with new name and type
 					// 2. Copy data from old column to new column
 					// 3. Drop old column
-					if !g.haveSameDataType(*renameFromColumn, desiredColumn) ||
-						!g.areSameDefaultValue(renameFromColumn.defaultDef, desiredColumn.defaultDef, desiredColumn.typeName) ||
-						(g.notNull(*renameFromColumn) != g.notNull(desiredColumn)) {
-
+					if g.sqliteRenameRequiresCopy(*renameFromColumn, desiredColumn) {
 						action, err := g.addColumn(desiredColumn, true, columnPosition{})
 						if err != nil {
 							return ddls, nil, err
@@ -5432,6 +5433,19 @@ func findViewQuoteAware(views []*View, name QualifiedName, defaultSchema string,
 		}
 	}
 	return nil
+}
+
+// A matching name takes precedence over a rename annotation left over from a previous run.
+func (g *Generator) matchColumn(current, desired *Table, col *Column) (same, renamed *Column, err error) {
+	if !col.renamedFrom.IsEmpty() && g.findColumnByName(desired.columns, col.renamedFrom) != nil {
+		return nil, nil, fmt.Errorf("cannot rename column '%s' to '%s' - column '%s' still exists",
+			col.renamedFrom.Name, col.name.Name, col.renamedFrom.Name)
+	}
+	same = g.findColumnByName(current.columns, col.name)
+	if same == nil && !col.renamedFrom.IsEmpty() {
+		renamed = g.findColumnByName(current.columns, col.renamedFrom)
+	}
+	return same, renamed, nil
 }
 
 // findColumnByName finds a column using quote-aware comparison

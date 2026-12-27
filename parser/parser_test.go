@@ -1437,6 +1437,42 @@ func TestStringConcatOperator(t *testing.T) {
 		}
 	})
 
+	t.Run("sqlite mode binds concatenation more tightly than multiplication", func(t *testing.T) {
+		stmt, err := ParseDDL("CREATE TABLE t (n integer, g text AS (n * 2 || '3'))", ParserModeSQLite3)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expr := stmt.(*DDL).TableSpec.Columns[1].Type.Generated.Expr
+		product, ok := expr.(*BinaryExpr)
+		if !ok || product.Operator != MultStr {
+			t.Fatalf("expected multiplication at the root, got %T (%s)", expr, String(expr))
+		}
+		if _, ok := product.Right.(*ConcatExpr); !ok {
+			t.Errorf("expected concatenation on the right, got %T", product.Right)
+		}
+	})
+
+	t.Run("sqlite concatenation and JSON extraction associate left", func(t *testing.T) {
+		for _, op := range []string{"->", "->>"} {
+			sql := "'1' || j " + op + " '$'"
+			stmt, err := ParseDDL("CREATE TABLE t (j text, g blob AS ("+sql+"))", ParserModeSQLite3)
+			if err != nil {
+				t.Fatal(err)
+			}
+			expr := stmt.(*DDL).TableSpec.Columns[1].Type.Generated.Expr
+			extract, ok := expr.(*BinaryExpr)
+			if !ok || extract.Operator != op {
+				t.Fatalf("expected %s at the root of %s, got %T", op, sql, expr)
+			}
+			if _, ok := extract.Left.(*ConcatExpr); !ok {
+				t.Errorf("expected concatenation on the left, got %T", extract.Left)
+			}
+			if got := String(expr); got != sql {
+				t.Errorf("got %q, want %q", got, sql)
+			}
+		}
+	})
+
 	t.Run("mysql mode still treats || as OR", func(t *testing.T) {
 		sql := "CREATE TABLE t (s varchar(64) DEFAULT ('a' || 'b'))"
 		stmt, err := ParseDDL(sql, ParserModeMysql)
@@ -2790,6 +2826,47 @@ func TestQuoteStringEscapes(t *testing.T) {
 	} {
 		if got := QuoteString(tc.in, true); got != tc.want {
 			t.Errorf("QuoteString(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestSQLiteGeneratedIdentifierQuotes(t *testing.T) {
+	for _, name := range []string{`"missing"`, `[missing]`, "`missing`", "`a``b`", `"a""b"`} {
+		stmt, err := ParseSQLiteDDL("CREATE TABLE t (qty integer, label text AS (" + name + " || qty))")
+		if err != nil {
+			t.Fatal(err)
+		}
+		expr := stmt.(*DDL).TableSpec.Columns[1].Type.Generated.Expr
+		if got := SQLiteString(expr); got != name+" || qty" {
+			t.Errorf("%s formatted as %s", name, got)
+		}
+	}
+}
+
+func TestSQLiteIdentifierCompatibility(t *testing.T) {
+	const sql = "CREATE TABLE t (\"x\" integer, g integer AS ([x] + \"x\" + x))"
+	for _, recordQuotes := range []bool{false, true} {
+		parse := ParseSQLiteDDL
+		if !recordQuotes {
+			parse = func(sql string) (Statement, error) { return ParseDDL(sql, ParserModeSQLite3) }
+		}
+		stmt, err := parse(sql)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cols := stmt.(*DDL).TableSpec.Columns
+		id := NewIdent("x", true)
+		expr := cols[1].Type.Generated.Expr.(*BinaryExpr)
+		left := expr.Left.(*BinaryExpr)
+		strict, dqs, bare := left.Left.(*ColName), left.Right.(*ColName), expr.Right.(*ColName)
+		if cols[0].Name != id || strict.Name != id || dqs.Name != id || bare.Name != NewIdent("x", false) {
+			t.Fatal("quote tracking changed identifier values")
+		}
+		if !recordQuotes && (strict.Metadata != nil || dqs.Metadata != nil) {
+			t.Fatal("ParseDDL must leave metadata to callers")
+		}
+		if SQLiteDoubleQuoted(strict) || SQLiteDoubleQuoted(dqs) != recordQuotes || SQLiteDoubleQuoted(bare) {
+			t.Fatal("column quote metadata leaked between references")
 		}
 	}
 }

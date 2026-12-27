@@ -225,6 +225,7 @@ func canonicalStorageParamInteger(s string) string {
   byt                      byte
   str                      string
   ident                    Ident
+  quote                    rune
   idents                   []Ident
   privilege                Privilege
   privileges               []Privilege
@@ -381,11 +382,13 @@ func canonicalStorageParamInteger(s string) string {
 // The rule is declared at the value_expression level (not the expression level)
 // so that comparison operators — which are defined in condition rules over
 // value_expression — naturally take || as a sub-expression. Only the PG-mode
-// lexer emits CONCAT; other modes keep lexing || as OR.
+// lexer emits CONCAT. SQLite has its own precedence below.
 %left <str> CONCAT
 %left <str> '+' '-'
 %left <str> CUSTOM_OP
 %left <str> '*' '/' DIV '%' MOD
+// SQLite concatenation and JSON extraction associate left, above multiplication.
+%left <str> SQLITE_CONCAT SQLITE_JSON_EXTRACT
 %left <str> '^'
 %left <str> AT
 %right <str> '~' UNARY
@@ -7730,6 +7733,14 @@ value_expression:
   {
     $$ = &BinaryExpr{Left: $1, Operator: PlusStr, Right: $3}
   }
+| value_expression SQLITE_JSON_EXTRACT value
+  {
+    $$ = &BinaryExpr{Left: $1, Operator: $2, Right: $3}
+  }
+| value_expression SQLITE_CONCAT value_expression
+  {
+    $$ = &ConcatExpr{Left: $1, Right: $3}
+  }
 | value_expression CONCAT value_expression
   {
     $$ = &ConcatExpr{Left: $1, Right: $3}
@@ -8629,6 +8640,9 @@ column_name:
   sql_id
   {
     $$ = &ColName{Name: $1}
+    if $<quote>1 != 0 {
+      $$.Metadata = sqliteQuote($<quote>1)
+    }
   }
 | non_reserved_keyword
   {
@@ -9085,6 +9099,7 @@ sql_id:
   ID
   {
     $$ = $1
+    $<quote>$ = $<quote>1
   }
 
 reserved_sql_id:
