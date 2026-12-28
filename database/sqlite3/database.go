@@ -65,10 +65,15 @@ func (d *Sqlite3Database) ExportDDLs() (string, error) {
 }
 
 func (d *Sqlite3Database) tableNames() ([]string, error) {
+	// Shadow tables store the data of a virtual table. SQLite creates and drops
+	// them together with it, so they are not part of the schema.
 	rows, err := d.db.Query(`
 		SELECT tbl_name
 		FROM sqlite_master
 		WHERE type = 'table' AND tbl_name NOT LIKE 'sqlite_%'
+			AND tbl_name NOT IN (
+				SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'shadow'
+			)
 	`)
 	if err != nil {
 		return nil, err
