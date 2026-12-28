@@ -128,17 +128,19 @@ skip_views: |
 target_schema: |
   public
   app
-managed_roles:
-  - readonly_user
-  - app_user
+manage:
+  privilege:
+    - target: 'readonly_user|app_user'
+      drop: true
+  owner: true
 enable_drop: true
 dump_concurrency: 4
 create_index_concurrently: true
 EOF
 $ psqldef -U postgres test --apply --config=config.yml < schema.sql
 
-# Use inline YAML configuration with managed roles
-$ psqldef -U postgres test --apply --config-inline="managed_roles: [readonly_user, app_user]" < schema.sql
+# Use inline YAML configuration
+$ psqldef -U postgres test --apply --config-inline='dump_concurrency: 4' < schema.sql
 
 # Multiple configs (later values override earlier ones)
 $ psqldef -U postgres test --apply --config=base.yml --config-inline="skip_tables: archived_.*" < schema.sql
@@ -207,7 +209,7 @@ Some can also be used in the input schema.sql file.
 - Schemas: CREATE SCHEMA, COMMENT ON SCHEMA. A comment that the schema file does not mention is left alone; write `COMMENT ON SCHEMA name IS NULL` to remove it. `--export` leaves out the comment `standard public schema`, which every new database has
 - Extensions: CREATE EXTENSION, CREATE EXTENSION IF NOT EXISTS, DROP EXTENSION
 - Types: CREATE TYPE, ENUM, ALTER TYPE ADD VALUE
-- Privileges: GRANT, REVOKE (with managed_roles configuration)
+- Privileges: GRANT, REVOKE (see [Managing Privileges](#managing-privileges))
 
 ## Example
 ### CREATE TABLE
@@ -583,7 +585,7 @@ $ psqldef -U postgres dbname --apply --config-inline 'enable_drop: true' < schem
 ```shell
 $ psqldef -U postgres dbname --apply \
   --config base.yml \
-  --config-inline 'managed_roles: [app_user, readonly]' \
+  --config-inline 'dump_concurrency: 4' \
   --config-inline 'enable_drop: true' \
   < schema.sql
 ```
@@ -597,7 +599,7 @@ $ psqldef -U postgres dbname --apply \
 | `skip_tables` | string | Regular expression patterns (one per line) to specify which tables to skip. Tables matching these patterns will be ignored. |
 | `skip_views` | string | Regular expression patterns (one per line) to specify which views/materialized views to skip. |
 | `target_schema` | string | Schema names (one per line) to specify which schemas to manage. Only objects in these schemas will be processed, and `CREATE SCHEMA` is exported only for these names. |
-| `managed_roles` | array | List of role names whose privileges (GRANT/REVOKE) should be managed. Only privileges for these roles will be applied. If not specified or empty, no privileges are managed. |
+| `managed_roles` | array | **Deprecated.** Use [`manage.privilege`](#managing-privileges). |
 | `dump_concurrency` | integer | Number of parallel connections to use when exporting the schema. Improves performance for large schemas. Default is 1. |
 | `create_index_concurrently` | boolean | When true, adds CONCURRENTLY to all CREATE INDEX statements. Default is false. |
 | `disable_ddl_transaction` | boolean | When true, all DDL statements are executed outside of transactions. Required for Aurora DSQL which does not support transactional DDL. Default is false. |
@@ -720,7 +722,7 @@ Ownership is configured separately with `manage.owner`; see [Managing Owners](#m
 
 ### Managing Owners
 
-`manage.owner` declares which roles' ownership psqldef manages, for tables, partition parents and children, views, and materialized views:
+`manage.owner` declares which roles' ownership psqldef manages, for tables, partition parents and children, sequences, views, and materialized views:
 
 ```yaml
 manage:
