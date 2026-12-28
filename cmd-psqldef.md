@@ -722,7 +722,7 @@ Ownership is configured separately with `manage.owner`; see [Managing Owners](#m
 
 ### Managing Owners
 
-`manage.owner` declares which roles' ownership psqldef manages, for tables, partition parents and children, views, and materialized views:
+`manage.owner` declares which roles' ownership psqldef manages, for tables, partition parents and children, sequences, views, and materialized views:
 
 ```yaml
 manage:
