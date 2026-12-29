@@ -236,3 +236,31 @@ func containsWith(v reflect.Value) bool {
 	visitChildren(v, func(child reflect.Value) { found = found || containsWith(child) })
 	return found
 }
+
+// ChangesViewDefinitions reports whether --before-apply sets what changes what the names and the
+// literals of a query stand for. The role may be the "$user" of the search_path.
+func ChangesViewDefinitions(beforeApply string) bool {
+	settings := []string{"search_path", "schema", "role", "authorization", "time", "timezone", "datestyle", "intervalstyle"}
+	tkn := parser.NewTokenizer(beforeApply, parser.ParserModePostgres)
+	afterSet := false
+	for scanned := -1; tkn.Position > scanned; {
+		scanned = tkn.Position
+		typ, val := tkn.Scan()
+		val = strings.ToLower(val)
+		switch {
+		case typ == 0:
+			return false
+		case typ == parser.COMMENT, typ == parser.LEX_ERROR:
+			continue
+		case typ == parser.STRING:
+			// The name that set_config takes, or statements such as the body of a DO
+			if slices.Contains(settings, val) || ChangesViewDefinitions(val) {
+				return true
+			}
+		case afterSet && slices.Contains(settings, val):
+			return true
+		}
+		afterSet = val == "set" || val == "reset" || afterSet && (val == "session" || val == "local")
+	}
+	return false
+}
