@@ -59,7 +59,7 @@ func parseDDL(mode GeneratorMode, ddl string, stmt parser.Statement, defaultSche
 	case *parser.DDL:
 		if stmt.Action == parser.CreateTable {
 			// Handle PARTITION OF tables differently
-			if stmt.PartitionOf != nil {
+			if stmt.PartitionOf != nil && stmt.TableSpec == nil {
 				return parsePartitionOf(mode, stmt, defaultSchema, ddl)
 			}
 			// TODO: handle other create DDL as error?
@@ -67,6 +67,7 @@ func parseDDL(mode GeneratorMode, ddl string, stmt parser.Statement, defaultSche
 			if err != nil {
 				return nil, err
 			}
+			table.isPartition = stmt.PartitionOf != nil
 			return &CreateTable{
 				statement: ddl,
 				table:     table,
@@ -891,6 +892,7 @@ func parseIndex(stmt *parser.DDL, rawDDL string, mode GeneratorMode) (Index, err
 		constraint:        stmt.IndexSpec.Constraint,
 		async:             stmt.IndexSpec.Async,
 		concurrently:      stmt.IndexSpec.Concurrently,
+		only:              stmt.IndexSpec.Only,
 		nullsNotDistinct:  stmt.IndexSpec.NullsNotDistinct,
 		constraintOptions: constraintOptions,
 		clustered:         stmt.IndexSpec.Clustered,

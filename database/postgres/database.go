@@ -32,13 +32,14 @@ var (
 const indent = "    "
 
 type PostgresDatabase struct {
-	config           database.Config
-	generatorConfig  database.GeneratorConfig
-	db               *sql.DB
-	defaultSchema    *string
-	hasConperiod     *bool           // cached: whether pg_constraint has conperiod column (PG18+)
-	hasIndnkeyatts   *bool           // cached: whether pg_index has indnkeyatts column (PG11+)
-	defaultOpclasses map[string]bool // cached: see defaultOperatorClasses()
+	config            database.Config
+	generatorConfig   database.GeneratorConfig
+	db                *sql.DB
+	defaultSchema     *string
+	hasConperiod      *bool           // cached: whether pg_constraint has conperiod column (PG18+)
+	hasIndnkeyatts    *bool           // cached: whether pg_index has indnkeyatts column (PG11+)
+	defaultOpclasses  map[string]bool // cached: see defaultOperatorClasses()
+	partitionedTables map[string]bool // see refreshPartitionedTables()
 }
 
 func NewDatabase(config database.Config) (database.Database, error) {
@@ -59,6 +60,10 @@ func (d *PostgresDatabase) SetGeneratorConfig(config database.GeneratorConfig) {
 		d.defaultOpclasses = map[string]bool{}
 	}
 	config.PostgresDefaultOperatorClasses = d.defaultOpclasses
+	if d.partitionedTables == nil {
+		d.partitionedTables = map[string]bool{}
+	}
+	config.PostgresPartitionedTables = d.partitionedTables
 	config.PostgresDatePartIsExtractAlias = false
 	var serverVersionNum int
 	if err := d.db.QueryRow("SHOW server_version_num").Scan(&serverVersionNum); err != nil {
@@ -121,6 +126,34 @@ func (d *PostgresDatabase) refreshDefaultOperatorClasses() {
 	}
 	clear(d.defaultOpclasses)
 	maps.Copy(d.defaultOpclasses, opclasses)
+}
+
+// refreshPartitionedTables reloads the names of the partitioned tables, which the exported DDLs do
+// not tell. Like defaultOpclasses, the map is shared with every GeneratorConfig copy.
+func (d *PostgresDatabase) refreshPartitionedTables() error {
+	if d.partitionedTables == nil {
+		return nil
+	}
+	rows, err := d.db.Query(`
+		SELECT n.nspname || '.' || c.relname
+		FROM pg_catalog.pg_class c
+		JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.relkind = 'p'
+	`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+
+	clear(d.partitionedTables)
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return err
+		}
+		d.partitionedTables[name] = true
+	}
+	return rows.Err()
 }
 
 func (d *PostgresDatabase) GetGeneratorConfig() database.GeneratorConfig {
@@ -201,6 +234,9 @@ func (d *PostgresDatabase) ExportDDLs() (string, error) {
 	// The generator compares the exported DDLs right after this, so the catalog is read here to
 	// pick up operator classes registered since the generator config was built.
 	d.refreshDefaultOperatorClasses()
+	if err := d.refreshPartitionedTables(); err != nil {
+		return "", err
+	}
 
 	var ddls []string
 
@@ -1981,8 +2017,17 @@ func (d *PostgresDatabase) getIndexDefsForTables(tableNames []string) (map[strin
 	    WHERE  con.contype IN ('p', 'u', 'x')
 	    AND    nsp.nspname || '.' || cls.relname = ANY($1::text[])
 	  )
-	SELECT schemaname || '.' || tablename AS qualified_table_name, indexName, indexdef
+	SELECT schemaname || '.' || tablename AS qualified_table_name, indexName,
+	       -- pg_get_indexdef() writes ON ONLY for every index of a partitioned table. Such an index
+	       -- is valid only when all the partitions have it, which is what plain ON creates.
+	       CASE WHEN idx.indisvalid
+	            THEN replace(indexdef, format('INDEX %I ON ONLY ', indexName), format('INDEX %I ON ', indexName))
+	            ELSE indexdef
+	       END AS indexdef
 	FROM   pg_indexes
+	JOIN   pg_namespace nsp ON nsp.nspname = schemaname
+	JOIN   pg_class cls ON cls.relnamespace = nsp.oid AND cls.relname = indexName
+	JOIN   pg_index idx ON idx.indexrelid = cls.oid
 	WHERE  schemaname || '.' || tablename = ANY($1::text[])
 	AND    NOT EXISTS (
 	    SELECT 1 FROM exclude_constraints

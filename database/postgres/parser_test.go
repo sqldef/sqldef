@@ -377,6 +377,85 @@ CREATE UNIQUE INDEX i ON t USING btree (a)
 	assert.Equal(t, ddls[0].IndexSpec.Options, ddls[1].IndexSpec.Options)
 }
 
+func TestIndexOnOnlyMatchesAcrossParsers(t *testing.T) {
+	for _, sql := range []string{
+		"CREATE INDEX i ON ONLY t (a)",
+		"CREATE INDEX i ON ONLY t USING btree (a)",
+		"CREATE INDEX IF NOT EXISTS i ON ONLY t (a)",
+		"CREATE INDEX IF NOT EXISTS i ON ONLY t USING btree (a)",
+	} {
+		for _, ddl := range parseDDLWithEachParser(t, sql) {
+			assert.True(t, ddl.IndexSpec.Only, sql)
+		}
+	}
+	for _, ddl := range parseDDLWithEachParser(t, "CREATE INDEX i ON t (a)") {
+		assert.False(t, ddl.IndexSpec.Only)
+	}
+}
+
+func TestPartitionOfMatchesAcrossParsers(t *testing.T) {
+	ddls := parseDDLWithEachParser(t, "CREATE TABLE s.logs_1 PARTITION OF s.logs FOR VALUES FROM (0) TO (100)")
+	for _, ddl := range ddls {
+		require.NotNil(t, ddl.PartitionOf)
+	}
+	assert.Equal(t, ddls[0].NewName, ddls[1].NewName)
+	assert.Equal(t, ddls[0].PartitionOf.ParentTable, ddls[1].PartitionOf.ParentTable)
+}
+
+func TestPartitionIsNotRecreatedWhenOnlyOneSchemaFallsBack(t *testing.T) {
+	t.Setenv("PSQLDEF_PARSER", "")
+	partitioned := `
+CREATE TABLE logs (id bigint NOT NULL) PARTITION BY RANGE (id);
+CREATE TABLE logs_1 PARTITION OF logs FOR VALUES FROM (0) TO (100);
+`
+	config := database.GeneratorConfig{EnableDrop: true}
+	generate := func(desired, current string, config database.GeneratorConfig) ([]string, error) {
+		return schema.GenerateIdempotentDDLs(
+			schema.GeneratorModePostgres, NewParserWithMode(PsqldefParserModeAuto), desired, current, config, "public",
+		)
+	}
+	// The generic parser rejects the access method, so this schema is parsed by pgquery.
+	fallback := partitioned + "CREATE TABLE h (id int) USING heap;"
+	parsed := partitioned + "CREATE TABLE h (id int);"
+	for _, schemas := range [][2]string{{fallback, parsed}, {parsed, fallback}} {
+		for _, legacyIgnoreQuotes := range []bool{true, false} {
+			config.LegacyIgnoreQuotes = legacyIgnoreQuotes
+			ddls, err := generate(schemas[0], schemas[1], config)
+			require.NoError(t, err)
+			assert.Empty(t, ddls)
+		}
+	}
+
+	ddls, err := generate(fallback+"ALTER TABLE logs_1 ENABLE ROW LEVEL SECURITY;", parsed, config)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ALTER TABLE logs_1 ENABLE ROW LEVEL SECURITY"}, ddls)
+
+	// These are created only along with the partition, as they are not exported.
+	primaryKey := partitioned + "ALTER TABLE logs_1 ADD PRIMARY KEY (id); CREATE TABLE h (id int) USING heap;"
+	inlineConstraints := `
+CREATE TABLE logs (id bigint NOT NULL) PARTITION BY RANGE (id);
+CREATE TABLE logs_1 PARTITION OF logs (PRIMARY KEY (id), UNIQUE (id), CONSTRAINT c CHECK (id > 0)) FOR VALUES FROM (0) TO (100) WITH (fillfactor = 70);
+CREATE TABLE h (id int);
+`
+	for _, desired := range []string{primaryKey, inlineConstraints, fallback + "CREATE INDEX ON logs_1 (id);"} {
+		for _, current := range []string{fallback, parsed} {
+			ddls, err = generate(desired, current, config)
+			require.NoError(t, err)
+			assert.Empty(t, ddls)
+		}
+	}
+	ddls, err = generate(primaryKey, "CREATE TABLE logs (id bigint NOT NULL) PARTITION BY RANGE (id); CREATE TABLE h (id int);", config)
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"CREATE TABLE logs_1 PARTITION OF logs FOR VALUES FROM (0) TO (100)",
+		"ALTER TABLE logs_1 ADD PRIMARY KEY (id)",
+	}, ddls)
+
+	// The generic parser rejects even a named one, whichever parser read the current schema.
+	_, err = generate(parsed+"CREATE INDEX i ON logs_1 (id);", fallback, config)
+	assert.EqualError(t, err, "CREATE INDEX is performed before CREATE TABLE: CREATE INDEX i ON logs_1 (id)")
+}
+
 func TestRangeSubselectWithPgquery(t *testing.T) {
 	t.Setenv("PSQLDEF_PARSER", "pgquery")
 	postgresParser := NewParserWithMode(PsqldefParserModePgquery)

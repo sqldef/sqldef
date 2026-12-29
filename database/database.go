@@ -91,6 +91,9 @@ type GeneratorConfig struct {
 	// exporting: the schema being applied may install an extension that registers operator classes.
 	PostgresDefaultOperatorClasses map[string]bool
 
+	// Names of the partitioned tables in the database, as "<schema>.<table>".
+	PostgresPartitionedTables map[string]bool
+
 	// PostgreSQL-specific: whether date_part and EXTRACT return the same type and can be
 	// compared as equivalent expressions. This is true before PostgreSQL 14.
 	// Derived from server_version_num, so PostgreSQL-compatible servers are judged by

@@ -225,7 +225,8 @@ type Table struct {
 	privileges    []TablePrivilege
 	options       map[string]string
 	renamedFrom   Ident             // Previous table name if renamed via @renamed annotation
-	partition     *TablePartition   // Partition definition (MySQL/MariaDB)
+	partition     *TablePartition   // Partition definition (MySQL/MariaDB), or non-nil for a partitioned table (PostgreSQL)
+	isPartition   bool              // PostgreSQL PARTITION OF read by pgquery; see alignPartitionOfs
 	rlsEnabled    bool              // PostgreSQL ROW LEVEL SECURITY enabled
 	rlsForced     bool              // PostgreSQL ROW LEVEL SECURITY forced
 	owner         string            // PostgreSQL owner role ("" = not tracked/declared)
@@ -311,6 +312,7 @@ type Index struct {
 	constraint        bool // for Postgres/MSSQL `ADD CONSTRAINT UNIQUE`
 	async             bool // for Aurora DSQL
 	concurrently      bool // for PostgreSQL
+	only              bool // for PostgreSQL: ON ONLY, which leaves the partitions without the index
 	nullsNotDistinct  bool // for PostgreSQL 15+ UNIQUE indexes and constraints
 	constraintOptions *ConstraintOptions
 	where             parser.Expr    // for Postgres `Partial Indexes`

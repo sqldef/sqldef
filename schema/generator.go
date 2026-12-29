@@ -222,11 +222,19 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 		folder := &Generator{dialect: newDialect(mode, config, defaultSchema), config: config}
 		folder.foldPostgresCreateTableIndexes(desiredDDLs)
 		folder.foldPostgresCreateTableIndexes(currentDDLs)
+		desiredDDLs = folder.alignPartitionOfs(desiredDDLs, currentDDLs)
 	}
 
 	aggregated, err := aggregateDDLsToSchema(currentDDLs, mode, defaultSchema, config.LegacyIgnoreQuotes, config.MysqlLowerCaseTableNames)
 	if err != nil {
 		return nil, err
+	}
+
+	for _, table := range aggregated.Tables {
+		// The exported DDLs do not tell that a table is partitioned.
+		if table.partition == nil && config.PostgresPartitionedTables[table.name.RawString()] {
+			table.partition = &TablePartition{}
+		}
 	}
 
 	desiredAggregated, err := aggregateDDLsToSchema(desiredDDLs, mode, defaultSchema, config.LegacyIgnoreQuotes, config.MysqlLowerCaseTableNames)
@@ -420,7 +428,11 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 			indexDDLs = append(indexDDLs, idxDDLs...)
 		case *AddPrimaryKey:
 			// aggregateDDLsToSchema has already folded this into the desired table, and the
-			// primary key of a table is diffed there.
+			// primary key of a table is diffed there. alignPartitionOfs has left only those of the
+			// partitions created in this run, which have no columns to diff.
+			if table := g.findTableByName(g.desiredTables, desired.tableName); table != nil && table.isPartition {
+				interDDLs = append(interDDLs, g.inputAlterTable(desired))
+			}
 		case *AddForeignKey:
 			fkeyDDLs, err := g.generateDDLsForAddForeignKey(desired.tableName, desired.foreignKey, desired)
 			if err != nil {
@@ -2049,22 +2061,46 @@ func (d dialect) formatExprs(exprs parser.Exprs) string {
 	return strings.Join(parts, ", ")
 }
 
+func (g *Generator) isPartitionedTable(name QualifiedName) bool {
+	desiredTable := g.findTableByName(g.desiredTables, name)
+	currentTable := g.findTableByName(g.currentTables, name)
+	if currentTable == nil {
+		return desiredTable != nil && desiredTable.partition != nil
+	}
+	// alignPartitionOfs does not keep whether a partition is partitioned itself.
+	return currentTable.partition != nil ||
+		(currentTable.isPartition && desiredTable != nil && desiredTable.partition != nil)
+}
+
 // Shared by `CREATE INDEX` and `ALTER TABLE ADD INDEX`.
 // This manages `g.currentTables` unlike `generateDDLsForCreateTable`...
 func (g *Generator) generateDDLsForCreateIndex(tableName QualifiedName, desiredIndex Index, input DDL) ([]statement, error) {
+	// PostgreSQL cannot create an index concurrently on a partitioned table.
+	createConcurrently := g.config.CreateIndexConcurrently
+	var recreateErr error
+	if g.mode == GeneratorModePostgres {
+		if g.isPartitionedTable(tableName) {
+			createConcurrently = false
+			if desiredIndex.concurrently {
+				// The index would be dropped and committed before its creation fails.
+				recreateErr = fmt.Errorf("cannot recreate an index on a partitioned table concurrently: %s", input.Statement())
+			}
+		}
+	}
+
 	var indexDDL statement
 	switch input := input.(type) {
 	case *CreateIndex:
 		// For CREATE INDEX, handle statement regeneration based on mode
 		if g.mode == GeneratorModePostgres && !g.legacyIgnoreQuotes {
 			// Quote-aware mode: always regenerate to ensure proper schema qualification and quoting
-			if g.config.CreateIndexConcurrently {
+			if createConcurrently {
 				desiredIndex.concurrently = true
 			}
 			indexDDL = createIndexStatement{d: g.dialect, table: tableName, index: desiredIndex}
 		} else {
 			createIndex := input.statement
-			if g.mode == GeneratorModePostgres && g.config.CreateIndexConcurrently && !desiredIndex.concurrently {
+			if g.mode == GeneratorModePostgres && createConcurrently && !desiredIndex.concurrently {
 				// Legacy mode with CONCURRENTLY config: insert CONCURRENTLY into original statement
 				// This preserves the original formatting while adding the keyword
 				createIndex = insertConcurrentlyIntoCreateIndex(createIndex)
@@ -2168,6 +2204,9 @@ func (g *Generator) generateDDLsForCreateIndex(tableName QualifiedName, desiredI
 					g.generateDropIndex(currentTable.name, renameFromIndex.name, renameFromIndex.constraint),
 					indexDDL,
 				}})
+				if renamed && recreateErr != nil {
+					return nil, recreateErr
+				}
 			}
 			if renamed {
 				// PostgreSQL automatically transfers comments when renaming indexes
@@ -2191,6 +2230,9 @@ func (g *Generator) generateDDLsForCreateIndex(tableName QualifiedName, desiredI
 				indexDDL,
 			}})
 			if recreated {
+				if recreateErr != nil {
+					return nil, recreateErr
+				}
 				// simulate index change. TODO: use []*Index in table and destructively modify it
 				currentTable.indexes = g.replaceIndex(currentTable.indexes, desiredIndex.name, desiredIndex)
 			} else {
@@ -4266,7 +4308,11 @@ func (d dialect) generateCreateIndexStatement(table QualifiedName, index Index) 
 	if !index.name.IsEmpty() {
 		ddl += " " + d.escapeSQLIdent(index.name)
 	}
-	ddl += " ON " + d.escapeQualifiedName(table)
+	ddl += " ON "
+	if index.only {
+		ddl += "ONLY "
+	}
+	ddl += d.escapeQualifiedName(table)
 
 	// Add index method if specified (e.g., USING btree)
 	if index.indexType != "" && !strings.EqualFold(index.indexType, "INDEX") &&
@@ -5648,6 +5694,89 @@ func (g *Generator) generatePostgresCheckDDLs(currentTable, desiredTable *Table)
 	return ddls, nil
 }
 
+// alignPartitionOfs makes both schemas represent a partition in the same way, and returns the
+// desired one. pgquery reads a partition as a CreateTable and the generic parser as a
+// CreatePartitionOf, and pgquery may have parsed only one of the two schemas. Without this, the
+// partition would be taken for a missing one.
+//
+// The representation of the desired schema is kept, because only a CreateTable accepts the
+// statements that pgquery lets through for a partition, such as ENABLE ROW LEVEL SECURITY.
+func (g *Generator) alignPartitionOfs(desiredDDLs, currentDDLs []DDL) []DDL {
+	var existing []QualifiedName
+	exists := func(name QualifiedName) bool {
+		return slices.ContainsFunc(existing, func(partition QualifiedName) bool {
+			return g.qualifiedNamesEqual(partition, name)
+		})
+	}
+
+	for i, ddl := range currentDDLs {
+		switch current := ddl.(type) {
+		case *CreateTable:
+			if !current.table.isPartition {
+				continue
+			}
+			if slices.ContainsFunc(desiredDDLs, func(ddl DDL) bool {
+				desired, ok := ddl.(*CreatePartitionOf)
+				return ok && g.qualifiedNamesEqual(desired.tableName, current.table.name)
+			}) {
+				currentDDLs[i] = &CreatePartitionOf{statement: current.statement, tableName: current.table.name}
+			} else {
+				existing = append(existing, current.table.name)
+			}
+		case *CreatePartitionOf:
+			if slices.ContainsFunc(desiredDDLs, func(ddl DDL) bool {
+				desired, ok := ddl.(*CreateTable)
+				return ok && desired.table.isPartition && g.qualifiedNamesEqual(desired.table.name, current.tableName)
+			}) {
+				currentDDLs[i] = &CreateTable{
+					statement: current.statement,
+					table:     Table{name: current.tableName, isPartition: true},
+				}
+				existing = append(existing, current.tableName)
+			}
+		}
+	}
+
+	// The indexes, constraints and storage parameters of a partition are not exported, so they always
+	// look missing.
+	// Leave out what is part of PARTITION OF, and what would be added again on every run because
+	// PostgreSQL does not notice that it exists.
+	aligned := make([]DDL, 0, len(desiredDDLs))
+	for _, ddl := range desiredDDLs {
+		compared := true
+		switch desired := ddl.(type) {
+		case *CreateTable:
+			if !desired.table.isPartition || !exists(desired.table.name) {
+				break
+			}
+			table := desired.table
+			if len(table.indexes)+len(table.checks)+len(table.foreignKeys)+len(table.exclusions)+len(table.storageParams) > 0 {
+				table.indexes, table.checks, table.foreignKeys, table.exclusions, table.storageParams = nil, nil, nil, nil, nil
+				ddl = &CreateTable{statement: desired.statement, table: table}
+				compared = false
+			}
+		case *AddPrimaryKey:
+			compared = !exists(desired.tableName)
+		case *CreateIndex:
+			compared = !desired.index.name.IsEmpty() || !exists(desired.tableName)
+		case *AddIndex:
+			compared = !desired.index.name.IsEmpty() || !exists(desired.tableName)
+		case *AddForeignKey:
+			compared = !desired.foreignKey.constraintName.IsEmpty() || !exists(desired.tableName)
+		case *AddExclusion:
+			compared = !desired.exclusion.constraintName.IsEmpty() || !exists(desired.tableName)
+		}
+		if !compared {
+			slog.Warn("The indexes, constraints and storage parameters of an existing partition are not compared", "statement", ddl.Statement())
+			if _, ok := ddl.(*CreateTable); !ok {
+				continue
+			}
+		}
+		aligned = append(aligned, ddl)
+	}
+	return aligned
+}
+
 // foldPostgresCreateTableIndexes drops each unnamed index constraint of a CREATE TABLE that
 // PostgreSQL does not create: one with the definition of a named one, or of an earlier unnamed
 // one, in the same statement. PostgreSQL creates a single index for them, under the name if one
@@ -5693,6 +5822,15 @@ func (g *Generator) buildPostgresIndexMatchPlan(columns map[string]*Column, curr
 		current: sortIndexesByName(currentIndexes),
 		desired: slices.Clone(desiredIndexes),
 	}
+	// An ON ONLY index also matches a complete one, but takes it only if no other index needs it.
+	onlyRank := func(index Index) int {
+		if index.only {
+			return 1
+		}
+		return 0
+	}
+	slices.SortStableFunc(plan.current, func(a, b Index) int { return onlyRank(b) - onlyRank(a) })
+	slices.SortStableFunc(plan.desired, func(a, b Index) int { return onlyRank(a) - onlyRank(b) })
 	// A primary key is diffed with the table, not matched here.
 	plan.currentToDesired, plan.desiredToCurrent = matchByNameThenDefinition(
 		plan.current, plan.desired,
@@ -5726,7 +5864,7 @@ func (g *Generator) postgresTableIndexPlan(currentTable *Table) *postgresIndexMa
 // indexes with the same definition are interchangeable, so which of them is taken does not matter.
 func (g *Generator) claimPostgresIndex(plan *postgresIndexMatchPlan, desiredIndex Index) *Index {
 	for i, desired := range plan.desired {
-		if plan.claimed[i] || desired.primary || !desired.name.IsEmpty() || !g.areSameIndexes(plan.columns, desired, desiredIndex) {
+		if plan.claimed[i] || desired.primary || !desired.name.IsEmpty() || desired.only != desiredIndex.only || !g.areSameIndexes(plan.columns, desired, desiredIndex) {
 			continue
 		}
 		plan.claimed[i] = true
@@ -7551,6 +7689,11 @@ func (g *Generator) areSameOperatorClasses(indexA Index, indexB Index, columnInd
 }
 
 func (g *Generator) areSameIndexes(columns map[string]*Column, indexA Index, indexB Index) bool {
+	// The current index A is missing on some partitions, and the desired index B is not. The other
+	// way round is no difference: an ON ONLY index is meant to be completed with ATTACH PARTITION.
+	if indexA.only && !indexB.only {
+		return false
+	}
 	if indexA.unique != indexB.unique {
 		return false
 	}

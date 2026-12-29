@@ -1622,6 +1622,7 @@ type IndexSpec struct {
 	Constraint        bool
 	Async             bool // for Aurora DSQL
 	Concurrently      bool // for PostgreSQL
+	Only              bool // for PostgreSQL: ON ONLY, which leaves the partitions without the index
 	NullsNotDistinct  bool // for PostgreSQL 15+ UNIQUE indexes
 	Clustered         bool // for MSSQL
 	ColumnStore       bool // for MSSQL

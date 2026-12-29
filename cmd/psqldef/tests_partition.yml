@@ -168,3 +168,194 @@ SetColumnStatisticsTargetOnPartition:
       FOR VALUES FROM (0) TO (100);
     ALTER TABLE logs_1 ALTER COLUMN message SET STATISTICS 1000;
   error: "ALTER TABLE ... ALTER COLUMN ... SET STATISTICS is not supported for a partition: ALTER TABLE logs_1 ALTER COLUMN message SET STATISTICS 1000"
+
+IndexOnPartitionedTable:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE logs (
+      id bigint NOT NULL,
+      created_at timestamp NOT NULL
+    ) PARTITION BY RANGE (created_at);
+    CREATE TABLE logs_2024_01 PARTITION OF logs
+      FOR VALUES FROM ('2024-01-01') TO ('2024-02-01');
+    CREATE INDEX logs_created_at ON logs (created_at);
+  desired: |
+    CREATE TABLE logs (
+      id bigint NOT NULL,
+      created_at timestamp NOT NULL
+    ) PARTITION BY RANGE (created_at);
+    CREATE TABLE logs_2024_01 PARTITION OF logs
+      FOR VALUES FROM ('2024-01-01') TO ('2024-02-01');
+    CREATE TABLE logs_2024_02 PARTITION OF logs
+      FOR VALUES FROM ('2024-02-01') TO ('2024-03-01');
+    CREATE INDEX logs_created_at ON logs (created_at);
+    CREATE UNIQUE INDEX "Logs ON ONLY" ON logs USING btree (id, created_at);
+  up: |
+    CREATE TABLE logs_2024_02 PARTITION OF logs
+      FOR VALUES FROM ('2024-02-01') TO ('2024-03-01');
+    CREATE UNIQUE INDEX "Logs ON ONLY" ON public.logs USING btree (id, created_at);
+  down: |
+    DROP TABLE public.logs_2024_02;
+    DROP INDEX public."Logs ON ONLY";
+
+IndexOnOnlyPartitionedTable:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE logs (
+      id bigint NOT NULL,
+      created_at timestamp NOT NULL
+    ) PARTITION BY RANGE (created_at);
+    CREATE TABLE logs_2024_01 PARTITION OF logs
+      FOR VALUES FROM ('2024-01-01') TO ('2024-02-01');
+  desired: |
+    CREATE TABLE logs (
+      id bigint NOT NULL,
+      created_at timestamp NOT NULL
+    ) PARTITION BY RANGE (created_at);
+    CREATE TABLE logs_2024_01 PARTITION OF logs
+      FOR VALUES FROM ('2024-01-01') TO ('2024-02-01');
+    CREATE INDEX logs_id ON ONLY logs (id);
+  up: |
+    CREATE INDEX logs_id ON ONLY public.logs (id);
+  down: |
+    DROP INDEX public.logs_id;
+
+# An index that the partitions lack is completed, but one that they have is not taken away from them
+IndexOnOnlyPartitionedTableToAllPartitions:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE logs (
+      id bigint NOT NULL,
+      created_at timestamp NOT NULL
+    ) PARTITION BY RANGE (created_at);
+    CREATE TABLE logs_2024_01 PARTITION OF logs
+      FOR VALUES FROM ('2024-01-01') TO ('2024-02-01');
+    CREATE INDEX logs_id ON ONLY logs (id);
+  desired: |
+    CREATE TABLE logs (
+      id bigint NOT NULL,
+      created_at timestamp NOT NULL
+    ) PARTITION BY RANGE (created_at);
+    CREATE TABLE logs_2024_01 PARTITION OF logs
+      FOR VALUES FROM ('2024-01-01') TO ('2024-02-01');
+    CREATE INDEX logs_id ON logs (id);
+  up: |
+    DROP INDEX public.logs_id;
+    CREATE INDEX logs_id ON public.logs (id);
+  down: ""
+
+RecreateIndexOnPartitionedTableWithCreateIndexConcurrently:
+  legacy_ignore_quotes: false
+  config:
+    create_index_concurrently: true
+  current: |
+    CREATE TABLE logs (
+      id bigint NOT NULL,
+      created_at timestamp NOT NULL
+    ) PARTITION BY RANGE (created_at);
+    CREATE TABLE logs_2024_01 PARTITION OF logs
+      FOR VALUES FROM ('2024-01-01') TO ('2024-02-01');
+    CREATE INDEX logs_id ON ONLY logs (id);
+  desired: |
+    CREATE TABLE logs (
+      id bigint NOT NULL,
+      created_at timestamp NOT NULL
+    ) PARTITION BY RANGE (created_at);
+    CREATE TABLE logs_2024_01 PARTITION OF logs
+      FOR VALUES FROM ('2024-01-01') TO ('2024-02-01');
+    CREATE INDEX logs_id ON logs (id);
+  up: |
+    DROP INDEX public.logs_id;
+    CREATE INDEX logs_id ON public.logs (id);
+  down: ""
+
+RecreateIndexOnPartitionedTableConcurrently:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE logs (
+      id bigint NOT NULL,
+      created_at timestamp NOT NULL
+    ) PARTITION BY RANGE (created_at);
+    CREATE INDEX logs_id ON logs (id);
+  desired: |
+    CREATE TABLE logs (
+      id bigint NOT NULL,
+      created_at timestamp NOT NULL
+    ) PARTITION BY RANGE (created_at);
+    CREATE INDEX CONCURRENTLY logs_id ON logs (id, created_at);
+  error: "cannot recreate an index on a partitioned table concurrently: CREATE INDEX CONCURRENTLY logs_id ON logs (id, created_at)"
+
+SkipIndexOnPartitionedTableConcurrentlyWithoutEnableDrop:
+  legacy_ignore_quotes: false
+  enable_drop: false
+  current: |
+    CREATE TABLE logs (
+      id bigint NOT NULL,
+      created_at timestamp NOT NULL
+    ) PARTITION BY RANGE (created_at);
+    CREATE INDEX logs_id ON logs (id);
+  desired: |
+    CREATE TABLE logs (
+      id bigint NOT NULL,
+      created_at timestamp NOT NULL
+    ) PARTITION BY RANGE (created_at);
+    CREATE INDEX CONCURRENTLY logs_id ON logs (id, created_at);
+  up: |
+    -- Skipped: DROP INDEX public.logs_id;
+    -- Skipped: CREATE INDEX CONCURRENTLY logs_id ON public.logs (id, created_at);
+  down: ""
+
+UnnamedIndexesOnAndOnOnlyPartitionedTable:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE logs (
+      id bigint NOT NULL
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    CREATE INDEX ON ONLY logs (id);
+    CREATE INDEX ON logs (id);
+
+AddIndexToPartitionedTableDeclaredWithoutPartitionByWithCreateIndexConcurrently:
+  legacy_ignore_quotes: false
+  config:
+    create_index_concurrently: true
+  current: |
+    CREATE TABLE "Logs" (
+      id bigint NOT NULL
+    ) PARTITION BY RANGE (id);
+    CREATE INDEX logs_id ON "Logs" (id);
+  desired: |
+    CREATE TABLE "Logs" (
+      id bigint NOT NULL
+    );
+    CREATE UNIQUE INDEX logs_id ON "Logs" (id);
+  up: |
+    DROP INDEX public.logs_id;
+    CREATE UNIQUE INDEX logs_id ON public."Logs" (id);
+  down: |
+    DROP INDEX public.logs_id;
+    CREATE INDEX logs_id ON public."Logs" (id);
+
+RenamePartitionedTableAndRecreateIndexWithCreateIndexConcurrently:
+  legacy_ignore_quotes: false
+  config:
+    create_index_concurrently: true
+  current: |
+    CREATE TABLE logs ( -- @renamed from=logs2
+      id bigint NOT NULL
+    ) PARTITION BY RANGE (id);
+    CREATE INDEX logs_id ON logs (id);
+  desired: |
+    CREATE TABLE logs2 ( -- @renamed from=logs
+      id bigint NOT NULL
+    ) PARTITION BY RANGE (id);
+    CREATE UNIQUE INDEX logs_id ON logs2 (id);
+  up: |
+    ALTER TABLE public.logs RENAME TO logs2;
+    DROP INDEX public.logs_id;
+    CREATE UNIQUE INDEX logs_id ON public.logs2 (id);
+  down: |
+    ALTER TABLE public.logs2 RENAME TO logs;
+    DROP INDEX public.logs_id;
+    CREATE INDEX logs_id ON public.logs (id);

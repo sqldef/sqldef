@@ -739,6 +739,33 @@ func TestPsqldefExport(t *testing.T) {
 	))
 }
 
+func TestPsqldefExportPartitionedTableWithIndexes(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, tu.StripHeredoc(`
+		CREATE TABLE logs (
+		    id bigint NOT NULL
+		) PARTITION BY RANGE (id);
+		CREATE TABLE logs_1 PARTITION OF logs FOR VALUES FROM ('0') TO ('100');
+		CREATE INDEX all_partitions ON logs (id);
+		CREATE INDEX parent_only ON ONLY logs (id);`,
+	))
+
+	assertExportOutput(t, tu.StripHeredoc(`
+		CREATE TABLE "public"."logs" (
+		    "id" bigint NOT NULL
+		);
+
+		CREATE INDEX all_partitions ON public.logs USING btree (id);
+
+		CREATE INDEX parent_only ON ONLY public.logs USING btree (id);
+
+		CREATE TABLE "public"."logs_1" PARTITION OF "public"."logs"
+		  FOR VALUES FROM ('0') TO ('100');
+		`,
+	))
+}
+
 func TestPsqldefExportForeignKeysWithSameName(t *testing.T) {
 	resetTestDatabase()
 

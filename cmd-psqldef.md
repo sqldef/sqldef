@@ -285,6 +285,16 @@ precedes it and the statements after it run in a new one. A run that creates an 
 concurrently is therefore not atomic: if a later statement fails, what was committed before it
 stays applied.
 
+#### CREATE INDEX on a partitioned table
+
+`CREATE INDEX ... ON parent` creates the index on the parent and all of its partitions, and `CREATE INDEX ... ON ONLY parent` on the parent alone.
+
+If the schema has `ON parent` and some partitions in the database lack the index, psqldef drops the index and creates it again on all of them, which requires `--enable-drop`. The other way round, `ON ONLY parent` is satisfied by an index that all the partitions have, so that they can be attached one by one with `ALTER INDEX ... ATTACH PARTITION`.
+
+`create_index_concurrently` does not apply to the index of a partitioned table, because PostgreSQL cannot create it concurrently.
+
+Indexes, constraints and storage parameters of a single partition are not managed.
+
 ### ADD FOREIGN KEY
 
 ```diff

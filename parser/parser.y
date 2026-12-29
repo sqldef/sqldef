@@ -610,7 +610,7 @@ func canonicalStorageParamInteger(s string) string {
 %type <orderBy> order_by_opt order_list
 %type <order> order
 %type <str> asc_desc_opt nulls_ordering_opt
-%type <boolVal> nulls_not_distinct_opt
+%type <boolVal> nulls_not_distinct_opt index_on
 %type <limit> limit_opt
 %type <str> lock_opt
 %type <columns> ins_column_list column_list
@@ -1160,8 +1160,11 @@ create_statement:
     }
     $$ = $1
   }
-| CREATE unique_clustered_opt INDEX concurrently_opt sql_id_opt ON table_name '(' index_column_list_or_expression ')' include_columns_opt nulls_not_distinct_opt where_expression_opt index_option_opt index_partition_opt
+| CREATE unique_clustered_opt INDEX concurrently_opt sql_id_opt index_on table_name '(' index_column_list_or_expression ')' include_columns_opt nulls_not_distinct_opt where_expression_opt index_option_opt index_partition_opt
   {
+    if $6 && yylex.(*Tokenizer).mode != ParserModePostgres {
+      return abortParse(yylex, "CREATE INDEX ... ON ONLY is supported only by PostgreSQL")
+    }
     $$ = &DDL{
       Action: CreateIndex,
       Table: $7,
@@ -1173,6 +1176,7 @@ create_statement:
         Clustered: bool($2[1]),
         Async: $4 == byte(2),
         Concurrently: $4 == byte(1),
+        Only: bool($6),
         NullsNotDistinct: bool($12),
         Included: $11,
         Where: NewWhere(WhereStr, $13),
@@ -1184,8 +1188,11 @@ create_statement:
     }
   }
 /* For PostgreSQL: CREATE INDEX IF NOT EXISTS */
-| CREATE unique_clustered_opt INDEX concurrently_opt IF NOT EXISTS sql_id ON table_name '(' index_column_list_or_expression ')' include_columns_opt nulls_not_distinct_opt where_expression_opt index_option_opt index_partition_opt
+| CREATE unique_clustered_opt INDEX concurrently_opt IF NOT EXISTS sql_id index_on table_name '(' index_column_list_or_expression ')' include_columns_opt nulls_not_distinct_opt where_expression_opt index_option_opt index_partition_opt
   {
+    if $9 && yylex.(*Tokenizer).mode != ParserModePostgres {
+      return abortParse(yylex, "CREATE INDEX ... ON ONLY is supported only by PostgreSQL")
+    }
     $$ = &DDL{
       Action: CreateIndex,
       Table: $10,
@@ -1197,6 +1204,7 @@ create_statement:
         Clustered: bool($2[1]),
         Async: $4 == byte(2),
         Concurrently: $4 == byte(1),
+        Only: bool($9),
         NullsNotDistinct: bool($15),
         Included: $14,
         Where: NewWhere(WhereStr, $16),
@@ -1226,14 +1234,18 @@ create_statement:
     }
   }
 /* For PostgreSQL */
-| CREATE unique_clustered_opt INDEX concurrently_opt sql_id_opt ON table_name USING reserved_sql_id '(' index_column_list_or_expression ')' include_columns_opt nulls_not_distinct_opt index_option_opt where_expression_opt
+| CREATE unique_clustered_opt INDEX concurrently_opt sql_id_opt index_on table_name USING reserved_sql_id '(' index_column_list_or_expression ')' include_columns_opt nulls_not_distinct_opt index_option_opt where_expression_opt
   {
+    if $6 && yylex.(*Tokenizer).mode != ParserModePostgres {
+      return abortParse(yylex, "CREATE INDEX ... ON ONLY is supported only by PostgreSQL")
+    }
     indexSpec := &IndexSpec{
       Name: $5,
       Type: $9,
       Unique: bool($2[0]),
       Async: $4 == byte(2),
       Concurrently: $4 == byte(1),
+      Only: bool($6),
       NullsNotDistinct: bool($14),
       Where: NewWhere(WhereStr, $16),
       Included: $13,
@@ -1251,14 +1263,18 @@ create_statement:
     }
   }
 /* For PostgreSQL: CREATE INDEX IF NOT EXISTS ... USING */
-| CREATE unique_clustered_opt INDEX concurrently_opt IF NOT EXISTS sql_id ON table_name USING reserved_sql_id '(' index_column_list_or_expression ')' include_columns_opt nulls_not_distinct_opt index_option_opt where_expression_opt
+| CREATE unique_clustered_opt INDEX concurrently_opt IF NOT EXISTS sql_id index_on table_name USING reserved_sql_id '(' index_column_list_or_expression ')' include_columns_opt nulls_not_distinct_opt index_option_opt where_expression_opt
   {
+    if $9 && yylex.(*Tokenizer).mode != ParserModePostgres {
+      return abortParse(yylex, "CREATE INDEX ... ON ONLY is supported only by PostgreSQL")
+    }
     indexSpec := &IndexSpec{
       Name: $8,
       Type: $12,
       Unique: bool($2[0]),
       Async: $4 == byte(2),
       Concurrently: $4 == byte(1),
+      Only: bool($9),
       NullsNotDistinct: bool($17),
       Where: NewWhere(WhereStr, $19),
       Included: $16,
@@ -8817,6 +8833,16 @@ nulls_ordering_opt:
 | NULLS LAST
   {
     $$ = NullsLast
+  }
+
+index_on:
+  ON
+  {
+    $$ = BoolVal(false)
+  }
+| ON ONLY
+  {
+    $$ = BoolVal(true)
   }
 
 nulls_not_distinct_opt:
