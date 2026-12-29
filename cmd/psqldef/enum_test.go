@@ -346,15 +346,25 @@ func TestPsqldefEnumRecreationNextToOtherFailure(t *testing.T) {
 }
 
 func TestPsqldefEnumRecreationRunsBeforeApplyOnce(t *testing.T) {
-	resetTestDatabase()
-	const tables = "CREATE TABLE c (n int); CREATE TABLE t (k kind, m mood DEFAULT 'sad');"
-	mustPgExec(testDatabaseName, "CREATE TYPE kind AS ENUM ('a', 'b'); CREATE TYPE mood AS ENUM ('sad', 'ok');"+tables+"INSERT INTO c VALUES (0);")
+	for name, test := range map[string]struct{ kinds, moods, want string }{
+		"RejectedType":       {"'b'", "'ok'", "{b}{sad,ok}1"},
+		"NewValueOfOtherOne": {"'a', 'b', 'new'", "'sad'", "{a,b,new}{sad}1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetTestDatabase()
+			mustPgExec(testDatabaseName, "CREATE TYPE kind AS ENUM ('a', 'b'); CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE TABLE c (n int); CREATE TABLE t (k kind, m mood DEFAULT 'sad'); INSERT INTO c VALUES (0);")
 
-	tu.WriteFile("schema.sql", "CREATE TYPE kind AS ENUM ('b'); CREATE TYPE mood AS ENUM ('ok');"+tables)
-	tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--enable-drop", "--before-apply", "UPDATE c SET n = n + 1")...)
-	count, err := pgQuery(testDatabaseName, "SELECT n FROM c")
-	require.NoError(t, err)
-	assert.Equal(t, "1", strings.TrimSpace(count))
+			kindDefault := ""
+			if strings.Contains(test.kinds, "new") {
+				kindDefault = "DEFAULT 'new'"
+			}
+			tu.WriteFile("schema.sql", fmt.Sprintf("CREATE TYPE kind AS ENUM (%s); CREATE TYPE mood AS ENUM (%s); CREATE TABLE c (n int); CREATE TABLE t (k kind %s, m mood DEFAULT 'sad');", test.kinds, test.moods, kindDefault))
+			tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--enable-drop", "--before-apply", "SET lock_timeout = '9s' -- a\n; UPDATE c SET n = n + 1")...)
+			got, err := pgQuery(testDatabaseName, "SELECT concat(enum_range(NULL::kind), enum_range(NULL::mood), n) FROM c")
+			require.NoError(t, err)
+			assert.Equal(t, test.want, strings.TrimSpace(got))
+		})
+	}
 }
 
 func TestPsqldefEnumRecreationOfTypesInOneCheck(t *testing.T) {

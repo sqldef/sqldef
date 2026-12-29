@@ -154,7 +154,7 @@ func Run(generatorMode schema.GeneratorMode, db database.Database, sqlParser dat
 
 // RunDDLs runs the DDLs generated for the options and the current schema. If PostgreSQL rejects them
 // while they create enum types again, it goes on as if run again for the other changes only, and
-// then for each of several types alone. A run that is a single transaction leaves the database as
+// then for each of the types alone. A run that is a single transaction leaves the database as
 // before if it fails.
 func RunDDLs(generatorMode schema.GeneratorMode, db database.Database, sqlParser database.Parser, options *Options, currentDDLs string, ddls []string, recreatedEnums []string, logger database.Logger) error {
 	ddlSuffix := ddlSuffixOf(generatorMode)
@@ -166,56 +166,57 @@ func RunDDLs(generatorMode schema.GeneratorMode, db database.Database, sqlParser
 	// The settings of --before-apply must not reach the next export and run
 	db.DB().SetMaxIdleConns(0)
 
+	// The only type is to blame, unless another one that is not created again has new values
+	retries := len(recreatedEnums) > 1 || database.IsUseOfNewEnumValue(err)
 	const reason = "PostgreSQL rejected the migration that creates it again: "
 	kept := map[string]string{}
 	for _, name := range recreatedEnums {
-		if len(recreatedEnums) == 1 {
-			kept[name] = reason + err.Error()
-		} else if options.Config.PostgresUpdatesBefore {
-			kept[name] = "PostgreSQL rejected the migration that creates several types again. Run again to try each of them alone: " + err.Error()
+		if retries {
+			kept[name] = "PostgreSQL rejected the whole migration. The type is tried alone after the other changes: " + err.Error()
 		} else {
-			kept[name] = "PostgreSQL rejected the migration that creates several types again. Each of them is tried alone: " + err.Error()
+			kept[name] = reason + err.Error()
 		}
 	}
 	generate := func(kept map[string]string) ([]string, []string, error) {
 		return schema.GenerateIdempotentDDLsKeepingEnumTypes(generatorMode, sqlParser, options.DesiredDDLs, currentDDLs, options.Config, db.GetDefaultSchema(), kept)
 	}
+	beforeApply := options.BeforeApply
 	run := func(ddls []string) error {
-		return database.RunDDLs(db, ddls, options.BeforeApply, ddlSuffix, logger)
+		err := database.RunDDLs(db, ddls, beforeApply, ddlSuffix, logger)
+		if err == nil {
+			// Its other statements are committed now
+			beforeApply = strings.Join(options.Config.PostgresSettings, ";\n")
+		}
+		return err
 	}
 
 	others, _, err := generate(kept)
 	if err != nil {
 		return err
 	}
-	hasOthers := slices.ContainsFunc(others, func(ddl string) bool { return !database.IsCommentedOut(ddl) })
-	if len(recreatedEnums) == 1 || hasOthers {
-		// Also tells whether the types are to blame, before their tables are written again
-		err := run(others)
-		if database.IsUseOfNewEnumValue(err) {
-			// The new values of a type that is not created again have to be committed before their use
-			if err := run(throughAddedEnumValues(others)); err != nil {
-				return err
-			}
-			if options.Config.PostgresUpdatesBefore { // which a run commits once
-				return err
-			}
-			if currentDDLs, err = db.ExportDDLs(); err != nil {
-				return err
-			}
-			if others, _, err = generate(kept); err != nil {
-				return err
-			}
-			err = run(others)
-		}
-		if err != nil || len(recreatedEnums) == 1 || options.Config.PostgresUpdatesBefore {
+	// Also tells whether the types are to blame, before their tables are written again
+	err = run(others)
+	if database.IsUseOfNewEnumValue(err) {
+		// The new values of a type that is not created again have to be committed before their use
+		if err := run(throughAddedEnumValues(others)); err != nil {
 			return err
 		}
 		if currentDDLs, err = db.ExportDDLs(); err != nil {
 			return err
 		}
+		if others, _, err = generate(kept); err != nil {
+			return err
+		}
+		err = run(others)
 	}
+	if err != nil || !retries {
+		return err
+	}
+
 	for _, name := range recreatedEnums {
+		if currentDDLs, err = db.ExportDDLs(); err != nil {
+			return err
+		}
 		allButOne := maps.Clone(kept)
 		delete(allButOne, name)
 		ddls, recreated, err := generate(allButOne)
@@ -225,23 +226,14 @@ func RunDDLs(generatorMode schema.GeneratorMode, db database.Database, sqlParser
 		if len(recreated) == 0 {
 			continue
 		}
-		if err := run(ddls); err == nil {
-			if options.Config.PostgresUpdatesBefore {
-				return nil
-			}
-			if currentDDLs, err = db.ExportDDLs(); err != nil {
-				return err
-			}
-		} else if database.IsRejection(err) {
+		if err := run(ddls); database.IsRejection(err) {
 			kept[name] = reason + err.Error()
-		} else {
+			slog.Warn("An enum type is not created again to remove or reorder its values.", "type", name, "reason", kept[name])
+		} else if err != nil {
 			return err
 		}
 	}
-	if ddls, _, err = generate(kept); err != nil || len(ddls) == 0 {
-		return err
-	}
-	return run(ddls)
+	return nil
 }
 
 // throughAddedEnumValues returns the DDLs up to the last one that adds a value to an enum type,
