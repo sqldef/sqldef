@@ -50,7 +50,9 @@ func (g *Generator) generateDDLsForEnumValues(current, desired *Type, databaseNa
 		recreation = g.newEnumRecreation(current, desired, databaseName)
 		if !g.config.EnableDrop {
 			// Shown as skipped, like every other drop
-		} else if obstacle := recreation.prepare(values); obstacle != "" {
+		} else if obstacle, err := recreation.prepare(values); err != nil {
+			return nil, err
+		} else if obstacle != "" {
 			slog.Warn("An enum type is not created again to remove or reorder its values.",
 				"type", current.name.RawString(), "reason", obstacle)
 		} else {
@@ -197,32 +199,32 @@ const (
 
 // prepare returns why the type is not created again, or "", which spares the run from failing.
 // values are those of the current type under their names after this run.
-func (r *enumRecreation) prepare(values []string) string {
+func (r *enumRecreation) prepare(values []string) (string, error) {
 	if reason, kept := r.keptEnumTypes[r.current.name.RawString()]; kept {
-		return reason
+		return reason, nil
 	}
 	if r.config.DisableDdlTransaction {
-		return "A failure would leave constraints and indexes dropped without a DDL transaction."
+		return "A failure would leave constraints and indexes dropped without a DDL transaction.", nil
 	}
 	sameName := slices.DeleteFunc(slices.Clone(r.currentTypes), func(t *Type) bool { return !r.qualifiedNamesEqual(t.name, r.current.name) })
 	if len(sameName) > 1 {
-		return "Another type has the same name in another case, which legacy_ignore_quotes does not tell apart."
+		return "Another type has the same name in another case, which legacy_ignore_quotes does not tell apart.", nil
 	}
 	if _, builtin := pgcatalog.BuiltinTypeName(r.current.name.Name.Name); builtin {
-		return "The type has the name of a built-in one, which the parser does not tell apart."
+		return "The type has the name of a built-in one, which the parser does not tell apart.", nil
 	}
 	if len(r.leaving) > 0 {
-		return r.leaving[0] + " still has the type before this run. Run again after it."
+		return r.leaving[0] + " still has the type before this run. Run again after it.", nil
 	}
 	for _, dependent := range r.dependents {
 		if dependent.name.IsEmpty() {
-			return "A constraint or an index without a name in " + dependent.table.name.RawString() + " depends on the type."
+			return "A constraint or an index without a name in " + dependent.table.name.RawString() + " depends on the type.", nil
 		}
 		if dependent.kind != enumDependentIndex {
 			continue
 		}
 		if difference := r.undeclaredIndexDifference(dependent); difference != "" {
-			return "The schema file does not state the " + difference + " of " + dependent.name.Name + " in " + dependent.table.name.RawString() + "."
+			return "The schema file does not state the " + difference + " of " + dependent.name.Name + " in " + dependent.table.name.RawString() + ".", nil
 		}
 	}
 	stay := func(all, other []string) []string {
@@ -233,14 +235,14 @@ func (r *enumRecreation) prepare(values []string) string {
 	for _, table := range r.currentTables {
 		if desired := r.findDesiredTable(table.name); desired != nil {
 			if reason := r.desiredObstacle(desired); reason != "" {
-				return reason
+				return reason, nil
 			}
 		}
 	}
 	if r.config.PostgresPrepareTypeRecreation == nil {
 		slog.Warn("No database tells whether an enum type can be created again. It cannot when, for example, a view depends on it or a row has a removed value.",
 			"type", r.current.name.RawString())
-		return ""
+		return "", nil
 	}
 
 	recreation := database.PostgresTypeRecreation{Type: r.databaseName, WrittenNames: r.writtenNames, Reordered: r.reordered}
@@ -263,12 +265,15 @@ func (r *enumRecreation) prepare(values []string) string {
 		}
 	}
 	access, obstacle, err := r.config.PostgresPrepareTypeRecreation(recreation)
+	if err != nil && !database.IsRejection(err) {
+		return "", err
+	}
 	if err != nil {
-		return "The database does not tell whether it can be: " + err.Error()
+		return "The database does not tell whether it can be: " + err.Error(), nil
 	}
 	r.access = access
 	r.chooseOldName()
-	return obstacle
+	return obstacle, nil
 }
 
 // desiredIndex finds what a dependent index is in the desired schema
@@ -324,7 +329,10 @@ func (r *enumRecreation) keepName(dependent enumDependent) {
 		}
 		isDependent := func(check *CheckDefinition) bool { return r.identsEqual(check.constraintName, dependent.name) }
 		desired := tableChecks(desiredTable)
-		if slices.ContainsFunc(desired, isDependent) {
+		if i := slices.IndexFunc(desired, isDependent); i >= 0 {
+			if r.legacyIgnoreQuotes {
+				desired[i].constraintName = dependent.name // may differ in case
+			}
 			return
 		}
 		current := tableChecks(dependent.table)
@@ -336,7 +344,7 @@ func (r *enumRecreation) keepName(dependent enumDependent) {
 			}
 		}
 	case enumDependentIndex:
-		if desired := r.desiredIndex(dependent); desired != nil && desired.name.IsEmpty() {
+		if desired := r.desiredIndex(dependent); desired != nil && (desired.name.IsEmpty() || r.legacyIgnoreQuotes && r.identsEqual(desired.name, dependent.name)) {
 			desired.name = dependent.name
 		}
 	}
@@ -355,10 +363,10 @@ func tableChecks(table *Table) []*CheckDefinition {
 	return checks
 }
 
-// keptIndexName returns the name that keepName has given to an index without one
+// keptIndexName returns the name that keepName has given to an index
 func (g *Generator) keptIndexName(tableName QualifiedName, index Index) Ident {
 	table := g.findTableByName(g.desiredTables, tableName)
-	if table == nil || !index.name.IsEmpty() || len(g.droppedForEnums) == 0 {
+	if table == nil || len(g.droppedForEnums) == 0 {
 		return index.name
 	}
 	for _, desired := range table.indexes {
@@ -379,6 +387,23 @@ func (g *Generator) recreatesIndexForEnum(table QualifiedName, index Index) bool
 		return dependent.kind == enumDependentIndex && g.qualifiedNamesEqual(dependent.table.name, table) &&
 			(g.identsEqual(index.name, dependent.name) || g.identsEqual(index.renamedFrom, dependent.name))
 	})
+}
+
+// recreateIndexStatement writes an index with the names of the table and the columns in the
+// database, which the schema file may have in another case with legacy_ignore_quotes
+func (g *Generator) recreateIndexStatement(tableName QualifiedName, index Index) statement {
+	if table := g.findTableByName(g.currentTables, tableName); g.legacyIgnoreQuotes {
+		tableName = table.name
+		index.columns = slices.Clone(index.columns)
+		for i, part := range index.columns {
+			if name, ok := part.columnExpr.(*parser.ColName); ok {
+				if column := g.findColumnByName(table.columns, name.Name); column != nil {
+					index.columns[i].columnExpr = &parser.ColName{Name: column.name}
+				}
+			}
+		}
+	}
+	return createIndexStatement{d: g.dialect, table: tableName, index: index}
 }
 
 // desiredObstacle returns why a table cannot be brought to its desired definition again, or ""

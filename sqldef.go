@@ -2,7 +2,6 @@ package sqldef
 
 import (
 	_ "embed"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -155,11 +154,11 @@ func Run(generatorMode schema.GeneratorMode, db database.Database, sqlParser dat
 
 // RunDDLs runs the DDLs generated for the options and the current schema. If PostgreSQL rejects them
 // while they create enum types again, it tries each of the types alone, and then the other changes
-// only. Each try is a single transaction, so that the database is as before until one succeeds.
+// only. A try that is a single transaction leaves the database as before if it fails.
 func RunDDLs(generatorMode schema.GeneratorMode, db database.Database, sqlParser database.Parser, options *Options, currentDDLs string, ddls []string, recreatedEnums []string, logger database.Logger) error {
 	ddlSuffix := ddlSuffixOf(generatorMode)
 	err := database.RunDDLs(db, ddls, options.BeforeApply, ddlSuffix, logger)
-	if err == nil || len(recreatedEnums) == 0 || !isRejection(err) {
+	if err == nil || len(recreatedEnums) == 0 || !database.IsRejection(err) {
 		return err
 	}
 
@@ -168,40 +167,28 @@ func RunDDLs(generatorMode schema.GeneratorMode, db database.Database, sqlParser
 	for _, name := range recreatedEnums {
 		kept[name] = reason + err.Error()
 	}
-	try := func(kept map[string]string) error {
+	// Whether to go on, and the error of the last try
+	try := func(kept map[string]string) (bool, error) {
 		ddls, _, err := schema.GenerateIdempotentDDLsKeepingEnumTypes(generatorMode, sqlParser, options.DesiredDDLs, currentDDLs, options.Config, db.GetDefaultSchema(), kept)
 		if err != nil {
-			return err
+			return false, err
 		}
-		return database.RunDDLs(db, ddls, options.BeforeApply, ddlSuffix, logger)
+		err = database.RunDDLs(db, ddls, options.BeforeApply, ddlSuffix, logger)
+		return err != nil && database.IsRejection(err) && !slices.ContainsFunc(ddls, func(ddl string) bool { return !database.TransactionSupported(ddl) }), err
 	}
 	if len(recreatedEnums) > 1 {
 		for _, name := range recreatedEnums {
 			others := maps.Clone(kept)
 			delete(others, name)
-			err := try(others)
-			if err == nil || !isRejection(err) {
+			goesOn, err := try(others)
+			if !goesOn {
 				return err
 			}
 			kept[name] = reason + err.Error()
 		}
 	}
-	return try(kept)
-}
-
-// isRejection reports whether PostgreSQL rejected a statement for what it does, rather than for the
-// state of the server or of other transactions, which the caller may want to wait for
-func isRejection(err error) bool {
-	var state interface{ SQLState() string }
-	if !errors.As(err, &state) {
-		return false
-	}
-	code := state.SQLState()
-	if code == "55P03" { // lock_not_available
-		return false
-	}
-	transient := []string{"08", "40", "53", "57", "58", "XX"}
-	return !slices.ContainsFunc(transient, func(class string) bool { return strings.HasPrefix(code, class) })
+	_, err = try(kept)
+	return err
 }
 
 func ddlSuffixOf(generatorMode schema.GeneratorMode) string {

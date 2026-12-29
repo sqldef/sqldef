@@ -2064,3 +2064,26 @@ ChainedCastToTypeNamedLikeKeyword:
     CREATE TABLE t (x text DEFAULT 'a'::s.real::text);
   up: ""
   down: ""
+
+RemoveEnumValueUsedByIndexAndCheckInOtherCaseInLegacyMode:
+  legacy_ignore_quotes: true
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE people (id bigint, mood mood, CONSTRAINT mood_check CHECK (mood = 'ok'));
+    CREATE INDEX people_ok ON people (id) WHERE mood = 'ok';
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE people (id bigint, mood mood, CONSTRAINT Mood_Check CHECK (mood = 'ok'));
+    CREATE INDEX People_OK ON People (ID) WHERE mood = 'ok';
+  up: |
+    ALTER TABLE "public"."people" DROP CONSTRAINT "mood_check";
+    DROP INDEX "public"."people_ok";
+    ALTER TYPE "public"."mood" RENAME TO "mood_sqldef_old";
+    CREATE TYPE "public"."mood" AS ENUM ('ok');
+    ALTER TABLE "public"."people" ALTER COLUMN "mood" TYPE "public"."mood" USING "mood"::text::"public"."mood";
+    DROP TYPE "public"."mood_sqldef_old";
+    ALTER TABLE "public"."people" ADD CONSTRAINT "mood_check" CHECK (mood = 'ok');
+    CREATE INDEX "people_ok" ON "public"."people" ("id") WHERE mood = 'ok';
+    ANALYZE "public"."people";
+  down: |
+    ALTER TYPE "public"."mood" ADD VALUE 'sad' BEFORE 'ok';

@@ -1,4 +1,4 @@
-package sqldef
+package database
 
 import (
 	"errors"
@@ -20,8 +20,8 @@ func TestIsRejection(t *testing.T) {
 		{&pq.Error{Code: "57014"}, false},
 		{errors.New("connection reset by peer"), false},
 	} {
-		if got := isRejection(test.err); got != test.want {
-			t.Errorf("isRejection(%v) = %v, want %v", test.err, got, test.want)
+		if got := IsRejection(test.err); got != test.want {
+			t.Errorf("IsRejection(%v) = %v, want %v", test.err, got, test.want)
 		}
 	}
 }

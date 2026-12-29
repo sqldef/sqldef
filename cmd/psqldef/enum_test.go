@@ -8,8 +8,11 @@ import (
 	"testing"
 
 	"github.com/sqldef/sqldef/v3/database"
+	"github.com/sqldef/sqldef/v3/database/postgres"
+	"github.com/sqldef/sqldef/v3/schema"
 	tu "github.com/sqldef/sqldef/v3/testutil"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 const enumTestSchema = `
@@ -232,6 +235,23 @@ func TestPsqldefEnumRecreationThatPostgresRejects(t *testing.T) {
 			assert.Contains(t, warnings, test.reason)
 		})
 	}
+}
+
+func TestPsqldefEnumRecreationWithLockedTable(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE TABLE t (m mood);")
+	db, err := connectDatabase(dbConfig{DbName: testDatabaseName})
+	require.NoError(t, err)
+	defer db.Close()
+	locker, err := db.DB().Begin()
+	require.NoError(t, err)
+	defer locker.Rollback()
+	_, err = locker.Exec("LOCK TABLE t")
+	require.NoError(t, err)
+
+	config := database.GeneratorConfig{EnableDrop: true, PostgresSettings: []string{"SET lock_timeout = '100ms'"}}
+	_, err = tu.ApplyWithOutput(db, schema.GeneratorModePostgres, postgres.NewParser(), "CREATE TYPE mood AS ENUM ('ok'); CREATE TABLE t (m mood);", config)
+	assert.ErrorContains(t, err, "55P03")
 }
 
 func TestPsqldefEnumRecreationNextToOneThatPostgresRejects(t *testing.T) {

@@ -546,6 +546,21 @@ func TransactionSupported(ddl string) bool {
 	return !nonTransactionalDDL.MatchString(ddl)
 }
 
+// IsRejection reports whether PostgreSQL rejected a statement for what it does, rather than for the
+// state of the server or of other transactions, which the caller may want to wait for
+func IsRejection(err error) bool {
+	var state interface{ SQLState() string }
+	if !errors.As(err, &state) {
+		return false
+	}
+	code := state.SQLState()
+	if code == "55P03" { // lock_not_available
+		return false
+	}
+	transient := []string{"08", "40", "53", "57", "58", "XX"}
+	return !slices.ContainsFunc(transient, func(class string) bool { return strings.HasPrefix(code, class) })
+}
+
 func MergeGeneratorConfigs(configs []GeneratorConfig) GeneratorConfig {
 	var result GeneratorConfig
 	for _, config := range configs {
