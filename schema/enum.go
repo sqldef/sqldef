@@ -90,6 +90,7 @@ type enumRecreation struct {
 	databaseName     QualifiedName   // the name of the type before this run
 	oldName          QualifiedName   // the name of the old type while the new one takes its place
 	columns          map[*Table][]*Column
+	reordered        bool     // whether values that stay change their order
 	leaving          []string // the columns of the type that this run drops or gives another type
 	dependents       []enumDependent
 	access           database.PostgresTypeAccess // of the old type, to give to the new one
@@ -102,15 +103,7 @@ func (g *Generator) newEnumRecreation(current, desired *Type, databaseName Quali
 		// The expressions of the current schema still name a type renamed in this run by its old name
 		r.names = append(r.names, databaseName)
 	}
-	r.oldName = QualifiedName{Schema: current.name.Schema, Name: current.name.Name}
-	for i := 1; i == 1 || g.findType(g.currentTypes, &Type{name: r.oldName}) != nil; i++ {
-		suffix := "_sqldef_old"
-		if i > 1 {
-			suffix += strconv.Itoa(i)
-		}
-		const maxLen = 63 // PostgreSQL cuts a longer name
-		r.oldName.Name.Name = clipIdentifier(current.name.Name.Name, maxLen-len(suffix)) + suffix
-	}
+	r.chooseOldName()
 	for _, table := range g.currentTables {
 		for _, column := range getSortedColumns(table.columns) {
 			if !g.columnHasType(column, current) {
@@ -125,6 +118,18 @@ func (g *Generator) newEnumRecreation(current, desired *Type, databaseName Quali
 	}
 	r.dependents = r.findDependents()
 	return r
+}
+
+func (r *enumRecreation) chooseOldName() {
+	r.oldName = QualifiedName{Schema: r.current.name.Schema, Name: r.current.name.Name}
+	for i := 1; i == 1 || r.findType(r.currentTypes, &Type{name: r.oldName}) != nil || slices.Contains(r.access.TakenNames, r.oldName.Name.Name); i++ {
+		suffix := "_sqldef_old"
+		if i > 1 {
+			suffix += strconv.Itoa(i)
+		}
+		const maxLen = 63 // PostgreSQL cuts a longer name
+		r.oldName.Name.Name = clipIdentifier(r.current.name.Name.Name, maxLen-len(suffix)) + suffix
+	}
 }
 
 // enumDependent is a default, a CHECK constraint or an index to create again with the type
@@ -163,7 +168,15 @@ func (r *enumRecreation) prepare(values []string) string {
 		if dependent.name.IsEmpty() {
 			return "A constraint or an index without a name in " + dependent.table.name.RawString() + " depends on the type."
 		}
+		if option := r.undeclaredIndexOption(dependent); option != "" {
+			return "The index " + dependent.name.Name + " has the option " + option + ", which the schema file does not state."
+		}
 	}
+	stay := func(all, other []string) []string {
+		return slices.DeleteFunc(slices.Clone(all), func(value string) bool { return !slices.Contains(other, value) })
+	}
+	desiredValues := enumLabels(r.desired.enumValues)
+	r.reordered = !slices.Equal(stay(values, desiredValues), stay(desiredValues, values))
 	for _, table := range r.currentTables {
 		if desired := r.findDesiredTable(table.name); desired != nil {
 			if reason := r.desiredObstacle(desired); reason != "" {
@@ -179,7 +192,7 @@ func (r *enumRecreation) prepare(values []string) string {
 
 	recreation := database.PostgresTypeRecreation{Type: r.databaseName}
 	for _, value := range values {
-		if !slices.Contains(enumLabels(r.desired.enumValues), value) {
+		if !slices.Contains(desiredValues, value) {
 			recreation.RemovedValues = append(recreation.RemovedValues, value)
 		}
 	}
@@ -205,7 +218,26 @@ func (r *enumRecreation) prepare(values []string) string {
 		return "The database does not tell whether it can be: " + err.Error()
 	}
 	r.access = access
+	r.chooseOldName()
 	return obstacle
+}
+
+// undeclaredIndexOption returns an option that an index would lose, as the diff ignores it, or ""
+func (r *enumRecreation) undeclaredIndexOption(dependent enumDependent) string {
+	desiredTable := r.findDesiredTable(dependent.table.name)
+	if dependent.kind != enumDependentIndex || desiredTable == nil {
+		return ""
+	}
+	desired := r.findIndexByName(desiredTable.indexes, dependent.name)
+	if desired == nil {
+		return ""
+	}
+	for _, option := range r.findIndexByName(dependent.table.indexes, dependent.name).options {
+		if findIndexOptionByName(desired.options, option.optionName) == nil {
+			return option.optionName
+		}
+	}
+	return ""
 }
 
 // desiredObstacle returns why a table cannot be brought to its desired definition again, or ""
@@ -224,7 +256,7 @@ func (r *enumRecreation) desiredObstacle(table *Table) string {
 		})
 	}
 	unwritable := func(expr parser.Expr) bool { return concerns(expr) && !r.writable(table, expr) }
-	const lost = " depends on the type with an expression that sqldef may not write back unchanged."
+	const lost = " depends on the type with an expression that sqldef may not be able to create again unchanged."
 
 	for _, column := range getSortedColumns(table.columns) {
 		if column.check != nil && unwritable(column.check.definition) {
@@ -289,8 +321,10 @@ func (r *enumRecreation) writable(table *Table, expr parser.Expr) bool {
 		if expr.Type.Type == "text" {
 			return all(expr.Expr)
 		}
-		// The cast is written without the quotes of the type
-		return r.castsToDesired(expr.Type) && all(expr.Expr) &&
+		// A row may have a text that is no value of the new type. The cast is written without the
+		// quotes of the type.
+		_, isLiteral := unwrapParenExpr(expr.Expr).(*parser.SQLVal)
+		return r.castsToDesired(expr.Type) && isLiteral && all(expr.Expr) &&
 			!parser.PostgresTypeNameNeedsQuotes(r.current.name.Name.Name) && !parser.PostgresTypeNameNeedsQuotes(r.current.name.Schema.Name)
 	case *parser.SQLVal:
 		return expr.DroppedCast == nil
@@ -299,7 +333,13 @@ func (r *enumRecreation) writable(table *Table, expr parser.Expr) bool {
 			return false
 		}
 		switch expr.Operator {
-		case parser.EqualStr, parser.NotEqualStr, parser.LessThanStr, parser.GreaterThanStr, parser.LessEqualStr, parser.GreaterEqualStr:
+		case parser.LessThanStr, parser.GreaterThanStr, parser.LessEqualStr, parser.GreaterEqualStr:
+			// Rows that satisfy a check, or are unique, may no longer be so in the new order
+			if r.reordered && (r.isOfType(table, expr.Left) || r.isOfType(table, expr.Right)) {
+				return false
+			}
+			fallthrough
+		case parser.EqualStr, parser.NotEqualStr:
 			return all(r.withoutImpliedCast(table, expr.Left, expr.Right), r.withoutImpliedCast(table, expr.Right, expr.Left))
 		case parser.InStr, parser.NotInStr:
 			tuple, ok := expr.Right.(parser.ValTuple)
@@ -307,6 +347,20 @@ func (r *enumRecreation) writable(table *Table, expr parser.Expr) bool {
 				return !all(r.withoutImpliedCast(table, element, expr.Left))
 			})
 		}
+	}
+	return false
+}
+
+// isOfType reports whether an operand of a desired expression has the type
+func (r *enumRecreation) isOfType(table *Table, expr parser.Expr) bool {
+	switch expr := unwrapParenExpr(expr).(type) {
+	case *parser.ColName:
+		column := r.findColumnByName(table.columns, expr.Name)
+		return column != nil && r.columnHasType(column, r.desired)
+	case *parser.CastExpr:
+		return r.castsToDesired(expr.Type)
+	case *parser.SQLVal:
+		return expr.DroppedCast != nil && r.castsToDesired(expr.DroppedCast)
 	}
 	return false
 }
@@ -325,7 +379,7 @@ func (r *enumRecreation) withoutImpliedCast(table *Table, expr, other parser.Exp
 			implied = isText && column.typeName == "text" || r.castsToDesired(literal.DroppedCast) && r.columnHasType(column, r.desired)
 		}
 	case *parser.CastExpr:
-		implied = isText && other.Type.Type == "text" || r.castsToDesired(literal.DroppedCast) && r.castsToDesired(other.Type)
+		implied = isText && other.Type.Type == "text"
 	}
 	if !implied {
 		return expr

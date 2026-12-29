@@ -40,7 +40,12 @@ func (d *PostgresDatabase) prepareTypeRecreation(recreation database.PostgresTyp
 			return access, obstacle, err
 		}
 	}
-	access, err = typeAccess(tx, recreation.Type)
+	if access, err = typeAccess(tx, recreation.Type); err != nil {
+		return access, "", err
+	}
+	// Tables and other relations have a type of their name, too
+	err = tx.QueryRow(`SELECT array_agg(typname::text) FROM pg_type WHERE typnamespace = $1::regnamespace AND typname LIKE '%\_sqldef\_old%'`,
+		forceQuoteIdentifier(recreation.Type.Schema.Name)).Scan(pq.Array(&access.TakenNames))
 	return access, "", err
 }
 

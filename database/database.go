@@ -132,6 +132,8 @@ type PostgresTypeAccess struct {
 	Owner   string // empty if it is the connecting role
 	Revoked []string
 	Granted []PostgresTypeGrant
+	// The names in its schema that the old type cannot take
+	TakenNames []string
 }
 
 type PostgresTypeGrant struct {

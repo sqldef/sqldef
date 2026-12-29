@@ -3464,8 +3464,8 @@ CheckConstraintWithBitwiseXorOperator:
   current: |
     CREATE TABLE t (a int);
   desired: |
-    CREATE TABLE t (a int, CONSTRAINT c CHECK ((a # 1) > 0));
+    CREATE TABLE t (a int, CONSTRAINT c CHECK (a # a + 1 > 0));
   up: |
-    ALTER TABLE public.t ADD CONSTRAINT c CHECK ((a # 1) > 0);
+    ALTER TABLE public.t ADD CONSTRAINT c CHECK (a # a + 1 > 0);
   down: |
     ALTER TABLE public.t DROP CONSTRAINT c;
