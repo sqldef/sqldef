@@ -65,6 +65,26 @@ func normalizeNameKey(name QualifiedName, defaultSchema string, mode GeneratorMo
 	return tableName
 }
 
+// isReachable reports whether to is from itself or can be reached from it along the edges.
+func isReachable(edges map[string][]string, from, to string) bool {
+	visited := map[string]bool{from: true}
+	stack := []string{from}
+	for len(stack) > 0 {
+		node := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if node == to {
+			return true
+		}
+		for _, next := range edges[node] {
+			if !visited[next] {
+				visited[next] = true
+				stack = append(stack, next)
+			}
+		}
+	}
+	return false
+}
+
 // topologicalSort performs a stable topological sort on items based on their dependencies
 // using Kahn's algorithm (BFS-based). It returns the sorted items in dependency order,
 // or an empty slice if a circular dependency is detected.
@@ -292,16 +312,20 @@ func SortTablesByDependencies(ddls []DDL, defaultSchema string, mode GeneratorMo
 		dependencies[key] = deps
 	}
 
+	tableReferences := make(map[string][]string)
+	for i, ct := range createTables {
+		for _, fk := range ct.table.foreignKeys {
+			tableReferences[tableKeys[i]] = append(tableReferences[tableKeys[i]], normalize(fk.referenceTableName))
+		}
+	}
+
 	for i, ct := range createTables {
 		key := tableKeys[i]
 		deps := dependencies[key]
 
-		for _, fk := range ct.table.foreignKeys {
-			if qualifiedNamesEqual(ct.table.name, fk.referenceTableName, defaultSchema, mode, legacyIgnoreQuotes, mysqlLowerCaseTableNames) {
-				continue
-			}
-			refKey := normalize(fk.referenceTableName)
-			if refKey != "" {
+		for _, refKey := range tableReferences[key] {
+			// Tables that reference each other have no order, and must not keep the others from having one
+			if refKey != "" && !isReachable(tableReferences, refKey, key) {
 				deps = append(deps, refKey)
 			}
 		}

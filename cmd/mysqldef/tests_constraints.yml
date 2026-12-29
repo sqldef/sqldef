@@ -702,3 +702,31 @@ RenameTableAndChangePrimaryKeyItReferences:
       FOREIGN KEY (ref_id) REFERENCES accounts (id)
     );
     DROP TABLE `people`;
+
+AddForeignKeyWhoseGeneratedNameIsTaken:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int,
+      CONSTRAINT users_ref_id_fk FOREIGN KEY (account_id) REFERENCES accounts (id)
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int,
+      ref_id int,
+      FOREIGN KEY (account_id) REFERENCES accounts (id),
+      FOREIGN KEY (ref_id) REFERENCES accounts (id)
+    );
+  up: |
+    ALTER TABLE users ADD COLUMN ref_id int AFTER account_id;
+    ALTER TABLE users ADD CONSTRAINT users_ref_id_2_fk FOREIGN KEY (ref_id) REFERENCES accounts (id);
+  down: |
+    ALTER TABLE users DROP FOREIGN KEY `users_ref_id_2_fk`;
+    ALTER TABLE `users` DROP INDEX `users_ref_id_2_fk`;
+    ALTER TABLE users DROP COLUMN `ref_id`;

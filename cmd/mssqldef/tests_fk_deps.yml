@@ -606,3 +606,30 @@ DropTableReferencedUnderGeneratedForeignKeyName:
       id int NOT NULL PRIMARY KEY
     );
     ALTER TABLE dbo.users ADD CONSTRAINT FK_users_ref_id FOREIGN KEY (ref_id) REFERENCES dbo.accounts (id);
+
+AddForeignKeyWhoseGeneratedNameIsTaken:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int,
+      CONSTRAINT FK_users_ref_id FOREIGN KEY (account_id) REFERENCES accounts (id)
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int,
+      ref_id int,
+      FOREIGN KEY (account_id) REFERENCES accounts (id),
+      FOREIGN KEY (ref_id) REFERENCES accounts (id)
+    );
+  up: |
+    ALTER TABLE dbo.users ADD ref_id int;
+    ALTER TABLE dbo.users ADD CONSTRAINT [FK_users_ref_id_2] FOREIGN KEY (ref_id) REFERENCES dbo.accounts (id);
+  down: |
+    ALTER TABLE dbo.users DROP CONSTRAINT [FK_users_ref_id_2];
+    ALTER TABLE dbo.users DROP COLUMN [ref_id];

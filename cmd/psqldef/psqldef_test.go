@@ -1691,6 +1691,21 @@ func TestPsqldefConfigIncludesSkipTables(t *testing.T) {
 	assert.Equal(t, nothingModified, apply)
 }
 
+func TestPsqldefSkipTablesKeepsForeignKeyToSkippedTable(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+		CREATE TABLE accounts (id bigint PRIMARY KEY);
+		CREATE TABLE users (id bigint, account_id bigint REFERENCES accounts);
+		`)
+
+	tu.WriteFile("schema.sql", "CREATE TABLE users (id bigint, account_id bigint REFERENCES accounts);\n")
+	tu.WriteFile("config.yml", "enable_drop: true\nskip_tables: |\n  public\\.accounts\n")
+
+	apply := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--config", "config.yml")...)
+	assert.Equal(t, nothingModified, apply)
+}
+
 func TestPsqldefSkipTablesAlsoSkipsExportedStatisticsTarget(t *testing.T) {
 	resetTestDatabase()
 

@@ -1611,7 +1611,7 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 			droppedFKs := make(map[string]bool)
 			for _, refFK := range referencingFKs {
 				fkKey := g.foreignKeyKey(refFK.tableName, refFK.foreignKey.constraintName)
-				if droppedFKs[fkKey] {
+				if droppedFKs[fkKey] || g.recreatedForeignKeys[fkKey] {
 					continue // Already processed this FK
 				}
 				droppedFKs[fkKey] = true
@@ -1798,6 +1798,7 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 	}
 
 	// Examine each foreign key
+	var generatedForeignKeyNames []Ident
 	for _, desiredForeignKey := range desired.table.foreignKeys {
 		// Auto-generate constraint name if not specified
 		constraintName := desiredForeignKey.constraintName
@@ -1818,15 +1819,8 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 			// If no matching FK found in current state, generate a deterministic name.
 			// PostgreSQL names it when the FK is added without one.
 			if constraintName.IsEmpty() {
-				tableName := desired.table.name.Name.Name
-				// Use the first column name for the constraint name
-				columnName := desiredForeignKey.indexColumns[0].Name
-				switch g.mode {
-				case GeneratorModeMysql:
-					constraintName = buildMysqlForeignKeyNameIdent(tableName, columnName)
-				case GeneratorModeMssql:
-					constraintName = buildMssqlForeignKeyNameIdent(tableName, columnName)
-				}
+				constraintName = g.generateForeignKeyName(&currentTable, &desired.table, desiredForeignKey, generatedForeignKeyNames)
+				generatedForeignKeyNames = append(generatedForeignKeyNames, constraintName)
 			}
 		}
 
@@ -2233,8 +2227,10 @@ func (g *Generator) generateDDLsForAddForeignKey(tableName QualifiedName, desire
 	currentTable := g.findTableByName(g.currentTables, tableName)
 	currentForeignKey := findForeignKey(currentTable.foreignKeys)
 	if currentForeignKey == nil {
-		// Foreign Key not found, add foreign key
-		ddls = append(ddls, g.inputAlterTable(input))
+		// Foreign Key not found, add foreign key unless a primary key change has already recreated it
+		if !g.handledForeignKeys[g.foreignKeyKey(tableName, desiredForeignKey.constraintName)] {
+			ddls = append(ddls, g.inputAlterTable(input))
+		}
 		currentTable.foreignKeys = append(currentTable.foreignKeys, desiredForeignKey)
 	} else {
 		// Foreign key found, If it's different, drop and add or alter foreign key.
@@ -5825,6 +5821,34 @@ func (g *Generator) findForeignKeyByColumns(foreignKeys []ForeignKey, desired Fo
 	return nil
 }
 
+// generateForeignKeyName names a foreign key that is added without a name after its first column. A name that
+// another desired foreign key has is avoided; a column rename, for one, leaves a foreign key under the old name.
+func (g *Generator) generateForeignKeyName(currentTable *Table, desiredTable *Table, foreignKey ForeignKey, generated []Ident) Ident {
+	var build func(tableName, columnName string) Ident
+	switch g.mode {
+	case GeneratorModeMysql:
+		build = buildMysqlForeignKeyNameIdent
+	case GeneratorModeMssql:
+		build = buildMssqlForeignKeyNameIdent
+	default:
+		return Ident{}
+	}
+	taken := func(name Ident) bool {
+		if g.findForeignKeyByName(desiredTable.foreignKeys, name) != nil ||
+			slices.ContainsFunc(generated, func(other Ident) bool { return g.identsEqual(other, name) }) {
+			return true
+		}
+		current := g.findForeignKeyByName(currentTable.foreignKeys, name)
+		return current != nil && g.findMatchingDesiredForeignKey(desiredTable.foreignKeys, *current) != nil
+	}
+	columnName := foreignKey.indexColumns[0].Name
+	name := build(desiredTable.name.Name.Name, columnName)
+	for i := 2; taken(name); i++ {
+		name = build(desiredTable.name.Name.Name, fmt.Sprintf("%s_%d", columnName, i))
+	}
+	return name
+}
+
 // findMatchingDesiredForeignKey finds an unnamed desired foreign key that the current FK (with an
 // auto-generated name) stands for, to decide whether the current FK should be kept or dropped.
 func (g *Generator) findMatchingDesiredForeignKey(desiredForeignKeys []ForeignKey, current ForeignKey) *ForeignKey {
@@ -8397,8 +8421,8 @@ func FilterTables(ddls []DDL, config database.GeneratorConfig) []DDL {
 		case *AddPrimaryKey:
 			tables = append(tables, stmt.tableName.RawString())
 		case *AddForeignKey:
+			// Regardless of the referenced table, like a foreign key in CREATE TABLE
 			tables = append(tables, stmt.tableName.RawString())
-			tables = append(tables, stmt.foreignKey.referenceTableName.RawString())
 		case *AddIndex:
 			tables = append(tables, stmt.tableName.RawString())
 		}
