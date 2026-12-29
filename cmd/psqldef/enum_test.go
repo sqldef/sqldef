@@ -351,6 +351,31 @@ func TestPsqldefEnumRecreationBetweenFiles(t *testing.T) {
 	assert.Equal(t, want, got)
 }
 
+func TestPsqldefEnumRecreationNextToIndexOfPartition(t *testing.T) {
+	const tables = "CREATE TABLE p (id bigint NOT NULL, m mood NOT NULL, CONSTRAINT u UNIQUE (id, m)) PARTITION BY RANGE (id); CREATE TABLE p_1 PARTITION OF p FOR VALUES FROM (0) TO (10);"
+	for name, setup := range map[string]string{
+		"LikeParent":        "",
+		"Name":              "ALTER INDEX p_1_id_m_key RENAME TO custom;",
+		"Options":           "ALTER INDEX p_1_id_m_key SET (fillfactor = 50);",
+		"Cluster":           "ALTER TABLE p_1 CLUSTER ON p_1_id_m_key;",
+		"ReplicaIdentity":   "ALTER TABLE p_1 REPLICA IDENTITY USING INDEX p_1_id_m_key;",
+		"IndexComment":      "COMMENT ON INDEX p_1_id_m_key IS 'x';",
+		"ConstraintComment": "COMMENT ON CONSTRAINT p_1_id_m_key ON p_1 IS 'x';",
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetTestDatabase()
+			mustPgExec(testDatabaseName, "CREATE TYPE mood AS ENUM ('sad', 'ok');"+tables+setup)
+			out, warnings := applyEnumSchema(t, "CREATE TYPE mood AS ENUM ('ok');"+tables, database.GeneratorConfig{})
+			if setup == "" {
+				assert.NotContains(t, out, "Skipped")
+			} else {
+				assert.Contains(t, out, "-- Skipped: CREATE TYPE")
+				assert.Contains(t, warnings, "that the index of the parent table does not give it")
+			}
+		})
+	}
+}
+
 func TestPsqldefEnumRecreationNextToOtherFailure(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, "CREATE TYPE kind AS ENUM ('a', 'b'); CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE TABLE t (k kind, m mood, n int); INSERT INTO t VALUES ('b', 'ok', NULL);")

@@ -92,6 +92,26 @@ WITH RECURSIVE enum AS (
 	WHERE part.kind = 'index'
 	UNION
 	SELECT i.inhrelid, idx.root FROM idx JOIN pg_inherits i ON i.inhparent = idx.indexrelid
+), rebuilt AS (
+	-- The indexes that PostgreSQL creates again with the column
+	SELECT i.indexrelid
+	FROM col JOIN pg_index i ON i.indrelid = col.relid
+	WHERE col.changes AND (col.attnum = ANY (i.indkey) OR EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = i.indexrelid
+		AND d.refclassid = 'pg_class'::regclass AND d.refobjid = col.relid AND d.refobjsubid = col.attnum))
+	UNION
+	SELECT indexrelid FROM idx
+), clone AS (
+	-- Those of a partition, which only take after the index of the parent, and the names that PostgreSQL gives them
+	SELECT c.oid, c.relname, c.reloptions, c.reltablespace, i.indisclustered, i.indisreplident, con.oid AS conoid,
+		parent.reloptions AS parentoptions, parent.reltablespace AS parenttablespace,
+		partition.relname || CASE WHEN i.indisprimary THEN '_pkey' ELSE
+			(SELECT string_agg('_' || a.attname, '' ORDER BY a.attnum) FROM pg_attribute a WHERE a.attrelid = c.oid)
+			|| CASE con.contype WHEN 'u' THEN '_key' WHEN 'x' THEN '_excl' ELSE '_idx' END
+		END AS defaultname
+	FROM rebuilt JOIN pg_index i ON i.indexrelid = rebuilt.indexrelid JOIN pg_class c ON c.oid = i.indexrelid
+	JOIN pg_class partition ON partition.oid = i.indrelid
+	JOIN pg_inherits h ON h.inhrelid = c.oid JOIN pg_class parent ON parent.oid = h.inhparent
+	LEFT JOIN pg_constraint con ON con.conindid = c.oid AND con.conrelid = i.indrelid AND con.contype IN ('p', 'u', 'x')
 ), def AS (
 	SELECT col.*, d.oid, pg_get_expr(d.adbin, d.adrelid) AS expr
 	FROM col JOIN pg_attribute a ON a.attrelid = col.relid AND a.attnum = col.attnum AND a.attgenerated = ''
@@ -162,16 +182,21 @@ SELECT reason FROM (
 	FROM con JOIN pg_constraint c ON c.oid = con.oid
 	WHERE NOT c.conislocal AND obj_description(c.oid, 'pg_constraint') IS NOT NULL
 	UNION ALL
-	SELECT 8, pg_describe_object('pg_class'::regclass, c.oid, 0) || ' has a tablespace, CLUSTER, a statistics target, operator class parameters, an extension to depend on, or in a partition options or a comment of its own, which sqldef does not restore.'
-	FROM idx JOIN pg_class c ON c.oid = idx.indexrelid JOIN pg_index i ON i.indexrelid = c.oid JOIN pg_class root ON root.oid = idx.root
+	SELECT 8, pg_describe_object('pg_class'::regclass, c.oid, 0) || ' has a tablespace, CLUSTER, a statistics target, operator class parameters or an extension to depend on, which sqldef does not restore.'
+	FROM idx JOIN pg_class c ON c.oid = idx.indexrelid JOIN pg_index i ON i.indexrelid = c.oid
 	WHERE c.reltablespace <> 0 OR i.indisclustered
 		OR EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND (a.attstattarget >= 0 OR a.attoptions IS NOT NULL))
 		OR EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'x')
-		OR c.oid <> root.oid AND (c.reloptions IS DISTINCT FROM root.reloptions OR obj_description(c.oid, 'pg_class') IS NOT NULL)
+	UNION ALL
+	SELECT 8, pg_describe_object('pg_class'::regclass, oid, 0) || ' has a name, options, a tablespace, CLUSTER, REPLICA IDENTITY or a comment that the index of the parent table does not give it.'
+	FROM clone
+	WHERE reloptions IS DISTINCT FROM parentoptions OR reltablespace <> parenttablespace OR indisclustered OR indisreplident
+		OR obj_description(oid, 'pg_class') IS NOT NULL OR obj_description(conoid, 'pg_constraint') IS NOT NULL
+		-- PostgreSQL shortens a longer name, and adds a number to one that is taken
+		OR octet_length(defaultname) < 64 AND rtrim(relname, '0123456789') <> defaultname
 	UNION ALL
 	SELECT 9, pg_describe_object('pg_class'::regclass, i.indexrelid, 0) || ' has a statistics target or an extension to depend on, which PostgreSQL resets.'
-	FROM pg_depend d JOIN col ON col.changes AND d.refclassid = 'pg_class'::regclass AND d.refobjid = col.relid AND d.refobjsubid = col.attnum
-	JOIN pg_index i ON d.classid = 'pg_class'::regclass AND d.objid = i.indexrelid
+	FROM rebuilt i
 	WHERE EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = i.indexrelid AND a.attstattarget >= 0)
 		OR EXISTS (SELECT 1 FROM pg_depend x WHERE x.classid = 'pg_class'::regclass AND x.objid = i.indexrelid AND x.deptype = 'x')
 	UNION ALL
