@@ -168,22 +168,23 @@ func RunDDLs(generatorMode schema.GeneratorMode, db database.Database, sqlParser
 
 	const reason = "PostgreSQL rejected the migration that creates it again: "
 	kept := map[string]string{}
-	for _, name := range recreatedEnums {
-		kept[name] = "PostgreSQL rejected the migration that creates several types again. Each of them is tried alone."
+	untried := "PostgreSQL rejected the migration that creates several types again. Each of them is tried alone."
+	if options.Config.PostgresUpdatesBefore {
+		untried = "PostgreSQL rejected the migration that creates several types again. Run again to go on with the others."
 	}
-	beforeApply := options.BeforeApply
+	for _, name := range recreatedEnums {
+		kept[name] = untried
+	}
 	// Whether a failure rules out no more than what the run creates again, and the failure
 	runKeeping := func(kept map[string]string) (bool, error) {
 		ddls, _, err := schema.GenerateIdempotentDDLsKeepingEnumTypes(generatorMode, sqlParser, options.DesiredDDLs, currentDDLs, options.Config, db.GetDefaultSchema(), kept)
 		if err != nil || len(ddls) == 0 {
 			return false, err
 		}
-		if err := database.RunDDLs(db, ddls, beforeApply, ddlSuffix, logger); err != nil {
+		if err := database.RunDDLs(db, ddls, options.BeforeApply, ddlSuffix, logger); err != nil {
 			partial := slices.ContainsFunc(ddls, func(ddl string) bool { return !database.TransactionSupported(ddl) })
 			return !partial && database.IsRejection(err), err
 		}
-		// The other statements, such as an UPDATE, are committed now
-		beforeApply = strings.Join(options.Config.PostgresSettings, "\n; ") // one may end with a -- comment
 		currentDDLs, err = db.ExportDDLs()
 		return false, err
 	}
@@ -195,7 +196,7 @@ func RunDDLs(generatorMode schema.GeneratorMode, db database.Database, sqlParser
 			delete(others, name)
 			if rejected, err := runKeeping(others); rejected {
 				kept[name] = reason + err.Error()
-			} else if err != nil {
+			} else if err != nil || options.Config.PostgresUpdatesBefore { // which a run commits once
 				return err
 			}
 		}

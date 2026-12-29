@@ -40,7 +40,7 @@ func (d *PostgresDatabase) prepareTypeRecreation(recreation database.PostgresTyp
 			return access, obstacle, err
 		}
 	}
-	if access, err = typeAccess(tx, recreation.Type); err != nil {
+	if access, err = typeAccess(tx, recreation.Type, d.generatorConfig.PostgresUpdatesBefore); err != nil {
 		return access, "", err
 	}
 	// Tables and other relations have a type of their name, too
@@ -242,8 +242,9 @@ func removedValueObstacle(tx *sql.Tx, recreation database.PostgresTypeRecreation
 }
 
 // typeAccess compares the owner and the privileges of a type with those that a type gets when the
-// connecting role creates it, which ALTER DEFAULT PRIVILEGES can change
-func typeAccess(tx *sql.Tx, name database.QualifiedName) (database.PostgresTypeAccess, error) {
+// connecting role creates it, which ALTER DEFAULT PRIVILEGES can change. With byAnyRole, another role
+// may create it, as statements of --before-apply such as set_config can change the role.
+func typeAccess(tx *sql.Tx, name database.QualifiedName, byAnyRole bool) (database.PostgresTypeAccess, error) {
 	var access database.PostgresTypeAccess
 	rows, err := tx.Query(`
 WITH enum AS (
@@ -256,27 +257,35 @@ WITH enum AS (
 	FROM enum, aclexplode(coalesce(typacl, acldefault('T', typowner))) a
 	WHERE a.grantee <> typowner
 	GROUP BY a.grantee
+), creators AS (
+	SELECT creator AS role FROM enum
+	UNION
+	-- The other roles without default privileges all give the same ones
+	SELECT oid FROM pg_roles WHERE $3 AND (oid IN (SELECT defaclrole FROM pg_default_acl WHERE defaclobjtype = 'T')
+		OR oid = (SELECT min(oid::bigint) FROM pg_roles WHERE oid NOT IN (SELECT defaclrole FROM pg_default_acl WHERE defaclobjtype = 'T')))
 ), new AS (
-	SELECT a.grantee, bool_or(a.is_grantable) AS grantable
+	SELECT creators.role AS creator, a.grantee, bool_or(a.is_grantable) AS grantable
 	FROM enum
+	CROSS JOIN creators
 	CROSS JOIN LATERAL (
-		SELECT coalesce((SELECT defaclacl FROM pg_default_acl WHERE defaclrole = creator AND defaclnamespace = 0 AND defaclobjtype = 'T'),
-			acldefault('T', creator)) AS acl
+		SELECT coalesce((SELECT defaclacl FROM pg_default_acl WHERE defaclrole = creators.role AND defaclnamespace = 0 AND defaclobjtype = 'T'),
+			acldefault('T', creators.role)) AS acl
 		UNION ALL
-		SELECT defaclacl FROM pg_default_acl WHERE defaclrole = creator AND defaclnamespace = typnamespace AND defaclobjtype = 'T'
+		SELECT defaclacl FROM pg_default_acl WHERE defaclrole = creators.role AND defaclnamespace = typnamespace AND defaclobjtype = 'T'
 	) acls
 	CROSS JOIN LATERAL aclexplode(acls.acl) a
-	WHERE a.grantee NOT IN (typowner, creator)
-	GROUP BY a.grantee
+	WHERE a.grantee NOT IN (typowner, creators.role)
+	GROUP BY creators.role, a.grantee
 ), change AS (
-	SELECT 'owner' AS kind, typowner AS role, false AS grantable FROM enum WHERE typowner <> creator
-	UNION ALL
+	SELECT 'owner' AS kind, typowner AS role, false AS grantable FROM enum WHERE typowner <> creator OR $3
+	UNION
 	SELECT 'revoke', grantee, false FROM new WHERE (grantee, grantable) NOT IN (SELECT grantee, grantable FROM old)
-	UNION ALL
-	SELECT 'grant', grantee, grantable FROM old WHERE (grantee, grantable) NOT IN (SELECT grantee, grantable FROM new)
+	UNION
+	SELECT 'grant', grantee, grantable FROM old CROSS JOIN creators
+	WHERE (grantee, grantable) NOT IN (SELECT grantee, grantable FROM new WHERE creator = creators.role)
 )
 SELECT kind, CASE WHEN role = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(role) END AS role, grantable
-FROM change ORDER BY kind, role`, name.Schema.Name, name.Name.Name)
+FROM change ORDER BY kind, role`, name.Schema.Name, name.Name.Name, byAnyRole)
 	if err != nil {
 		return access, err
 	}

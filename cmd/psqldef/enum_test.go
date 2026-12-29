@@ -274,8 +274,7 @@ func TestPsqldefEnumRecreationRunsBeforeApplyOnce(t *testing.T) {
 	mustPgExec(testDatabaseName, "CREATE TYPE kind AS ENUM ('a', 'b'); CREATE TYPE mood AS ENUM ('sad', 'ok');"+tables+"INSERT INTO c VALUES (0);")
 
 	tu.WriteFile("schema.sql", "CREATE TYPE kind AS ENUM ('b'); CREATE TYPE mood AS ENUM ('ok');"+tables)
-	out := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--enable-drop", "--before-apply", "SET search_path = public -- c\n; SET lock_timeout = '9s'; UPDATE c SET n = n + 1")...)
-	assert.Contains(t, out, "BEGIN;\nSET search_path = public -- c\n; SET lock_timeout = '9s'\n")
+	tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--enable-drop", "--before-apply", "UPDATE c SET n = n + 1")...)
 	count, err := pgQuery(testDatabaseName, "SELECT n FROM c")
 	require.NoError(t, err)
 	assert.Equal(t, "1", strings.TrimSpace(count))
@@ -294,11 +293,11 @@ func TestPsqldefEnumRecreationOfTypesInOneCheck(t *testing.T) {
 	assert.Equal(t, nothingModified, out)
 }
 
-func TestPsqldefEnumRecreationKeepsAccessAndStatistics(t *testing.T) {
-	const access = `SELECT pg_get_userbyid(typowner), (SELECT string_agg(coalesce(r.rolname, 'PUBLIC') || a.is_grantable, ',' ORDER BY r.rolname)
-		FROM aclexplode(coalesce(typacl, acldefault('T', typowner))) a LEFT JOIN pg_roles r ON r.oid = a.grantee WHERE a.grantee <> typowner)
-		FROM pg_type WHERE typname = 'mood'`
+const enumTestAccess = `SELECT pg_get_userbyid(typowner), (SELECT string_agg(coalesce(r.rolname, 'PUBLIC') || a.is_grantable, ',' ORDER BY r.rolname)
+	FROM aclexplode(coalesce(typacl, acldefault('T', typowner))) a LEFT JOIN pg_roles r ON r.oid = a.grantee WHERE a.grantee <> typowner)
+	FROM pg_type WHERE typname = 'mood'`
 
+func TestPsqldefEnumRecreationKeepsAccessAndStatistics(t *testing.T) {
 	for name, setup := range map[string]string{
 		"Default":           "",
 		"Owner":             `ALTER TYPE mood OWNER TO "user-with-dash";`,
@@ -312,12 +311,12 @@ func TestPsqldefEnumRecreationKeepsAccessAndStatistics(t *testing.T) {
 				mustPgExec(testDatabaseName, fmt.Sprintf(`DO $$ BEGIN CREATE ROLE %q; EXCEPTION WHEN duplicate_object THEN NULL; END $$; GRANT CREATE ON SCHEMA public TO %q;`, role, role))
 			}
 			mustPgExec(testDatabaseName, enumTestSchema+setup+"INSERT INTO people SELECT 1, 'ok' FROM generate_series(1, 100);")
-			before, err := pgQuery(testDatabaseName, access)
+			before, err := pgQuery(testDatabaseName, enumTestAccess)
 			assert.NoError(t, err)
 
 			applied, _ := applyEnumSchema(t, enumTestDesired, database.GeneratorConfig{LegacyIgnoreQuotes: true})
 			assert.NotContains(t, applied, "Skipped")
-			after, err := pgQuery(testDatabaseName, access)
+			after, err := pgQuery(testDatabaseName, enumTestAccess)
 			assert.NoError(t, err)
 			assert.Equal(t, before, after)
 			statistics, err := pgQuery(testDatabaseName, "SELECT count(*) FROM pg_stats WHERE tablename = 'people' AND attname = 'mood'")
@@ -325,6 +324,26 @@ func TestPsqldefEnumRecreationKeepsAccessAndStatistics(t *testing.T) {
 			assert.Equal(t, "1", strings.TrimSpace(statistics))
 		})
 	}
+}
+
+func TestPsqldefEnumRecreationKeepsAccessWithUnknownRole(t *testing.T) {
+	resetTestDatabase()
+	const role = "enum_owner"
+	mustPgExec(testDatabaseName, "DROP ROLE IF EXISTS "+role+"; CREATE ROLE "+role+"; GRANT ALL ON SCHEMA public TO "+role)
+	t.Cleanup(func() {
+		mustPgExec(testDatabaseName, "DROP OWNED BY "+role+"; DROP ROLE "+role)
+	})
+	mustPgExec(testDatabaseName, "SET ROLE "+role+";"+enumTestSchema+"ALTER DEFAULT PRIVILEGES REVOKE USAGE ON TYPES FROM PUBLIC; ALTER DEFAULT PRIVILEGES GRANT USAGE ON TYPES TO pg_monitor;")
+	before, err := pgQuery(testDatabaseName, enumTestAccess)
+	require.NoError(t, err)
+
+	tu.WriteFile("schema.sql", enumTestDesired)
+	out := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--enable-drop", "--before-apply", "SELECT set_config('role', '"+role+"', false)")...)
+	assert.Contains(t, out, "REVOKE ALL")
+	assert.NotContains(t, out, "Skipped")
+	after, err := pgQuery(testDatabaseName, enumTestAccess)
+	require.NoError(t, err)
+	assert.Equal(t, before, after)
 }
 
 func TestPsqldefEnumRecreationAfterUpdatingRows(t *testing.T) {
@@ -367,7 +386,7 @@ func TestPsqldefEnumRecreationByOtherRole(t *testing.T) {
 			}
 			mustPgExec(testDatabaseName, "GRANT ALL ON SCHEMA public TO psqldef_user, app_user; GRANT app_user TO psqldef_user;"+enumTestSchema+test.setup)
 			defer mustPgExec(testDatabaseName, "REVOKE app_user FROM psqldef_user")
-			before, err := pgQuery(testDatabaseName, access)
+			before, err := pgQuery(testDatabaseName, enumTestAccess)
 			assert.NoError(t, err)
 
 			tu.WriteFile("schema.sql", strings.Replace(enumTestDesired, " note text,", "", 1))
@@ -380,7 +399,7 @@ func TestPsqldefEnumRecreationByOtherRole(t *testing.T) {
 				return
 			}
 			assert.NotContains(t, out, "Skipped")
-			after, err := pgQuery(testDatabaseName, access)
+			after, err := pgQuery(testDatabaseName, enumTestAccess)
 			assert.NoError(t, err)
 			assert.Equal(t, before, after)
 		})
