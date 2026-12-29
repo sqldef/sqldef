@@ -137,6 +137,9 @@ type PostgresGeneratedColumnLimits struct {
 	// PartitionDependents is set where a partition has an index, a constraint or a setting for the
 	// column, which would be lost with it
 	PartitionDependents bool
+	// PartitionIndexes is set where the partitions have indexes attached to an index of the table that
+	// reads the column, which come back with it unless it is created ON ONLY the table
+	PartitionIndexes bool
 }
 
 // PostgresColumnDependent is a statement that brings back what is dropped with a column

@@ -258,7 +258,11 @@ func (g *Generator) releasePostgresGeneratedColumns(desiredDDLs []DDL) ([]statem
 		if g.legacyIgnoreQuotes {
 			g.resolveColumnNames(current, &create.table)
 		}
-		tableDDLs, err := g.releaseGeneratedColumnsOf(current, &create.table)
+		createsIndexOnOnly := slices.ContainsFunc(desiredDDLs, func(ddl DDL) bool {
+			index, ok := ddl.(*CreateIndex)
+			return ok && g.qualifiedNamesEqual(index.tableName, create.table.name) && isIndexOnOnly(index.statement)
+		})
+		tableDDLs, err := g.releaseGeneratedColumnsOf(current, &create.table, createsIndexOnOnly)
 		if err != nil {
 			return nil, err
 		}
@@ -270,40 +274,63 @@ func (g *Generator) releasePostgresGeneratedColumns(desiredDDLs []DDL) ([]statem
 // resolveColumnNames gives the columns in the generation expressions of the desired table the case they
 // have in the database, as the schema may have them in another one where quotes are ignored
 func (g *Generator) resolveColumnNames(current, desired *Table) {
+	// actualName returns the name of a column that PostgreSQL would not find, or an empty string
+	actualName := func(name Ident) string {
+		read := g.findColumnByName(desired.columns, name)
+		if read == nil {
+			return ""
+		}
+		actual := read.name.Name
+		if was := g.findColumnByName(current.columns, read.name); was != nil {
+			actual = was.name.Name
+		}
+		if name.Quoted && name.Name == actual || !name.Quoted && parser.FoldASCII(name.Name) == actual {
+			return ""
+		}
+		return actual
+	}
 	for _, column := range getSortedColumns(desired.columns) {
 		if column.generated == nil {
 			continue
 		}
-		changed := false
 		var resolve func(expr parser.Expr) parser.Expr
 		resolve = func(expr parser.Expr) parser.Expr {
 			name, ok := expr.(*parser.ColName)
 			if !ok {
 				return mapChildExprs(expr, resolve)
 			}
-			read := g.findColumnByName(desired.columns, name.Name)
-			if read == nil {
+			actual := actualName(name.Name)
+			if actual == "" {
 				return expr
 			}
-			actual := read.name.Name
-			if was := g.findColumnByName(current.columns, read.name); was != nil {
-				actual = was.name.Name
-			}
-			if name.Name.Quoted && name.Name.Name == actual || !name.Name.Quoted && parser.FoldASCII(name.Name.Name) == actual {
-				return expr
-			}
-			changed = true
 			return &parser.ColName{Name: parser.NewIdent(actual, true)}
 		}
-		if expr := resolve(column.generated.exprAST); changed {
-			resolved := *column.generated
-			resolved.exprAST, resolved.source = expr, ""
-			column.generated = &resolved
+		resolved := *column.generated
+		resolved.exprAST = resolve(resolved.exprAST)
+		resolved.source = parser.ReplaceIdentifiers(resolved.source, parser.ParserModePostgres, func(name Ident) string {
+			if actual := actualName(name); actual != "" {
+				return parser.QuotePostgresIdent(actual)
+			}
+			return ""
+		})
+		column.generated = &resolved
+	}
+}
+
+// isIndexOnOnly reports whether a statement creates an index ON ONLY a partitioned table
+func isIndexOnOnly(statement string) bool {
+	tokenizer := parser.NewTokenizer(statement, parser.ParserModePostgres)
+	for {
+		switch token, _ := tokenizer.Scan(); token {
+		case parser.ONLY:
+			return true
+		case 0, '(':
+			return false
 		}
 	}
 }
 
-func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table) ([]statement, error) {
+func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table, createsIndexOnOnly bool) ([]statement, error) {
 	type release struct {
 		change generatedColumnChange
 		// desired is nil for a column to be removed
@@ -338,7 +365,7 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table) ([]statem
 					reason = "a partition has an expression of its own for it"
 				} else if change == generatedColumnRecreate && (limits.OtherReaders || slices.ContainsFunc(limits.Readers, func(reader QualifiedName) bool { return !g.managesRelation(reader) })) {
 					reason = "something that psqldef doesn't create again reads it"
-				} else if change == generatedColumnRecreate && limits.PartitionDependents {
+				} else if change == generatedColumnRecreate && (limits.PartitionDependents || limits.PartitionIndexes && createsIndexOnOnly) {
 					reason = "a partition has an index, a constraint or a setting for it that would be lost"
 				} else if change == generatedColumnRecreate && currentColumn.name.Name != desiredColumn.name.Name && g.identsEqual(currentColumn.name, desiredColumn.name) {
 					reason = "the schema has its name in another case, which would rename it"
@@ -373,6 +400,17 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table) ([]statem
 			}
 		}
 	}
+	releases = without(releases, func(r release) bool {
+		// A generated column that is left as it is keeps the column it reads
+		return r.change == generatedColumnRecreate && r.desired != nil && r.current.generated == nil && slices.ContainsFunc(getSortedColumns(current.columns), func(column *Column) bool {
+			return column.generated != nil && desiredCurrents[column] && g.exprReadsColumn(column.generated.exprAST, r.current.name) &&
+				!slices.ContainsFunc(releases, func(other release) bool { return other.current == column })
+		})
+	}, func(r release) {
+		slog.Warn("psqldef leaves a column as it is, as a generated column that it leaves reads it",
+			"table", current.name.RawString(), "column", r.current.name.Name)
+		g.heldBackColumns[r.desired] = r.current
+	})
 	// A regular column to be recreated goes after the generated ones, which may read it
 	slices.SortStableFunc(releases, func(a, b release) int {
 		return cmp.Compare(generatedRank(b.current), generatedRank(a.current))
@@ -445,6 +483,15 @@ func (g *Generator) releaseUnreadDependents(currentTable, desiredTable *Table, c
 	for _, add := range g.foreignKeysToSkippedTables {
 		if !g.releasedForeignKeys[add] && g.qualifiedNamesEqual(add.tableName, desiredTable.name) && slices.ContainsFunc(add.foreignKey.indexColumns, func(name Ident) bool { return g.identsEqual(name, desired.name) }) {
 			g.releasedForeignKeys[add] = true
+			if slices.ContainsFunc(desiredTable.foreignKeys, func(foreignKey ForeignKey) bool {
+				if foreignKey.constraintName.IsEmpty() {
+					return g.foreignKeysMatchByColumns(foreignKey, add.foreignKey)
+				}
+				return g.identsEqual(foreignKey.constraintName, add.foreignKey.constraintName)
+			}) {
+				// It comes back as the schema has it
+				continue
+			}
 			g.releasedLateDependents = append(g.releasedLateDependents, g.alterTable(add.tableName, addForeignKeyAction{foreignKey: add.foreignKey}))
 		}
 	}
@@ -514,7 +561,32 @@ func (g *Generator) appendGeneratedColumnExpression(ddls []statement, currentTab
 		// The schema may have the name in another case
 		column = current.name
 	}
-	return append(ddls, g.alterTable(desiredTable.name, setExpressionAction{column: column, generated: desired.generated}))
+	set := g.alterTable(desiredTable.name, setExpressionAction{column: column, generated: desired.generated})
+	// PostgreSQL checks the constraints after each statement, which may read several of the columns
+	i := slices.IndexFunc(ddls, func(ddl statement) bool {
+		alter, ok := ddl.(*alterTableStatement)
+		return ok && len(alter.actions) > 0 && isAction[setExpressionAction](alter.actions[0])
+	})
+	if i < 0 {
+		return append(ddls, set)
+	}
+	set.actions = append(slices.Clone(ddls[i].(*alterTableStatement).actions), set.actions...)
+	merged := slices.Clone(ddls[:i])
+	var after []statement
+	for _, ddl := range ddls[i+1:] {
+		if alter, ok := ddl.(*alterTableStatement); ok && isAction[alterColumnNotNullAction](alter.actions[0]) && alter.actions[0].(alterColumnNotNullAction).notNull {
+			// Only the new expression may give no nulls
+			after = append(after, ddl)
+		} else {
+			merged = append(merged, ddl)
+		}
+	}
+	return append(append(merged, set), after...)
+}
+
+func isAction[T alterTableAction](action alterTableAction) bool {
+	_, ok := action.(T)
+	return ok
 }
 
 // generatedColumnExpr returns the expression of a generated column for DDL

@@ -1847,7 +1847,7 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 	// Examine each foreign key
 	currentForeignKeys := slices.Clone(currentTable.foreignKeys)
 	for _, add := range g.foreignKeysToSkippedTables {
-		if g.qualifiedNamesEqual(add.tableName, desired.table.name) {
+		if g.qualifiedNamesEqual(add.tableName, desired.table.name) && !g.releasedForeignKeys[add] {
 			currentForeignKeys = append(currentForeignKeys, add.foreignKey)
 		}
 	}

@@ -701,6 +701,34 @@ func (tkn *Tokenizer) recordGenerationSource(typ int) {
 	tkn.lastTokens = [3]int{tkn.lastTokens[1], tkn.lastTokens[2], typ}
 }
 
+// ReplaceIdentifiers replaces the identifiers of an expression, but for the names of functions and types,
+// and leaves the rest of it as written. replace returns an empty string to keep one.
+func ReplaceIdentifiers(expr string, mode ParserMode, replace func(Ident) string) string {
+	tkn := NewTokenizer(expr, mode)
+	var replaced strings.Builder
+	copied, previous := 0, 0
+	for {
+		typ, name := tkn.scanSkippingComments()
+		if typ == 0 || typ == LEX_ERROR {
+			replaced.WriteString(expr[copied:])
+			return replaced.String()
+		}
+		if typ == ID && previous != TYPECAST && tkn.peekTokens(1)[0].id != '(' {
+			end := tkn.offset()
+			if text := replace(NewIdent(name, tkn.lastIdentifierQuoted)); text != "" {
+				start := end - len(name)
+				if tkn.lastIdentifierQuoted {
+					start -= 2 + strings.Count(name, `"`)
+				}
+				replaced.WriteString(expr[copied:start])
+				replaced.WriteString(text)
+				copied = end
+			}
+		}
+		previous = typ
+	}
+}
+
 func (tkn *Tokenizer) takeGenerationSource() string {
 	if len(tkn.generationSources) == 0 {
 		return ""
@@ -897,6 +925,9 @@ func (tkn *Tokenizer) Scan() (int, string) {
 				return int(ch), ""
 			}
 		case '#':
+			if tkn.mode == ParserModePostgres {
+				return tkn.scanCustomOp('#')
+			}
 			return tkn.scanCommentType1("#")
 		case '-':
 			switch tkn.lastChar {

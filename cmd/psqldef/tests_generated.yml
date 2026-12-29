@@ -850,13 +850,11 @@ SetGeneratedExpressionWithChangedConstraints:
     ALTER TABLE public.items DROP CONSTRAINT items_rank_key;
     ALTER TABLE public.items DROP CONSTRAINT items_rank_price_key;
     ALTER TABLE public.items DROP CONSTRAINT items_rank_fkey;
-    ALTER TABLE public.items ALTER COLUMN total SET EXPRESSION AS (price + 1);
-    ALTER TABLE public.items ALTER COLUMN rank SET EXPRESSION AS (price / 10);
+    ALTER TABLE public.items ALTER COLUMN total SET EXPRESSION AS (price + 1), ALTER COLUMN rank SET EXPRESSION AS (price / 10);
     ALTER TABLE public.items ADD CONSTRAINT items_rank_price_key UNIQUE (price, rank);
   down: |
     ALTER TABLE public.items DROP CONSTRAINT items_rank_price_key;
-    ALTER TABLE public.items ALTER COLUMN total SET EXPRESSION AS (price);
-    ALTER TABLE public.items ALTER COLUMN rank SET EXPRESSION AS (price);
+    ALTER TABLE public.items ALTER COLUMN total SET EXPRESSION AS (price), ALTER COLUMN rank SET EXPRESSION AS (price);
     ALTER TABLE public.items ADD CONSTRAINT items_rank_key UNIQUE (rank);
     ALTER TABLE public.items ADD CONSTRAINT items_rank_price_key UNIQUE (rank, price);
     ALTER TABLE public.items ADD CONSTRAINT items_rank_fkey FOREIGN KEY (rank) REFERENCES public.refs (id);

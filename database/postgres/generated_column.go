@@ -211,12 +211,27 @@ func (d *PostgresDatabase) generatedColumnLimits(table QualifiedName, column str
 					WHERE d.refclassid = 'pg_class'::regclass AND d.refobjid = a.attrelid AND d.refobjsubid = a.attnum
 						AND d.classid NOT IN ('pg_attrdef'::regclass, 'pg_rewrite'::regclass)
 						-- PostgreSQL makes these again with those of the partitioned table
-						AND NOT COALESCE(con.contype = 'n' OR con.contype = 'c' AND NOT con.conislocal AND obj_description(con.oid, 'pg_constraint') IS NULL, false)
+						AND NOT COALESCE(con.contype = 'n' OR obj_description(con.oid, 'pg_constraint') IS NULL AND (
+							con.contype = 'c' AND NOT con.conislocal OR con.conparentid <> 0 AND con.conrelid = c.oid
+						), false)
+						AND NOT (d.classid = 'pg_class'::regclass AND EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = d.objid))
+				)
+				OR EXISTS (
+					SELECT 1
+					FROM pg_index i
+					WHERE i.indrelid = c.oid AND a.attnum = ANY (i.indkey) AND (i.indisreplident OR i.indisclustered OR obj_description(i.indexrelid, 'pg_class') IS NOT NULL)
 				)
 				OR EXISTS (SELECT 1 FROM pg_trigger t WHERE t.tgrelid = c.oid AND t.tgenabled <> 'O')
 			)
+		), EXISTS (
+			SELECT 1
+			FROM columns c
+			JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = $2 AND NOT a.attisdropped
+			JOIN pg_depend d ON d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass AND d.refobjid = a.attrelid AND d.refobjsubid = a.attnum
+			JOIN pg_inherits i ON i.inhrelid = d.objid
+			WHERE c.oid <> $1::regclass
 		)
-	`, name, column).Scan(&limits.OtherReaders, &limits.PartitionDependents)
+	`, name, column).Scan(&limits.OtherReaders, &limits.PartitionDependents, &limits.PartitionIndexes)
 }
 
 func (d *PostgresDatabase) queryNames(query string, args ...any) ([]QualifiedName, error) {

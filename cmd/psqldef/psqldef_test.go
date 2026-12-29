@@ -3279,7 +3279,7 @@ func TestPsqldefRecreateGeneratedColumnWithReferencesToSkippedTable(t *testing.T
 	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true, SkipTables: []string{`public\.items`}}
 	assert.Equal(t, wrapWithTransaction(`ALTER TABLE "public"."refs" DROP COLUMN "id";
 ALTER TABLE "public"."refs" ADD COLUMN "id" bigint GENERATED ALWAYS AS (item * 2) STORED;
-ALTER TABLE "public"."refs" ADD CONSTRAINT "refs_id" FOREIGN KEY ("id") REFERENCES "public"."items" ("id") ON DELETE NO ACTION ON UPDATE NO ACTION;
+ALTER TABLE "public"."refs" ADD CONSTRAINT "refs_id" FOREIGN KEY ("id") REFERENCES "public"."items" ("id");
 `), assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "bigint GENERATED ALWAYS AS (item * 2)"), config))
 }
 
@@ -3305,6 +3305,83 @@ func TestPsqldefSetExpressionAndDropUniqueWithoutEnableDrop(t *testing.T) {
 	mustPgExec(testDatabaseName, "CREATE TABLE items (a integer, g integer GENERATED ALWAYS AS (a) STORED, CONSTRAINT items_g UNIQUE (g));\nINSERT INTO items VALUES (1), (2);\n")
 	assertApplyOutput(t, "CREATE TABLE items (a integer, g integer GENERATED ALWAYS AS (a * 0) STORED);\n", wrapWithTransaction(`ALTER TABLE "public"."items" DROP CONSTRAINT "items_g";
 ALTER TABLE "public"."items" ALTER COLUMN "g" SET EXPRESSION AS (a * 0);
+`))
+}
+
+func TestPsqldefRecreateGeneratedColumnAndChangeReferencesToSkippedTable(t *testing.T) {
+	resetTestDatabase()
+	schema := "CREATE TABLE refs (item integer, id %s STORED, CONSTRAINT refs_id FOREIGN KEY (id) REFERENCES items (id)%s);\n"
+	mustPgExec(testDatabaseName, "CREATE TABLE items (id integer PRIMARY KEY);\n"+fmt.Sprintf(schema, "integer GENERATED ALWAYS AS (item * 2)", ""))
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true, SkipTables: []string{`public\.items`}}
+	assert.Equal(t, wrapWithTransaction(`ALTER TABLE "public"."refs" DROP COLUMN "id";
+ALTER TABLE "public"."refs" ADD COLUMN "id" bigint GENERATED ALWAYS AS (item * 2) STORED;
+ALTER TABLE "public"."refs" ADD CONSTRAINT "refs_id" FOREIGN KEY ("id") REFERENCES "public"."items" ("id") MATCH FULL;
+`), assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "bigint GENERATED ALWAYS AS (item * 2)", " MATCH FULL"), config))
+}
+
+func TestPsqldefLeavesColumnThatLeftGeneratedColumnReads(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, `CREATE TABLE items (id integer, price integer, total integer GENERATED ALWAYS AS (price * 2) STORED);
+CREATE RULE totals AS ON UPDATE TO items DO ALSO SELECT NEW.total;
+`)
+	assertApplyOutputWithEnableDrop(t, `CREATE TABLE items (
+  id integer,
+  price integer GENERATED ALWAYS AS (id) STORED,
+  total integer GENERATED ALWAYS AS (id * 2) STORED
+);
+`, nothingModified)
+}
+
+func TestPsqldefRecreateGeneratedColumnWithIndexesOfPartitionedTable(t *testing.T) {
+	if strings.HasPrefix(mustGetServerVersion(), "13.") {
+		t.Skip("PostgreSQL 13 has no generated columns in partitions")
+	}
+	schema := `CREATE TABLE items (
+  id integer,
+  price integer,
+  total %s STORED,
+  CONSTRAINT items_key UNIQUE (id, total)
+) PARTITION BY RANGE (id);
+CREATE TABLE items_1 PARTITION OF items FOR VALUES FROM (0) TO (10);
+`
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	// The generic parser cannot read ON ONLY
+	t.Setenv("PSQLDEF_PARSER", "")
+	// An index created ON ONLY the table would leave the partitions without theirs
+	for index, recreates := range map[string]bool{"": true, "CREATE INDEX items_total ON ONLY items (total);\n": false} {
+		resetTestDatabase()
+		mustPgExec(testDatabaseName, fmt.Sprintf(schema, "integer GENERATED ALWAYS AS (price)")+strings.Replace(index, "ONLY ", "", 1))
+		output := assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "bigint GENERATED ALWAYS AS (price + 1)")+index, config)
+		assert.Equal(t, recreates, strings.Contains(output, "DROP COLUMN"), index)
+	}
+}
+
+func TestPsqldefGeneratedColumnWithHashOperator(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, `CREATE TABLE items ("firstNum" integer, g integer GENERATED ALWAYS AS ("firstNum") STORED);`)
+	schema := `CREATE TABLE items (firstNum integer, g integer GENERATED ALWAYS AS (
+  firstNum # 3
+) STORED);
+`
+	assert.Contains(t, assertApplyOutputWithConfig(t, schema, database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}), `("firstNum" # 3)`)
+	assertApplyOutputWithEnableDrop(t, schema, nothingModified)
+}
+
+func TestPsqldefSetExpressionsReadByOneConstraint(t *testing.T) {
+	if version, _, _ := strings.Cut(mustGetServerVersion(), "."); version < "17" {
+		t.Skip("PostgreSQL has SET EXPRESSION since 17")
+	}
+	resetTestDatabase()
+	schema := `CREATE TABLE items (
+  price integer,
+  low integer GENERATED ALWAYS AS (price%s) STORED%s,
+  high integer GENERATED ALWAYS AS (price * 2%s) STORED,
+  CONSTRAINT items_check CHECK (low < high)
+);
+`
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "", "", "")+"INSERT INTO items VALUES (1), (2);\n")
+	assertApplyOutput(t, fmt.Sprintf(schema, " * 10", " NOT NULL", " * 10"), wrapWithTransaction(`ALTER TABLE "public"."items" ALTER COLUMN "low" SET EXPRESSION AS (price * 10), ALTER COLUMN "high" SET EXPRESSION AS (price * 2 * 10);
+ALTER TABLE "public"."items" ALTER COLUMN "low" SET NOT NULL;
 `))
 }
 
