@@ -687,10 +687,10 @@ RenameTableAndChangePrimaryKeyItReferences:
       FOREIGN KEY (ref_id) REFERENCES accounts (code)
     );
   up: |
-    ALTER TABLE `users` DROP FOREIGN KEY `users_ibfk_1`;
+    ALTER TABLE users RENAME TO people;
+    ALTER TABLE people DROP FOREIGN KEY `people_ibfk_1`;
     ALTER TABLE accounts DROP PRIMARY KEY;
     ALTER TABLE accounts ADD PRIMARY KEY (code);
-    ALTER TABLE users RENAME TO people;
     ALTER TABLE people ADD CONSTRAINT people_ref_id_fk FOREIGN KEY (ref_id) REFERENCES accounts (code);
   down: |
     ALTER TABLE `people` DROP FOREIGN KEY `people_ref_id_fk`;
@@ -843,3 +843,86 @@ RenameColumnOfUnnamedForeignKey:
     ALTER TABLE users ADD CONSTRAINT users_account_id_fk FOREIGN KEY (account_id) REFERENCES accounts (id);
     ALTER TABLE users DROP FOREIGN KEY `users_ibfk_1`;
     ALTER TABLE users DROP COLUMN `owner_id`;
+
+ChangeForeignKeyAddedWithoutColumns:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int
+    );
+    ALTER TABLE users ADD CONSTRAINT users_account FOREIGN KEY (account_id) REFERENCES accounts (id);
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int
+    );
+    ALTER TABLE users ADD CONSTRAINT users_account FOREIGN KEY (account_id) REFERENCES accounts ON DELETE CASCADE;
+  up: |
+    ALTER TABLE `users` DROP FOREIGN KEY `users_account`;
+    ALTER TABLE users ADD CONSTRAINT users_account FOREIGN KEY (account_id) REFERENCES accounts (id) ON DELETE CASCADE;
+  down: |
+    ALTER TABLE `users` DROP FOREIGN KEY `users_account`;
+    ALTER TABLE users ADD CONSTRAINT users_account FOREIGN KEY (account_id) REFERENCES accounts (id);
+
+AddUnnamedForeignKeyWithAlterTable:
+  legacy_ignore_quotes: false
+  flavor: "!tidb"
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int
+    );
+    ALTER TABLE users ADD FOREIGN KEY (account_id) REFERENCES accounts;
+  up: |
+    ALTER TABLE users ADD FOREIGN KEY (account_id) REFERENCES accounts (id);
+  down: |
+    ALTER TABLE users DROP FOREIGN KEY `users_ibfk_1`;
+    ALTER TABLE `users` DROP INDEX `account_id`;
+
+AddForeignKeyWithLongGeneratedName:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE customer_subscription_invoice_line_items (
+      originating_payment_method_identifier int
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE customer_subscription_invoice_line_items (
+      originating_payment_method_identifier int,
+      FOREIGN KEY (originating_payment_method_identifier) REFERENCES accounts (id)
+    );
+  up: |
+    ALTER TABLE customer_subscription_invoice_line_items ADD CONSTRAINT customer_subscription_invoice__originating_payment_method_ide_fk FOREIGN KEY (originating_payment_method_identifier) REFERENCES accounts (id);
+  down: |
+    ALTER TABLE customer_subscription_invoice_line_items DROP FOREIGN KEY `customer_subscription_invoice__originating_payment_method_ide_fk`;
+    ALTER TABLE `customer_subscription_invoice_line_items` DROP INDEX `customer_subscription_invoice__originating_payment_method_ide_fk`;
+
+InlineReferenceWithoutColumnsIgnoredByMyisam:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int REFERENCES accounts,
+      KEY account_id (account_id)
+    ) ENGINE=MyISAM;

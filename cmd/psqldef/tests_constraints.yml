@@ -3999,3 +3999,70 @@ RenameTableAndCreateAnotherUnderTheOldName:
     ALTER TABLE public.users DROP CONSTRAINT users_account_id_fkey;
   down: |
     DROP TABLE public.members;
+
+RenameTablesInChainKeepsForeignKeys:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int PRIMARY KEY
+    );
+    CREATE TABLE members (
+      id int PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int REFERENCES accounts,
+      member_id int REFERENCES members
+    );
+  desired: |
+    CREATE TABLE members ( -- @renamed from=accounts
+      id int PRIMARY KEY
+    );
+    CREATE TABLE owners ( -- @renamed from=members
+      id int PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int REFERENCES members,
+      member_id int REFERENCES owners
+    );
+  up: |
+    ALTER TABLE public.members RENAME TO owners;
+    ALTER TABLE public.accounts RENAME TO members;
+  down: |
+    CREATE TABLE accounts (
+      id int PRIMARY KEY
+    );
+    ALTER TABLE public.users ADD FOREIGN KEY (account_id) REFERENCES public.accounts (id);
+    ALTER TABLE public.users ADD FOREIGN KEY (member_id) REFERENCES public.members (id);
+    ALTER TABLE public.users DROP CONSTRAINT users_member_id_fkey;
+    DROP TABLE public.owners;
+    ALTER TABLE public.users DROP CONSTRAINT users_account_id_fkey;
+
+MovePrimaryKeyToReferencedUniqueColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY,
+      code int NOT NULL UNIQUE
+    );
+    CREATE TABLE users (
+      account_id int REFERENCES accounts
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL UNIQUE,
+      code int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int REFERENCES accounts
+    );
+  up: |
+    ALTER TABLE public.users DROP CONSTRAINT users_account_id_fkey;
+    ALTER TABLE public.accounts DROP CONSTRAINT accounts_pkey;
+    ALTER TABLE public.accounts ADD PRIMARY KEY (code);
+    ALTER TABLE public.accounts DROP CONSTRAINT accounts_code_key;
+    ALTER TABLE public.users ADD FOREIGN KEY (account_id) REFERENCES public.accounts (code);
+  down: |
+    ALTER TABLE public.users DROP CONSTRAINT users_account_id_fkey;
+    ALTER TABLE public.accounts DROP CONSTRAINT accounts_pkey;
+    ALTER TABLE public.accounts ADD PRIMARY KEY (id);
+    ALTER TABLE public.users ADD FOREIGN KEY (account_id) REFERENCES public.accounts (id);

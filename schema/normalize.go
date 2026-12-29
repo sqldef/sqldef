@@ -285,37 +285,46 @@ func buildMssqlCheckConstraintName(tableName, columnName string) Ident {
 	return NewIdentWithQuoteDetected(fmt.Sprintf("%s_%s_%s", truncatedTable, truncatedColumn, suffix))
 }
 
-// buildMysqlForeignKeyName builds a MySQL auto-generated foreign key constraint name
-// using the format {table}_{column}_fk (similar to PostgreSQL's {table}_{column}_fkey).
-// MySQL's actual auto-generated names are {table}_ibfk_{N} but since we can't predict N,
-// we use a column-based deterministic name instead.
-func buildMysqlForeignKeyName(tableName, columnName string) string {
-	return fmt.Sprintf("%s_%s_fk", tableName, columnName)
+// The longest constraint names that the servers accept. PostgreSQL cuts longer ones.
+const (
+	postgresNameMaxLen = 63
+	mysqlNameMaxLen    = 64
+	mssqlNameMaxLen    = 128
+)
+
+// buildMysqlForeignKeyName names a foreign key that is added without a name as {table}_{column}_fk (similar to
+// PostgreSQL's {table}_{column}_fkey). MySQL's own names are {table}_ibfk_{N}, whose N can't be predicted.
+func buildMysqlForeignKeyName(tableName, columnName, disambiguator string) Ident {
+	suffix := disambiguator + "_fk"
+	tableName, columnName = shortenNames(tableName, columnName, mysqlNameMaxLen-len("_")-len(suffix))
+	return NewIdentWithQuoteDetected(tableName + "_" + columnName + suffix)
 }
 
-// buildMysqlForeignKeyNameIdent builds a MySQL auto-generated foreign key constraint name
-// and returns it as an Ident.
-func buildMysqlForeignKeyNameIdent(tableName, columnName string) Ident {
-	name := buildMysqlForeignKeyName(tableName, columnName)
-	return NewIdentWithQuoteDetected(name)
+// buildMssqlForeignKeyName names a foreign key that is added without a name as FK_{table}_{column}. SQL Server's
+// own names are FK__{table}__{column}__{hash} (e.g., "FK__posts__user_id__4CA06362").
+func buildMssqlForeignKeyName(tableName, columnName, disambiguator string) Ident {
+	tableName, columnName = shortenNames(tableName, columnName, mssqlNameMaxLen-len("FK__")-len(disambiguator))
+	return NewIdentWithQuoteDetected("FK_" + tableName + "_" + columnName + disambiguator)
 }
 
-// buildMssqlForeignKeyName builds a MSSQL auto-generated foreign key constraint name
-// using the format FK_{table}_{column}.
-// Note: This is NOT the same as MSSQL's native auto-generated names which use
-// the format FK__{table}__{column}__{hash} (e.g., "FK__posts__user_id__4CA06362").
-// We use a deterministic column-based name for consistency and predictability.
-func buildMssqlForeignKeyName(tableName, columnName string) string {
-	return fmt.Sprintf("FK_%s_%s", tableName, columnName)
+// buildPostgresForeignKeyName returns the name that PostgreSQL gives to a foreign key without one.
+func buildPostgresForeignKeyName(tableName, columnNames, disambiguator string) Ident {
+	suffix := "_fkey" + disambiguator
+	tableName, columnNames = shortenNames(tableName, columnNames, postgresNameMaxLen-len("_")-len(suffix))
+	return NewIdentWithQuoteDetected(tableName + "_" + columnNames + suffix)
 }
 
-// buildMssqlForeignKeyNameIdent builds a MSSQL auto-generated foreign key constraint name
-// and returns it as an Ident.
-// Note: This is NOT the same as MSSQL's native auto-generated names which include
-// a hash suffix. We use a deterministic column-based name for consistency.
-func buildMssqlForeignKeyNameIdent(tableName, columnName string) Ident {
-	name := buildMssqlForeignKeyName(tableName, columnName)
-	return NewIdentWithQuoteDetected(name)
+// shortenNames cuts the longer one of two names until both fit in maxLen bytes, as PostgreSQL does.
+func shortenNames(name1, name2 string, maxLen int) (string, string) {
+	len1, len2 := len(name1), len(name2)
+	for len1+len2 > maxLen {
+		if len1 > len2 {
+			len1--
+		} else {
+			len2--
+		}
+	}
+	return strings.ToValidUTF8(name1[:len1], ""), strings.ToValidUTF8(name2[:len2], "")
 }
 
 // normalizedCheckCastType names a cast type kept in a CHECK, with its length and scale in PostgreSQL

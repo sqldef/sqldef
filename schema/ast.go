@@ -132,9 +132,10 @@ type AddPrimaryKey struct {
 }
 
 type AddForeignKey struct {
-	statement  string
-	tableName  QualifiedName
-	foreignKey ForeignKey
+	statement      string
+	tableName      QualifiedName
+	foreignKey     ForeignKey
+	withoutColumns bool // the statement leaves out the referenced columns, see resolveReferenceColumns
 }
 
 type AddExclusion struct {
