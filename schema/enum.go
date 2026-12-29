@@ -5,7 +5,6 @@ import (
 	"reflect"
 	"slices"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/sqldef/sqldef/v3/parser"
 	"github.com/sqldef/sqldef/v3/util"
@@ -56,7 +55,8 @@ func enumLabels(values []EnumValue) []string {
 }
 
 // recreateEnumType replaces an enum type with a new one of the same name and moves the columns
-// that keep the type to it. The old type goes on under another name until the cleanup of obsolete
+// that keep the type to it. They change here rather than with their table, as a function created
+// before the tables may compare them with a value of the new type. The old type goes on under another name until the cleanup of obsolete
 // types, as columns that this run drops or gives another type still have it.
 //
 // The expressions stored in the database hold on to the old type, so that PostgreSQL refuses to
@@ -70,9 +70,7 @@ func (g *Generator) recreateEnumType(current, desired *Type) []statement {
 	var ddls []statement
 	if g.config.EnableDrop {
 		ddls = g.dropEnumDependents(current.name, columns)
-		g.forgetComments(func(objectType string, name QualifiedName, _ Ident) bool {
-			return objectType == "OBJECT_TYPE" && g.qualifiedNamesEqual(name, current.name)
-		})
+		g.forgetComment("OBJECT_TYPE", current.name, Ident{})
 		slog.Warn("An enum type is created again to remove or reorder its values. Its owner and privileges are not restored.",
 			"type", current.name.RawString())
 	}
@@ -107,11 +105,7 @@ func (g *Generator) recreateEnumType(current, desired *Type) []statement {
 func replacedTypeName(name Ident) Ident {
 	const suffix = "_sqldef_old"
 	const maxLen = 63 // PostgreSQL cuts a longer name
-	for len(name.Name)+len(suffix) > maxLen {
-		_, size := utf8.DecodeLastRuneInString(name.Name)
-		name.Name = name.Name[:len(name.Name)-size]
-	}
-	name.Name += suffix
+	name.Name = clipIdentifier(name.Name, maxLen-len(suffix)) + suffix
 	return name
 }
 
@@ -119,30 +113,11 @@ func replacedTypeName(name Ident) Ident {
 func (g *Generator) columnsKeepingType(current, desired *Type) map[*Table][]*Column {
 	columns := map[*Table][]*Column{}
 	for _, table := range g.currentTables {
-		desiredTable := g.findTableByName(g.desiredTables, table.name)
-		if desiredTable == nil {
-			i := slices.IndexFunc(g.desiredTables, func(t *Table) bool {
-				return !t.renamedFrom.IsEmpty() && g.qualifiedNamesEqual(g.normalizeOldObjectName(t.renamedFrom, t.name), table.name)
-			})
-			if i < 0 {
-				continue
-			}
-			desiredTable = g.desiredTables[i]
-		}
 		for _, column := range getSortedColumns(table.columns) {
 			if !g.qualifiedNamesEqual(columnTypeName(*column), current.name) {
 				continue
 			}
-			desiredColumn := g.findColumnByName(desiredTable.columns, column.name)
-			if desiredColumn == nil {
-				for _, c := range getSortedColumns(desiredTable.columns) {
-					if !c.renamedFrom.IsEmpty() && g.identsEqual(c.renamedFrom, column.name) {
-						desiredColumn = c
-						break
-					}
-				}
-			}
-			if desiredColumn != nil && g.qualifiedNamesEqual(columnTypeName(*desiredColumn), desired.name) {
+			if desiredColumn := g.findDesiredColumn(table.name, column.name); desiredColumn != nil && g.qualifiedNamesEqual(columnTypeName(*desiredColumn), desired.name) {
 				columns[table] = append(columns[table], column)
 			}
 		}
@@ -198,14 +173,17 @@ func (g *Generator) dropEnumDependents(typeName QualifiedName, columns map[*Tabl
 			return false
 		}
 		ddls = append(ddls, dropTriggerStatement{d: g.dialect, name: trigger.name, table: trigger.tableName})
-		g.forgetTableObjectComment("OBJECT_TRIGGER", trigger.name.Name, trigger.tableName)
+		g.forgetComment("OBJECT_TRIGGER", trigger.tableName, trigger.name.Name)
 		return true
 	})
 
 	for _, table := range g.currentTables {
-		dropConstraint := func(name Ident) {
-			ddls = append(ddls, g.alterTable(table.name, dropConstraintAction{name: name}))
-			g.forgetTableObjectComment("OBJECT_CONSTRAINT", name, table.name)
+		dropConstraintIf := func(depends bool, name Ident) bool {
+			if depends {
+				ddls = append(ddls, g.alterTable(table.name, dropConstraintAction{name: name}))
+				g.forgetComment("OBJECT_CONSTRAINT", table.name, name)
+			}
+			return depends
 		}
 		table.policies = slices.DeleteFunc(table.policies, func(policy Policy) bool {
 			if !dependsOnType(table.name, policy.using) && !dependsOnType(table.name, policy.withCheck) {
@@ -215,33 +193,24 @@ func (g *Generator) dropEnumDependents(typeName QualifiedName, columns map[*Tabl
 			return true
 		})
 		table.foreignKeys = slices.DeleteFunc(table.foreignKeys, func(fk ForeignKey) bool {
-			if !slices.ContainsFunc(fk.indexColumns, func(column Ident) bool { return changes(table.name, column) }) &&
-				!slices.ContainsFunc(fk.referenceColumns, func(column Ident) bool { return changes(fk.referenceTableName, column) }) {
-				return false
-			}
-			dropConstraint(fk.constraintName)
-			return true
+			return dropConstraintIf(
+				slices.ContainsFunc(fk.indexColumns, func(column Ident) bool { return changes(table.name, column) }) ||
+					slices.ContainsFunc(fk.referenceColumns, func(column Ident) bool { return changes(fk.referenceTableName, column) }),
+				fk.constraintName)
 		})
 		for _, column := range getSortedColumns(table.columns) {
-			if column.check != nil && dependsOnType(table.name, column.check.definition) {
-				dropConstraint(column.check.constraintName)
+			if column.check != nil && dropConstraintIf(dependsOnType(table.name, column.check.definition), column.check.constraintName) {
 				column.check = nil
 			}
 		}
 		table.checks = slices.DeleteFunc(table.checks, func(check CheckDefinition) bool {
-			if !dependsOnType(table.name, check.definition) {
-				return false
-			}
-			dropConstraint(check.constraintName)
-			return true
+			return dropConstraintIf(dependsOnType(table.name, check.definition), check.constraintName)
 		})
 		table.exclusions = slices.DeleteFunc(table.exclusions, func(exclusion Exclusion) bool {
-			if !dependsOnType(table.name, exclusion.where) &&
-				!slices.ContainsFunc(exclusion.exclusions, func(pair ExclusionPair) bool { return dependsOnType(table.name, pair.expression) }) {
-				return false
-			}
-			dropConstraint(exclusion.constraintName)
-			return true
+			return dropConstraintIf(
+				dependsOnType(table.name, exclusion.where) ||
+					slices.ContainsFunc(exclusion.exclusions, func(pair ExclusionPair) bool { return dependsOnType(table.name, pair.expression) }),
+				exclusion.constraintName)
 		})
 		table.indexes = slices.DeleteFunc(table.indexes, func(index Index) bool {
 			// PostgreSQL rebuilds an index on the column itself
@@ -252,9 +221,7 @@ func (g *Generator) dropEnumDependents(typeName QualifiedName, columns map[*Tabl
 				return false
 			}
 			ddls = append(ddls, g.generateDropIndex(table.name, index.name, index.constraint))
-			g.forgetComments(func(objectType string, name QualifiedName, _ Ident) bool {
-				return objectType == "OBJECT_INDEX" && g.qualifiedNamesEqual(name, QualifiedName{Schema: table.name.Schema, Name: index.name})
-			})
+			g.forgetComment("OBJECT_INDEX", QualifiedName{Schema: table.name.Schema, Name: index.name}, Ident{})
 			return true
 		})
 	}
@@ -272,9 +239,7 @@ func (g *Generator) dropEnumDependents(typeName QualifiedName, columns map[*Tabl
 			return false
 		}
 		ddls = append(ddls, drop)
-		g.forgetComments(func(objectType string, name QualifiedName, _ Ident) bool {
-			return objectType == "OBJECT_FUNCTION" && g.qualifiedNamesEqual(name, function.name)
-		})
+		g.forgetComment("OBJECT_FUNCTION", function.name, Ident{})
 		return true
 	})
 	return ddls
@@ -295,16 +260,14 @@ func (g *Generator) namesType(written string, typeName QualifiedName) bool {
 		written = strings.TrimSpace(strings.TrimSuffix(written, "[]"))
 	}
 	parts, ok := parser.SplitPostgresName(written)
-	if !ok {
+	if !ok || len(parts) == 0 || len(parts) > 2 {
 		return false
 	}
-	switch len(parts) {
-	case 1:
-		return g.qualifiedNamesEqual(QualifiedName{Name: parts[0]}, typeName)
-	case 2:
-		return g.qualifiedNamesEqual(QualifiedName{Schema: parts[0], Name: parts[1]}, typeName)
+	name := QualifiedName{Name: parts[len(parts)-1]}
+	if len(parts) == 2 {
+		name.Schema = parts[0]
 	}
-	return false
+	return g.qualifiedNamesEqual(name, typeName)
 }
 
 // anyNode reports whether match holds for a node of an AST
@@ -326,27 +289,31 @@ func anyNode(root any, match func(node any) bool) bool {
 	return found
 }
 
-// forgetTableObjectComment forgets the comment on a constraint or a trigger of a table
-func (g *Generator) forgetTableObjectComment(kind string, object Ident, table QualifiedName) {
-	g.forgetComments(func(objectType string, name QualifiedName, part Ident) bool {
-		return objectType == kind && g.identsEqual(part, object) && g.qualifiedNamesEqual(name, table)
+// forgetComment removes the current comment on an object. PostgreSQL drops a comment with its
+// object, so that the desired one has to be written again. A constraint or a trigger is the part
+// of the table name.
+func (g *Generator) forgetComment(objectType string, name QualifiedName, part Ident) {
+	g.forgetComments(func(t string, n QualifiedName, p Ident) bool {
+		return t == objectType && g.qualifiedNamesEqual(n, name) && g.identsEqual(p, part)
 	})
 }
 
-// forgetComments removes the current comments that match. PostgreSQL drops a comment with its
-// object, so that the desired one has to be written again. A constraint or a trigger is passed as
-// the part of the table name.
+// forgetComments removes the current comments that match, given the type and the name of their
+// object. A column, a constraint or a trigger is passed as the part of its table.
 func (g *Generator) forgetComments(match func(objectType string, name QualifiedName, part Ident) bool) {
 	g.currentComments = slices.DeleteFunc(g.currentComments, func(comment *Comment) bool {
 		object := normalizeCommentObject(&comment.comment, g.mode, g.defaultSchema)
 		var part Ident
 		switch comment.comment.ObjectType {
+		case "OBJECT_COLUMN":
+			part, object = object[len(object)-1], object[:len(object)-1]
 		case "OBJECT_CONSTRAINT", "OBJECT_TRIGGER":
 			part, object = object[0], object[1:]
 		}
-		if len(object) < 2 {
-			return false
+		name := QualifiedName{Name: object[len(object)-1]}
+		if len(object) > 1 {
+			name.Schema = object[0]
 		}
-		return match(comment.comment.ObjectType, QualifiedName{Schema: object[0], Name: object[1]}, part)
+		return match(comment.comment.ObjectType, name, part)
 	})
 }

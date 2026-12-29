@@ -887,6 +887,7 @@ RemoveEnumValueWithDependentObjects:
       CONSTRAINT id_check CHECK (id > 0),
       CONSTRAINT people_mood_fkey FOREIGN KEY (mood) REFERENCES moods (mood)
     );
+    CREATE FUNCTION count_mood(v mood) RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM people WHERE mood = v $$;
     CREATE INDEX people_mood ON people (mood);
     CREATE INDEX people_ok ON people (id) WHERE mood = 'ok';
     CREATE UNIQUE INDEX people_is_ok ON people ((mood = 'ok'), id);
@@ -917,6 +918,7 @@ RemoveEnumValueWithDependentObjects:
       CONSTRAINT id_check CHECK (id > 0),
       CONSTRAINT people_mood_fkey FOREIGN KEY (mood) REFERENCES moods (mood)
     );
+    CREATE FUNCTION count_mood(v mood) RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM people WHERE mood = v $$;
     CREATE INDEX people_mood ON people (mood);
     CREATE INDEX people_ok ON people (id) WHERE mood = 'ok';
     CREATE UNIQUE INDEX people_is_ok ON people ((mood = 'ok'), id);
@@ -942,12 +944,14 @@ RemoveEnumValueWithDependentObjects:
     ALTER TABLE public.people DROP CONSTRAINT mood_check;
     DROP INDEX public.people_ok;
     DROP INDEX public.people_is_ok;
+    DROP FUNCTION public.count_mood(mood);
     DROP FUNCTION public.is_ok(mood);
     ALTER TYPE public.mood RENAME TO mood_sqldef_old;
     CREATE TYPE mood AS ENUM ('ok', 'happy');
     ALTER TABLE public.moods ALTER COLUMN mood TYPE mood USING mood::text::mood;
     ALTER TABLE public.people ALTER COLUMN mood TYPE mood USING mood::text::mood;
     CREATE FUNCTION is_ok(v mood) RETURNS boolean LANGUAGE sql AS $$ SELECT v = 'ok' $$;
+    CREATE FUNCTION count_mood(v mood) RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM people WHERE mood = v $$;
     ALTER TABLE public.people ADD CONSTRAINT mood_check CHECK (mood <> 'ok' OR id > 0);
     ALTER TABLE public.people ADD CONSTRAINT label_check CHECK (label is null OR label::mood = 'ok');
     CREATE POLICY people_policy ON people USING (mood = 'ok');
