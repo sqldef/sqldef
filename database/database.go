@@ -134,6 +134,9 @@ type PostgresGeneratedColumnLimits struct {
 	// OtherReaders is set where something else that psqldef can't create again keeps the column from
 	// being dropped, such as a function with an SQL body or a publication
 	OtherReaders bool
+	// PartitionDependents is set where a partition has an index, a constraint or a setting for the
+	// column, which would be lost with it
+	PartitionDependents bool
 }
 
 // PostgresColumnDependent is a statement that brings back what is dropped with a column

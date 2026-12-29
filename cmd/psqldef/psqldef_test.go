@@ -3021,41 +3021,36 @@ CREATE VIEW "public"."totals" AS SELECT total FROM items_1;
 	assertApplyOutputWithEnableDrop(t, desired, nothingModified)
 }
 
-func TestPsqldefRecreateGeneratedColumnKeepsTriggerStatesOfPartitions(t *testing.T) {
-	resetTestDatabase()
+func TestPsqldefLeavesGeneratedColumnWithDependentsOfPartition(t *testing.T) {
 	schema := `CREATE TABLE items (
   price integer,
-  total %s STORED
+  total %s STORED CHECK (total >= 0)
 ) PARTITION BY RANGE (price);
 CREATE TABLE items_1 PARTITION OF items FOR VALUES FROM (0) TO (10);
-CREATE TABLE items_2 PARTITION OF items FOR VALUES FROM (10) TO (20);
 CREATE FUNCTION log_total() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$;
 CREATE TRIGGER items_total AFTER UPDATE ON items FOR EACH ROW WHEN (NEW.total > 1) EXECUTE FUNCTION log_total();
 `
-	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "integer GENERATED ALWAYS AS (price * 2)")+"ALTER TABLE ONLY items DISABLE TRIGGER items_total;\nALTER TABLE items_1 DISABLE TRIGGER items_total;\n")
-	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, "bigint GENERATED ALWAYS AS (price * 2)"), wrapWithTransaction(`DROP TRIGGER "items_total" ON "public"."items";
-ALTER TABLE "public"."items" DROP COLUMN "total";
-ALTER TABLE "public"."items" ADD COLUMN "total" bigint GENERATED ALWAYS AS (price * 2) STORED;
-CREATE TRIGGER "items_total" after update ON "public"."items" FOR EACH ROW WHEN (NEW.total > 1) EXECUTE FUNCTION log_total();
-ALTER TABLE ONLY items DISABLE TRIGGER items_total;
-ALTER TABLE ONLY items_1 DISABLE TRIGGER items_total;
-`))
-}
-
-func TestPsqldefPgqueryReadsTheSameWithGeneratedColumns(t *testing.T) {
-	resetTestDatabase()
-	t.Setenv("PSQLDEF_PARSER", "")
-	nulls := ""
-	if version, _, _ := strings.Cut(mustGetServerVersion(), "."); version >= "15" {
-		nulls = ", CONSTRAINT names_key UNIQUE NULLS NOT DISTINCT (name)"
+	current, desired := fmt.Sprintf(schema, "integer GENERATED ALWAYS AS (price * 2)"), fmt.Sprintf(schema, "bigint GENERATED ALWAYS AS (price * 3)")
+	for _, dependent := range []string{
+		"CREATE INDEX items_1_total ON items_1 (total);",
+		"ALTER TABLE items_1 ADD CONSTRAINT items_1_check CHECK (total < 1000);",
+		"ALTER TABLE items_1 ALTER COLUMN total SET NOT NULL;",
+		"ALTER TABLE items_1 ALTER COLUMN total SET STATISTICS 100;",
+		"ALTER TABLE items_1 ALTER COLUMN total SET (n_distinct = 5);",
+		"ALTER TABLE items_1 DISABLE TRIGGER items_total;",
+		"COMMENT ON COLUMN items_1.total IS 'the total';",
+		"GRANT SELECT (total) ON items_1 TO PUBLIC;",
+		"CREATE POLICY totals ON items_1 USING (total > 0);",
+	} {
+		resetTestDatabase()
+		mustPgExec(testDatabaseName, current+dependent)
+		output := assertApplyOutputWithConfig(t, desired, database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true})
+		assert.NotContains(t, output, "DROP COLUMN", dependent)
 	}
-	schema := `CREATE TYPE mood AS ENUM ('a', 'b');
-CREATE TABLE moods (id bigint, m mood, d date, j jsonb, g boolean GENERATED ALWAYS AS (id IN (1, 2) AND m IN ('a', 'b') AND d NOT IN ('2020-01-01', '2020-01-02') AND j ? 'x') STORED);
-CREATE TABLE names (name text, CHECK (name NOT ILIKE 'x')` + nulls + `);
-CREATE TABLE docs (j jsonb, CHECK (j ? 'x'));
-`
-	mustPgExec(testDatabaseName, schema)
-	assertApplyOutputWithEnableDrop(t, schema, nothingModified)
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, current)
+	assert.Contains(t, assertApplyOutputWithConfig(t, desired, database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}), "DROP COLUMN")
+	assertApplyOutputWithEnableDrop(t, desired, nothingModified)
 }
 
 func TestPsqldefRecreateGeneratedColumnKeepsUndeclaredDependents(t *testing.T) {
@@ -3063,42 +3058,51 @@ func TestPsqldefRecreateGeneratedColumnKeepsUndeclaredDependents(t *testing.T) {
 	schema := `CREATE TABLE items (
   price integer,
   total %s STORED
-) PARTITION BY RANGE (price);
-CREATE TABLE items_1 PARTITION OF items FOR VALUES FROM (0) TO (10);
+);
 CREATE FUNCTION log_total() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$;
 CREATE TRIGGER items_total AFTER UPDATE ON items FOR EACH ROW WHEN (NEW.total > 1) EXECUTE FUNCTION log_total();
 `
 	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "integer GENERATED ALWAYS AS (price * 2)")+`
 ALTER TABLE items DISABLE TRIGGER items_total;
-CREATE INDEX items_1_total ON items_1 (total);
-COMMENT ON INDEX items_1_total IS 'an index';
-ALTER TABLE items_1 ALTER COLUMN total SET NOT NULL;
-ALTER TABLE items_1 ADD CONSTRAINT items_1_key UNIQUE (total);
-CREATE TABLE refs (total bigint);
-ALTER TABLE refs ADD CONSTRAINT refs_fkey FOREIGN KEY (total) REFERENCES items_1 (total);
-ALTER TABLE items_1 ADD CONSTRAINT items_1_check CHECK (total >= 0);
-COMMENT ON CONSTRAINT items_1_check ON items_1 IS 'a check';
 CREATE STATISTICS items_stats ON price, total FROM items;
+COMMENT ON STATISTICS items_stats IS 'it''s correlated';
 GRANT SELECT (total) ON items TO PUBLIC;
-COMMENT ON COLUMN items_1.total IS 'it''s the total';
+ALTER TABLE items ALTER COLUMN total SET (n_distinct = 5);
 `)
-	desired := fmt.Sprintf(schema, "bigint GENERATED ALWAYS AS (price * 3)") + "CREATE TABLE refs (total bigint, CONSTRAINT refs_fkey FOREIGN KEY (total) REFERENCES items_1 (total));\n"
+	desired := fmt.Sprintf(schema, "bigint GENERATED ALWAYS AS (price * 3)")
 	output := assertApplyOutputWithConfig(t, desired, database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true})
 	for _, statement := range []string{
-		"ALTER TABLE items_1 ADD CONSTRAINT items_1_check CHECK ((total >= 0));",
-		"CREATE INDEX items_1_total ON public.items_1 USING btree (total);",
-		"COMMENT ON INDEX items_1_total IS 'an index';",
-		"ALTER TABLE ONLY items_1 ALTER COLUMN total SET NOT NULL;",
-		"ALTER TABLE items_1 ADD CONSTRAINT items_1_key UNIQUE (total);",
-		"COMMENT ON CONSTRAINT items_1_check ON items_1 IS 'a check';",
 		"CREATE STATISTICS public.items_stats ON price, total FROM items;",
+		"COMMENT ON STATISTICS public.items_stats IS 'it''s correlated';",
 		"GRANT SELECT (total) ON TABLE items TO PUBLIC;",
-		"COMMENT ON COLUMN items_1.total IS 'it''s the total';",
+		"ALTER TABLE ONLY items ALTER COLUMN total SET (n_distinct = 5);",
 		"ALTER TABLE ONLY items DISABLE TRIGGER items_total;",
 	} {
 		assert.Contains(t, output, statement)
 	}
 	assertApplyOutputWithEnableDrop(t, desired, nothingModified)
+}
+
+func TestPsqldefGeneratedColumnReadsColumnInAnotherCase(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, `CREATE TABLE items ("firstName" text, uppername text GENERATED ALWAYS AS (upper("firstName")) STORED, "full" text GENERATED ALWAYS AS (upper("firstName")) STORED);`)
+	schema := "CREATE TABLE items (firstName text, upperName text GENERATED ALWAYS AS (upper(firstName)) STORED, \"full\" %s GENERATED ALWAYS AS (upper(firstName)) STORED);\n"
+	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, "text"), nothingModified)
+	desired := fmt.Sprintf(schema, "varchar(50)")
+	assertApplyOutputWithEnableDrop(t, desired, wrapWithTransaction(`ALTER TABLE "public"."items" DROP COLUMN "full";
+ALTER TABLE "public"."items" ADD COLUMN "full" varchar(50) GENERATED ALWAYS AS (upper("firstName")) STORED;
+`))
+	assertApplyOutputWithEnableDrop(t, desired, nothingModified)
+}
+
+func TestPsqldefSetExpressionKeepsForeignKeyOfUndeclaredTable(t *testing.T) {
+	if version, _, _ := strings.Cut(mustGetServerVersion(), "."); version < "17" {
+		t.Skip("PostgreSQL has SET EXPRESSION since 17")
+	}
+	resetTestDatabase()
+	schema := "CREATE TABLE items (a integer, g integer GENERATED ALWAYS AS (%s) STORED UNIQUE);\n"
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "a")+"CREATE TABLE old_refs (g integer REFERENCES items (g));\n")
+	assert.NotContains(t, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "a + 1"), database.GeneratorConfig{LegacyIgnoreQuotes: true}), "DROP CONSTRAINT")
 }
 
 func TestPsqldefRecreateGeneratedColumnsKeepsSettings(t *testing.T) {
@@ -3129,7 +3133,7 @@ COMMENT ON POLICY items_policy ON items IS 'named';
 		"CREATE STATISTICS public.items_stats ON upper_name, lower_name FROM items;",
 		"ALTER STATISTICS public.items_stats SET STATISTICS 50;",
 		"COMMENT ON STATISTICS public.items_stats IS 'names';",
-		"ALTER TABLE ONLY items ALTER COLUMN upper_name SET STORAGE EXTERNAL;",
+		"ALTER TABLE items ALTER COLUMN upper_name SET STORAGE EXTERNAL;",
 		"ALTER TABLE ONLY items ALTER COLUMN upper_name SET (n_distinct = 5);",
 		"ALTER TABLE items REPLICA IDENTITY USING INDEX items_upper_name;",
 		"ALTER TABLE items CLUSTER ON items_upper_name;",

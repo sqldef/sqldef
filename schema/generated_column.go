@@ -255,6 +255,9 @@ func (g *Generator) releasePostgresGeneratedColumns(desiredDDLs []DDL) ([]statem
 		if current == nil || !hasGeneratedColumn(current) && !hasGeneratedColumn(&create.table) && len(g.config.PostgresUnreadableGeneratedColumns) == 0 {
 			continue
 		}
+		if g.legacyIgnoreQuotes {
+			g.resolveColumnNames(current, &create.table)
+		}
 		tableDDLs, err := g.releaseGeneratedColumnsOf(current, &create.table)
 		if err != nil {
 			return nil, err
@@ -262,6 +265,42 @@ func (g *Generator) releasePostgresGeneratedColumns(desiredDDLs []DDL) ([]statem
 		ddls = append(ddls, tableDDLs...)
 	}
 	return ddls, nil
+}
+
+// resolveColumnNames gives the columns in the generation expressions of the desired table the case they
+// have in the database, as the schema may have them in another one where quotes are ignored
+func (g *Generator) resolveColumnNames(current, desired *Table) {
+	for _, column := range getSortedColumns(desired.columns) {
+		if column.generated == nil {
+			continue
+		}
+		changed := false
+		var resolve func(expr parser.Expr) parser.Expr
+		resolve = func(expr parser.Expr) parser.Expr {
+			name, ok := expr.(*parser.ColName)
+			if !ok {
+				return mapChildExprs(expr, resolve)
+			}
+			read := g.findColumnByName(desired.columns, name.Name)
+			if read == nil {
+				return expr
+			}
+			actual := read.name.Name
+			if was := g.findColumnByName(current.columns, read.name); was != nil {
+				actual = was.name.Name
+			}
+			if name.Name.Quoted && name.Name.Name == actual || !name.Name.Quoted && parser.FoldASCII(name.Name.Name) == actual {
+				return expr
+			}
+			changed = true
+			return &parser.ColName{Name: parser.NewIdent(actual, true)}
+		}
+		if expr := resolve(column.generated.exprAST); changed {
+			resolved := *column.generated
+			resolved.exprAST, resolved.source = expr, ""
+			column.generated = &resolved
+		}
+	}
 }
 
 func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table) ([]statement, error) {
@@ -299,6 +338,10 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table) ([]statem
 					reason = "a partition has an expression of its own for it"
 				} else if change == generatedColumnRecreate && (limits.OtherReaders || slices.ContainsFunc(limits.Readers, func(reader QualifiedName) bool { return !g.managesRelation(reader) })) {
 					reason = "something that psqldef doesn't create again reads it"
+				} else if change == generatedColumnRecreate && limits.PartitionDependents {
+					reason = "a partition has an index, a constraint or a setting for it that would be lost"
+				} else if change == generatedColumnRecreate && currentColumn.name.Name != desiredColumn.name.Name && g.identsEqual(currentColumn.name, desiredColumn.name) {
+					reason = "the schema has its name in another case, which would rename it"
 				}
 				if reason != "" {
 					if currentColumn.generated != nil && desiredColumn.generated != nil && currentColumn.generated.generatedType == desiredColumn.generated.generatedType &&
@@ -444,11 +487,9 @@ func (g *Generator) createsDependent(currentTable *Table, dependent database.Pos
 	isObject := func(name Ident) bool { return name.Name == dependent.ObjectName }
 	switch dependent.ObjectType {
 	case "trigger":
-		created := slices.ContainsFunc(g.desiredTriggers, func(trigger *Trigger) bool {
+		return slices.ContainsFunc(g.desiredTriggers, func(trigger *Trigger) bool {
 			return isObject(trigger.name.Name) && g.sameTable(trigger.tableName, dependent.ObjectTable)
 		})
-		// PostgreSQL makes the trigger of a partitioned table for its partitions, which have a state of their own
-		return created || g.isPartitionTrigger(&Trigger{name: QualifiedName{Name: NewIdentWithQuoteDetected(dependent.ObjectName)}, tableName: dependent.ObjectTable})
 	case "policy":
 		table := g.findTableByName(g.desiredTables, dependent.ObjectTable)
 		return table != nil && slices.ContainsFunc(table.policies, func(policy Policy) bool { return isObject(policy.name) })
@@ -468,7 +509,12 @@ func (g *Generator) appendGeneratedColumnExpression(ddls []statement, currentTab
 	if g.postgresGeneratedColumnChange(currentTable, desiredTable, current, desired) != generatedColumnSetExpression {
 		return ddls
 	}
-	return append(ddls, g.alterTable(desiredTable.name, setExpressionAction{column: desired.name, generated: desired.generated}))
+	column := desired.name
+	if g.identsEqual(current.name, desired.name) {
+		// The schema may have the name in another case
+		column = current.name
+	}
+	return append(ddls, g.alterTable(desiredTable.name, setExpressionAction{column: column, generated: desired.generated}))
 }
 
 // generatedColumnExpr returns the expression of a generated column for DDL
@@ -539,6 +585,10 @@ func (g *Generator) releaseConstraintsForSetExpression(current, desired *Table, 
 			return was != nil && g.identsEqual(was.name, names[0]) && declares(other)
 		})
 	}
+	// Without enable_drop, a table that the schema leaves out stays with its foreign keys
+	staysUndeclared := func(referencing *Table, _ ForeignKey) bool {
+		return !g.config.EnableDrop && g.desiredTableOf(referencing) == nil
+	}
 	named := func(desired, current Ident) bool { return desired.IsEmpty() || g.identsEqual(desired, current) }
 	var ddls []statement
 	forget := func(name Ident) {
@@ -563,7 +613,7 @@ func (g *Generator) releaseConstraintsForSetExpression(current, desired *Table, 
 			return (named(other.name, index.name) || g.identsEqual(other.renamedFrom, index.name)) && g.areSameIndexes(current.columns, index, other)
 		})
 	}, func(index Index) {
-		ddls = append(ddls, g.releaseForeignKeysTo(current, column, func(*Table, ForeignKey) bool { return false })...)
+		ddls = append(ddls, g.releaseForeignKeysTo(current, column, staysUndeclared)...)
 		ddls = append(ddls, g.generateDropIndex(current.name, index.name, index.constraint || index.primary))
 		forget(index.name)
 	})
@@ -577,7 +627,7 @@ func (g *Generator) releaseConstraintsForSetExpression(current, desired *Table, 
 	})
 	keepsForeignKey := func(referencing *Table, foreignKey ForeignKey) bool {
 		table := g.desiredTableOf(referencing)
-		return foreignKey.constraintName.IsEmpty() || table != nil && slices.ContainsFunc(table.foreignKeys, func(other ForeignKey) bool {
+		return foreignKey.constraintName.IsEmpty() || staysUndeclared(referencing, foreignKey) || table != nil && slices.ContainsFunc(table.foreignKeys, func(other ForeignKey) bool {
 			return named(other.constraintName, foreignKey.constraintName) && g.areSameForeignKeys(foreignKey, other)
 		})
 	}
