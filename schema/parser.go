@@ -128,7 +128,6 @@ func parseDDL(mode GeneratorMode, ddl string, stmt parser.Statement, defaultSche
 					constraintOptions:  constraintOptions,
 					period:             stmt.ForeignKey.Period,
 					matchFull:          stmt.ForeignKey.Match.Name == "MATCH FULL",
-					matchSimple:        stmt.ForeignKey.Match.Name == "MATCH SIMPLE",
 				},
 			}, nil
 		} else if stmt.Action == parser.AddExclusion {
@@ -586,7 +585,7 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 			referenceTableName: normalizeQualifiedName(mode, parsedCol.Type.References, defaultSchema),
 			referenceColumns:   referenceColumns,
 			matchFull:          parsedCol.Type.ReferenceMatch.Name == "MATCH FULL",
-			matchSimple:        parsedCol.Type.ReferenceMatch.Name == "MATCH SIMPLE",
+			inline:             true,
 			onDelete:           parsedCol.Type.ReferenceOnDelete.Name,
 			onUpdate:           parsedCol.Type.ReferenceOnUpdate.Name,
 			constraintOptions:  constraintOptions,
@@ -735,7 +734,6 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 			referenceTableName: normalizeQualifiedName(mode, foreignKeyDef.ReferenceName, defaultSchema),
 			referenceColumns:   referenceColumns,
 			matchFull:          foreignKeyDef.Match.Name == "MATCH FULL",
-			matchSimple:        foreignKeyDef.Match.Name == "MATCH SIMPLE",
 			onDelete:           foreignKeyDef.OnDelete.Name,
 			onUpdate:           foreignKeyDef.OnUpdate.Name,
 			notForReplication:  foreignKeyDef.NotForReplication,

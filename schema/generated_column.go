@@ -451,10 +451,13 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table, createsIn
 	}
 	var releases []release
 	desiredCurrents := map[*Column]bool{}
+	// left are the current columns that stay as they are although the schema has them otherwise
+	var left []*Column
 	for _, desiredColumn := range getSortedColumns(desired.columns) {
 		if currentColumn := g.currentColumn(current, desiredColumn); currentColumn != nil {
 			desiredCurrents[currentColumn] = true
 			if g.config.PostgresUnreadableGeneratedColumns[current.name.Schema.Name+"."+current.name.Name.Name+"."+currentColumn.name.Name] {
+				left = append(left, currentColumn)
 				g.heldBackColumns[desiredColumn] = currentColumn
 				continue
 			}
@@ -462,6 +465,7 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table, createsIn
 			if change != generatedColumnUnchanged && currentColumn.generated != nil && desiredColumn.generated != nil && !g.readsGenerationExpression(current, currentColumn) {
 				slog.Warn("psqldef can't read the expression of a generated column, so it leaves the column as it is",
 					"table", current.name.RawString(), "column", currentColumn.name.Name)
+				left = append(left, currentColumn)
 				g.heldBackColumns[desiredColumn] = currentColumn
 				continue
 			}
@@ -479,6 +483,8 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table, createsIn
 					reason = "a partition has an expression of its own for it"
 				} else if change == generatedColumnRecreate && (limits.OtherReaders || slices.ContainsFunc(limits.Readers, func(reader QualifiedName) bool { return !g.managesRelation(reader) })) {
 					reason = "something that psqldef doesn't create again reads it"
+				} else if change == generatedColumnRecreate && limits.OwnsSequence {
+					reason = "a sequence is owned by it, which would be dropped along with it"
 				} else if change == generatedColumnRecreate && (limits.PartitionDependents || limits.PartitionIndexes && createsIndexOnOnly) {
 					reason = "a partition has an index, a constraint or a setting for it that would be lost"
 				} else if change == generatedColumnRecreate && currentColumn.name.Name != desiredColumn.name.Name && g.identsEqual(currentColumn.name, desiredColumn.name) {
@@ -488,10 +494,12 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table, createsIn
 					if currentColumn.generated != nil && desiredColumn.generated != nil && currentColumn.generated.generatedType == desiredColumn.generated.generatedType &&
 						g.haveSameGenerationExpression(current, desired, currentColumn, desiredColumn) {
 						// ALTER COLUMN TYPE changes the type alone in place
+						left = append(left, currentColumn)
 						continue
 					}
 					slog.Warn("psqldef leaves a generated column as it is, as "+reason,
 						"table", current.name.RawString(), "column", currentColumn.name.Name)
+					left = append(left, currentColumn)
 					g.heldBackColumns[desiredColumn] = currentColumn
 					continue
 				}
@@ -499,6 +507,7 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table, createsIn
 				if slices.ContainsFunc(limits.Relatives, func(relative QualifiedName) bool { return g.findTableByName(g.currentTables, relative) != nil }) {
 					slog.Warn("psqldef leaves a generated column as it is, as another table inherits it or has it inherited",
 						"table", current.name.RawString(), "column", currentColumn.name.Name)
+					left = append(left, currentColumn)
 					g.heldBackColumns[desiredColumn] = currentColumn
 					continue
 				}
@@ -540,6 +549,7 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table, createsIn
 			drop := g.alterTable(current.name, dropExpressionAction{column: r.current.name})
 			ddls = append(ddls, drop)
 			if heldBack(g.config, drop) {
+				left = append(left, r.current)
 				g.heldBackColumns[r.desired] = r.current
 				continue
 			}
@@ -560,6 +570,7 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table, createsIn
 					return nil, err
 				}
 				ddls = append(ddls, skippedStatements([]statement{drop, g.alterTable(current.name, add)})...)
+				left = append(left, r.current)
 				g.heldBackColumns[r.desired] = r.current
 				continue
 			}
@@ -573,7 +584,38 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table, createsIn
 			g.forgetColumn(current, r.current)
 		}
 	}
+	g.leaveColumnsReadBy(left, current, desired)
 	return ddls, nil
+}
+
+// leaveColumnsReadBy leaves the columns that the generated ones left as they are read, as PostgreSQL
+// refuses to change their types and to drop them
+func (g *Generator) leaveColumnsReadBy(left []*Column, currentTable, desiredTable *Table) {
+	isRead := func(column *Column) bool {
+		return slices.ContainsFunc(left, func(other *Column) bool {
+			return other.generated != nil && g.exprReadsColumn(other.generated.exprAST, column.name)
+		})
+	}
+	desiredCurrents := map[*Column]bool{}
+	for _, desired := range getSortedColumns(desiredTable.columns) {
+		current := g.currentColumn(currentTable, desired)
+		if current == nil {
+			continue
+		}
+		desiredCurrents[current] = true
+		if current.generated == nil && g.heldBackColumns[desired] == nil && !g.haveSameColumnType(current, desired) && isRead(current) {
+			slog.Warn("psqldef leaves a column as it is, as a generated column that it leaves reads it",
+				"table", currentTable.name.RawString(), "column", current.name.Name)
+			g.heldBackColumns[desired] = current
+		}
+	}
+	for _, column := range getSortedColumns(currentTable.columns) {
+		if g.config.EnableDrop && !desiredCurrents[column] && isRead(column) {
+			slog.Warn("psqldef does not drop a column, as a generated column that it leaves reads it",
+				"table", currentTable.name.RawString(), "column", column.name.Name)
+			g.keptColumns[column] = true
+		}
+	}
 }
 
 // releaseUnreadDependents keeps the statements that bring back what PostgreSQL drops with a column and

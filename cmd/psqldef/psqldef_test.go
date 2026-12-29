@@ -3469,15 +3469,94 @@ CREATE INDEX items_index ON items (lower(name)) WHERE "Name" IS NOT NULL;
 }
 
 func TestPsqldefKeepsMatchFullThatSchemaLacks(t *testing.T) {
-	resetTestDatabase()
 	schema := `CREATE TABLE items (x integer, y integer, UNIQUE (x, y));
-CREATE TABLE refs (x integer, y integer, CONSTRAINT refs_items FOREIGN KEY (x, y) REFERENCES items (x, y)%s);
+CREATE TABLE %s (x integer, y integer GENERATED ALWAYS AS (x) STORED, CONSTRAINT refs_items FOREIGN KEY (x, y) REFERENCES items (x, y)%s);
 `
-	mustPgExec(testDatabaseName, fmt.Sprintf(schema, " MATCH FULL"))
-	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, ""), nothingModified)
-	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, " MATCH SIMPLE"), wrapWithTransaction(`ALTER TABLE "public"."refs" DROP CONSTRAINT "refs_items";
-ALTER TABLE "public"."refs" ADD CONSTRAINT "refs_items" FOREIGN KEY ("x", "y") REFERENCES "public"."items" ("x", "y");
+	for _, skipTables := range [][]string{nil, {`public\.items`}} {
+		resetTestDatabase()
+		mustPgExec(testDatabaseName, fmt.Sprintf(schema, "refs", " MATCH FULL"))
+		config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true, SkipTables: skipTables}
+		desired := fmt.Sprintf(schema, "new_refs", "")
+		assert.NotContains(t, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "refs", ""), config), "refs_items")
+		desired = strings.Replace(strings.Replace(desired, "new_refs (", "new_refs ( -- @renamed from=refs\n", 1), "y integer GEN", "y bigint GEN", 1)
+		assert.Contains(t, assertApplyOutputWithConfig(t, desired, config), "MATCH FULL")
+	}
+}
+
+func TestPsqldefLeavesColumnThatLeftColumnReads(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, `CREATE TABLE items (x integer, y integer, g bigint GENERATED ALWAYS AS (x * 2 + y) STORED);
+CREATE RULE totals AS ON UPDATE TO items DO ALSO SELECT NEW.g;
+`)
+	schema := `CREATE TABLE items (
+  x bigint,
+  g bigint GENERATED ALWAYS AS (x * 2) STORED,
+  z integer
+);
+`
+	assertApplyOutputWithEnableDrop(t, schema, wrapWithTransaction(`ALTER TABLE "public"."items" ADD COLUMN "z" integer;
 `))
+	assertApplyOutputWithEnableDrop(t, schema, nothingModified)
+}
+
+func TestPsqldefPartitionInSchemaThatPgqueryReadsPartly(t *testing.T) {
+	if strings.HasPrefix(mustGetServerVersion(), "13.") {
+		t.Skip("PostgreSQL 13 has no generated columns in partitions")
+	}
+	resetTestDatabase()
+	schema := `CREATE TABLE items (id integer, j jsonb, g boolean GENERATED ALWAYS AS (j @> '{"a":1}') STORED) PARTITION BY RANGE (id);
+CREATE TABLE items_1 PARTITION OF items FOR VALUES FROM (0) TO (10);
+CREATE INDEX items_id ON items (id);
+`
+	mustPgExec(testDatabaseName, schema)
+	t.Setenv("PSQLDEF_PARSER", "")
+	assertApplyOutputWithEnableDrop(t, schema, nothingModified)
+}
+
+func TestPsqldefMoveTriggerToPartition(t *testing.T) {
+	resetTestDatabase()
+	schema := `CREATE TABLE items (id integer) PARTITION BY RANGE (id);
+CREATE TABLE items_1 PARTITION OF items FOR VALUES FROM (0) TO (10);
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE TRIGGER items_touch AFTER UPDATE ON %s FOR EACH ROW EXECUTE FUNCTION touch();
+`
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "items"))
+	assert.Contains(t, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "items_1"), database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}), `CREATE TRIGGER "items_touch"`)
+	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, "items_1"), nothingModified)
+}
+
+func TestPsqldefLeavesColumnThatOwnsSequence(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, `CREATE SEQUENCE numbers;
+CREATE TABLE items (x integer, g integer DEFAULT nextval('numbers'));
+CREATE TABLE others (y integer DEFAULT nextval('numbers'));
+ALTER SEQUENCE numbers OWNED BY items.g;
+`)
+	assertApplyOutputWithEnableDrop(t, `CREATE SEQUENCE numbers;
+CREATE TABLE items (x integer, g integer GENERATED ALWAYS AS (x) STORED);
+CREATE TABLE others (y integer DEFAULT nextval('numbers'));
+`, nothingModified)
+}
+
+func TestPsqldefRecreateGeneratedColumnInAddedPrimaryKey(t *testing.T) {
+	resetTestDatabase()
+	schema := `CREATE TABLE items (x integer NOT NULL, g integer GENERATED ALWAYS AS (%s) STORED NOT NULL);
+ALTER TABLE ONLY items ADD CONSTRAINT items_key PRIMARY KEY (x, g);
+COMMENT ON CONSTRAINT items_key ON items IS 'key';
+`
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "x"))
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "x + 1"), config)
+	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "x + 1"), config))
+}
+
+func TestPsqldefReferencesToTableThatSchemaLacks(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TABLE items (id integer PRIMARY KEY);\nCREATE TABLE refs (x integer REFERENCES items);\n")
+	config := database.GeneratorConfig{LegacyIgnoreQuotes: true}
+	schema := "CREATE TABLE refs (x integer REFERENCES items);\n"
+	assertApplyOutputWithConfig(t, schema, config)
+	assert.NotContains(t, assertApplyOutputWithConfig(t, schema, config), "refs_x_fkey")
 }
 
 func TestPsqldefSubstringInExpressions(t *testing.T) {
@@ -3501,9 +3580,6 @@ CREATE TRIGGER items_touch BEFORE UPDATE ON items FOR EACH ROW WHEN (substring(N
 }
 
 func TestPsqldefPartitionTriggerInSchemaThatPgqueryReads(t *testing.T) {
-	if strings.HasPrefix(mustGetServerVersion(), "13.") {
-		t.Skip("PostgreSQL 13 has the copies as internal triggers, which no version of psqldef exports")
-	}
 	resetTestDatabase()
 	schema := `CREATE TABLE items (id integer) PARTITION BY RANGE (id);
 CREATE TABLE items_1 PARTITION OF items FOR VALUES FROM (0) TO (10);

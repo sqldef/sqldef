@@ -1303,33 +1303,25 @@ AddReferencesWithTypeOfOtherSchema:
 ChangeConstraintOptions:
   legacy_ignore_quotes: false
   current: |
-    CREATE TABLE moods (a integer, b integer, PRIMARY KEY (a, b));
     CREATE TABLE items (
       a integer,
       b integer,
       r int4range,
-      CONSTRAINT items_r EXCLUDE USING gist (r WITH &&),
-      CONSTRAINT items_fk FOREIGN KEY (a, b) REFERENCES moods (a, b) MATCH SIMPLE
+      CONSTRAINT items_r EXCLUDE USING gist (r WITH &&)
     );
   desired: |
-    CREATE TABLE moods (a integer, b integer, PRIMARY KEY (a, b));
     CREATE TABLE items (
       a integer,
       b integer,
       r int4range,
-      CONSTRAINT items_r EXCLUDE USING gist (r WITH &&) INITIALLY DEFERRED,
-      CONSTRAINT items_fk FOREIGN KEY (a, b) REFERENCES moods (a, b) MATCH FULL
+      CONSTRAINT items_r EXCLUDE USING gist (r WITH &&) INITIALLY DEFERRED
     );
   up: |
-    ALTER TABLE public.items DROP CONSTRAINT items_fk;
     ALTER TABLE public.items DROP CONSTRAINT items_r;
     ALTER TABLE public.items ADD CONSTRAINT items_r EXCLUDE USING gist (r WITH &&) DEFERRABLE INITIALLY DEFERRED;
-    ALTER TABLE public.items ADD CONSTRAINT items_fk FOREIGN KEY (a, b) REFERENCES public.moods (a, b) MATCH FULL;
   down: |
-    ALTER TABLE public.items DROP CONSTRAINT items_fk;
     ALTER TABLE public.items DROP CONSTRAINT items_r;
     ALTER TABLE public.items ADD CONSTRAINT items_r EXCLUDE USING gist (r WITH &&);
-    ALTER TABLE public.items ADD CONSTRAINT items_fk FOREIGN KEY (a, b) REFERENCES public.moods (a, b);
 
 RecreateUnnamedForeignKeyWithMatchFull:
   legacy_ignore_quotes: false

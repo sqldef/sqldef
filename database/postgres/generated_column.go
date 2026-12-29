@@ -247,8 +247,14 @@ func (d *PostgresDatabase) generatedColumnLimits(table QualifiedName, column str
 			JOIN pg_depend d ON d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass AND d.refobjid = a.attrelid AND d.refobjsubid = a.attnum
 			JOIN pg_inherits i ON i.inhrelid = d.objid
 			WHERE c.oid <> $1::regclass
+		), EXISTS (
+			SELECT 1
+			FROM pg_attribute a
+			JOIN pg_depend d ON d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass AND d.refobjid = a.attrelid AND d.refobjsubid = a.attnum AND d.deptype = 'a'
+			JOIN pg_class s ON s.oid = d.objid AND s.relkind = 'S'
+			WHERE a.attrelid = $1::regclass AND a.attname = $2
 		)
-	`, name, column).Scan(&limits.OtherReaders, &limits.PartitionDependents, &limits.PartitionIndexes)
+	`, name, column).Scan(&limits.OtherReaders, &limits.PartitionDependents, &limits.PartitionIndexes, &limits.OwnsSequence)
 }
 
 func (d *PostgresDatabase) queryNames(query string, args ...any) ([]QualifiedName, error) {

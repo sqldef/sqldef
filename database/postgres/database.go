@@ -41,7 +41,7 @@ type PostgresDatabase struct {
 	defaultOpclasses map[string]bool // cached: see defaultOperatorClasses()
 	// unreadableGeneratedColumns is what the last export set, shared with the generator config
 	unreadableGeneratedColumns map[string]bool
-	partitionTriggers          map[string]bool // likewise
+	partitionTriggers          map[string]database.QualifiedName // likewise
 }
 
 func NewDatabase(config database.Config) (database.Database, error) {
@@ -55,7 +55,7 @@ func NewDatabase(config database.Config) (database.Database, error) {
 		db:                         db,
 		config:                     config,
 		unreadableGeneratedColumns: map[string]bool{},
-		partitionTriggers:          map[string]bool{},
+		partitionTriggers:          map[string]database.QualifiedName{},
 	}, nil
 }
 
@@ -1183,12 +1183,19 @@ func (d *PostgresDatabase) triggers() ([]string, error) {
 		       t.tgname AS trigger_name,
 		       pg_get_triggerdef(t.oid) AS trigger_def,
 		       obj_description(t.oid, 'pg_trigger') AS trigger_comment,
-		       EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_trigger'::regclass AND d.objid = t.oid AND d.refclassid = 'pg_trigger'::regclass) AS is_partition_copy
+		       COALESCE(pn.nspname, '') AS parent_schema,
+		       COALESCE(pc.relname, '') AS parent_table
 		FROM pg_catalog.pg_trigger t
 		INNER JOIN pg_catalog.pg_class c ON t.tgrelid = c.oid
 		INNER JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
+		-- PostgreSQL copies a trigger of a partitioned table to the partitions
+		LEFT JOIN pg_depend copy ON copy.classid = 'pg_trigger'::regclass AND copy.objid = t.oid AND copy.refclassid = 'pg_trigger'::regclass
+		LEFT JOIN pg_trigger pt ON pt.oid = copy.refobjid
+		LEFT JOIN pg_class pc ON pc.oid = pt.tgrelid
+		LEFT JOIN pg_namespace pn ON pn.oid = pc.relnamespace
 		WHERE n.nspname NOT IN ('pg_catalog', 'information_schema', 'pg_toast', 'sys')
-		  AND NOT t.tgisinternal
+		  -- PostgreSQL 13 has the copies as internal triggers
+		  AND (NOT t.tgisinternal OR pt.oid IS NOT NULL AND t.tgconstraint = 0)
 		  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = t.oid AND d.classid = (SELECT oid FROM pg_catalog.pg_class WHERE relname = 'pg_trigger') AND d.deptype = 'e')
 		ORDER BY n.nspname, c.relname, t.tgname;
 	`)
@@ -1202,13 +1209,12 @@ func (d *PostgresDatabase) triggers() ([]string, error) {
 	for rows.Next() {
 		var triggerSchema, tableName, triggerName, triggerDef string
 		var triggerComment sql.NullString
-		var isPartitionCopy bool
-		if err := rows.Scan(&triggerSchema, &tableName, &triggerName, &triggerDef, &triggerComment, &isPartitionCopy); err != nil {
+		var parentSchema, parentTable string
+		if err := rows.Scan(&triggerSchema, &tableName, &triggerName, &triggerDef, &triggerComment, &parentSchema, &parentTable); err != nil {
 			return nil, err
 		}
-		if isPartitionCopy {
-			// PostgreSQL makes it for the trigger of the partitioned table
-			d.partitionTriggers[triggerSchema+"."+tableName+"."+triggerName] = true
+		if parentTable != "" {
+			d.partitionTriggers[triggerSchema+"."+tableName+"."+triggerName] = QualifiedName{Schema: NewIdentWithQuoteDetected(parentSchema), Name: NewIdentWithQuoteDetected(parentTable)}
 			continue
 		}
 		if d.config.TargetSchema != nil && !slices.Contains(d.config.TargetSchema, triggerSchema) {

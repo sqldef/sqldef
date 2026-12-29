@@ -119,8 +119,8 @@ type GeneratorConfig struct {
 	// can't read. They are exported as regular columns and left as they are.
 	PostgresUnreadableGeneratedColumns map[string]bool
 	// PostgresPartitionTriggers has the copies of triggers of partitioned tables on their partitions,
-	// as schema.table.trigger, which the export leaves out
-	PostgresPartitionTriggers map[string]bool
+	// as schema.table.trigger, which the export leaves out, with the table that each comes from
+	PostgresPartitionTriggers map[string]QualifiedName
 }
 
 type PostgresGeneratedColumnLimits struct {
@@ -139,6 +139,8 @@ type PostgresGeneratedColumnLimits struct {
 	// OtherReaders is set where something else that psqldef can't create again keeps the column from
 	// being dropped, such as a function with an SQL body or a publication
 	OtherReaders bool
+	// OwnsSequence is set where a sequence is OWNED BY the column, which PostgreSQL drops with it
+	OwnsSequence bool
 	// PartitionDependents is set where a partition has an index, a constraint or a setting for the
 	// column, which would be lost with it
 	PartitionDependents bool

@@ -123,6 +123,8 @@ type Generator struct {
 	// heldBackColumns are the current columns, by the desired ones, that keep their generation
 	// expression, or the lack of one, as enable_drop holds the change back
 	heldBackColumns map[*Column]*Column
+	// keptColumns are the current columns that are not dropped, as a generated column that stays reads them
+	keptColumns map[*Column]bool
 
 	desiredEvents []*Event
 	currentEvents []*Event
@@ -245,6 +247,9 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 
 	if mode == GeneratorModePostgres {
 		folder := &Generator{dialect: newDialect(mode, config, defaultSchema), config: config}
+		desiredDDLs, currentDDLs = folder.foldPrimaryKeys(desiredDDLs), folder.foldPrimaryKeys(currentDDLs)
+		folder.leaveUnknownReferences(desiredDDLs)
+		folder.alignPartitions(desiredDDLs, currentDDLs)
 		folder.foldPostgresCreateTableIndexes(desiredDDLs)
 		folder.foldPostgresCreateTableIndexes(currentDDLs)
 	}
@@ -259,7 +264,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 		if config.LegacyIgnoreQuotes {
 			resolver.resolveColumnNames(desiredDDLs, aggregated.Tables)
 		}
-		resolver.keepMatchFull(desiredDDLs, aggregated.Tables)
+		resolver.keepMatchFull(desiredDDLs, aggregated.Tables, foreignKeysToSkippedTables)
 	}
 
 	desiredAggregated, err := aggregateDDLsToSchema(desiredDDLs, mode, defaultSchema, config.LegacyIgnoreQuotes, config.MysqlLowerCaseTableNames)
@@ -301,6 +306,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 		lock:                      config.Lock,
 		config:                    config,
 		heldBackColumns:           make(map[*Column]*Column),
+		keptColumns:               make(map[*Column]bool),
 		sameGenerationExpressions: make(map[*Generated]bool),
 		handledForeignKeys:        make(map[string]bool),
 		releasedForeignKeys:       make(map[*AddForeignKey]bool),
@@ -525,6 +531,14 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 		case *Trigger:
 			if g.isPartitionTrigger(desired) {
 				continue
+			}
+			if source := g.sourceOfPartitionTrigger(desired); source != nil {
+				if !g.config.EnableDrop {
+					continue
+				}
+				// PostgreSQL drops its copy, which has the name, along with it
+				interDDLs = append(interDDLs, dropTriggerStatement{d: g.dialect, name: source.name, table: source.tableName})
+				g.currentTriggers = slices.DeleteFunc(g.currentTriggers, func(trigger *Trigger) bool { return trigger == source })
 			}
 			triggerDDLs, err := g.generateDDLsForCreateTrigger(desired.name, desired)
 			if err != nil {
@@ -856,6 +870,9 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 		for _, column := range slices.Backward(sortedColumns) {
 			if g.findColumnByName(desiredTable.columns, column.name) != nil {
 				continue // Column is expected to exist.
+			}
+			if g.keptColumns[column] {
+				continue
 			}
 
 			// Check if this column is being renamed (not dropped)
@@ -6119,46 +6136,139 @@ func (g *Generator) findTrigger(triggers []*Trigger, target *Trigger) *Trigger {
 // isPartitionTrigger reports whether PostgreSQL makes a trigger itself for that of a partitioned table.
 // Schemas that older versions exported have both.
 func (g *Generator) isPartitionTrigger(trigger *Trigger) bool {
-	// pgquery reads a partition as a table of its own
-	if g.config.PostgresPartitionTriggers[trigger.tableName.Schema.Name+"."+trigger.tableName.Name.Name+"."+trigger.name.Name.Name] {
-		return true
-	}
-	partition := g.findPartitionOfByName(g.desiredPartitionOfs, trigger.tableName)
-	if partition == nil {
+	var parent QualifiedName
+	if partition := g.findPartitionOfByName(g.desiredPartitionOfs, trigger.tableName); partition != nil {
+		parent = partition.parentTable
+	} else if table, ok := g.config.PostgresPartitionTriggers[trigger.tableName.Schema.Name+"."+trigger.tableName.Name.Name+"."+trigger.name.Name.Name]; ok {
+		// pgquery reads a partition as a table of its own
+		parent = table
+	} else {
 		return false
 	}
 	return slices.ContainsFunc(g.desiredTriggers, func(other *Trigger) bool {
-		return g.identsEqual(other.name.Name, trigger.name.Name) && g.qualifiedNamesEqual(other.tableName, partition.parentTable)
-	}) || g.isPartitionTrigger(&Trigger{name: trigger.name, tableName: partition.parentTable})
+		return g.identsEqual(other.name.Name, trigger.name.Name) && g.qualifiedNamesEqual(other.tableName, parent)
+	}) || g.isPartitionTrigger(&Trigger{name: trigger.name, tableName: parent})
 }
 
-// keepMatchFull has the desired foreign keys keep a MATCH FULL that only the database has, as schemas
-// that older versions exported lack it. An explicit MATCH SIMPLE takes it away.
-func (g *Generator) keepMatchFull(desiredDDLs []DDL, currentTables []*Table) {
-	keep := func(tableName QualifiedName, foreignKey *ForeignKey) {
-		current := g.findTableByName(currentTables, tableName)
-		if current == nil || foreignKey.matchFull || foreignKey.matchSimple {
-			return
-		}
-		if slices.ContainsFunc(current.foreignKeys, func(other ForeignKey) bool {
-			return other.matchFull && g.foreignKeysMatchByColumns(other, *foreignKey) &&
-				(foreignKey.constraintName.IsEmpty() || g.identsEqual(other.constraintName, foreignKey.constraintName))
-		}) {
-			foreignKey.matchFull = true
-			slog.Warn("psqldef keeps the MATCH FULL of a foreign key that the schema has without it. Write MATCH FULL, or MATCH SIMPLE to remove it.",
-				"table", tableName.RawString(), "constraint", foreignKey.constraintName.Name)
-		}
-	}
+// keepMatchFull has the desired foreign keys keep the MATCH FULL that only the database has when they are
+// added again, as MATCH is not compared
+func (g *Generator) keepMatchFull(desiredDDLs []DDL, currentTables []*Table, foreignKeysToSkippedTables []*AddForeignKey) {
 	for _, ddl := range desiredDDLs {
-		switch ddl := ddl.(type) {
-		case *CreateTable:
-			for i := range ddl.table.foreignKeys {
-				keep(ddl.table.name, &ddl.table.foreignKeys[i])
+		create, ok := ddl.(*CreateTable)
+		if !ok {
+			continue
+		}
+		var currentForeignKeys []ForeignKey
+		was := func(name QualifiedName) bool {
+			return g.qualifiedNamesEqual(name, create.table.name) ||
+				!create.table.renamedFrom.IsEmpty() && g.qualifiedNamesEqual(name, g.normalizeOldObjectName(create.table.renamedFrom, create.table.name))
+		}
+		for _, table := range currentTables {
+			if was(table.name) {
+				currentForeignKeys = append(currentForeignKeys, table.foreignKeys...)
 			}
-		case *AddForeignKey:
-			keep(ddl.tableName, &ddl.foreignKey)
+		}
+		for _, add := range foreignKeysToSkippedTables {
+			if was(add.tableName) {
+				currentForeignKeys = append(currentForeignKeys, add.foreignKey)
+			}
+		}
+		keep := func(foreignKey *ForeignKey) {
+			foreignKey.matchFull = foreignKey.matchFull || slices.ContainsFunc(currentForeignKeys, func(current ForeignKey) bool {
+				if foreignKey.constraintName.IsEmpty() {
+					return current.matchFull && slices.EqualFunc(current.indexColumns, foreignKey.indexColumns, g.identsEqual)
+				}
+				return current.matchFull && g.identsEqual(current.constraintName, foreignKey.constraintName)
+			})
+		}
+		for i := range create.table.foreignKeys {
+			keep(&create.table.foreignKeys[i])
+		}
+		for _, ddl := range desiredDDLs {
+			if add, ok := ddl.(*AddForeignKey); ok && g.qualifiedNamesEqual(add.tableName, create.table.name) {
+				keep(&add.foreignKey)
+			}
 		}
 	}
+}
+
+// leaveUnknownReferences takes REFERENCES without columns to a table that the schema does not have out
+// of the foreign keys to compare, as psqldef drops the foreign keys to it
+func (g *Generator) leaveUnknownReferences(desiredDDLs []DDL) {
+	for _, ddl := range desiredDDLs {
+		create, ok := ddl.(*CreateTable)
+		if !ok {
+			continue
+		}
+		create.table.foreignKeys = slices.DeleteFunc(create.table.foreignKeys, func(foreignKey ForeignKey) bool {
+			if !foreignKey.inline || len(foreignKey.referenceColumns) > 0 || slices.ContainsFunc(desiredDDLs, func(ddl DDL) bool {
+				switch ddl := ddl.(type) {
+				case *CreateTable:
+					return g.qualifiedNamesEqual(ddl.table.name, foreignKey.referenceTableName)
+				case *CreatePartitionOf:
+					return g.qualifiedNamesEqual(ddl.tableName, foreignKey.referenceTableName)
+				}
+				return false
+			}) {
+				return false
+			}
+			column := g.findColumnByName(create.table.columns, foreignKey.indexColumns[0])
+			if column.references.IsEmpty() {
+				column.references = foreignKey.referenceTableName.Name
+			}
+			return true
+		})
+	}
+}
+
+// foldPrimaryKeys puts the primary keys that ALTER TABLE adds into the CREATE TABLE statements
+func (g *Generator) foldPrimaryKeys(ddls []DDL) []DDL {
+	return slices.DeleteFunc(ddls, func(ddl DDL) bool {
+		add, ok := ddl.(*AddPrimaryKey)
+		if !ok {
+			return false
+		}
+		for _, ddl := range ddls {
+			if create, ok := ddl.(*CreateTable); ok && g.qualifiedNamesEqual(create.table.name, add.tableName) {
+				create.table.indexes = append(create.table.indexes, add.index)
+				return true
+			}
+		}
+		return false
+	})
+}
+
+// alignPartitions reads the partitions of the current schema as those of the desired one where pgquery
+// has read them as tables of their own
+func (g *Generator) alignPartitions(desiredDDLs, currentDDLs []DDL) {
+	for i, ddl := range currentDDLs {
+		create, ok := ddl.(*CreateTable)
+		if !ok || len(create.table.columns) > 0 {
+			continue
+		}
+		for _, ddl := range desiredDDLs {
+			if partition, ok := ddl.(*CreatePartitionOf); ok && g.qualifiedNamesEqual(partition.tableName, create.table.name) {
+				currentDDLs[i] = &CreatePartitionOf{statement: create.statement, tableName: create.table.name, parentTable: partition.parentTable}
+			}
+		}
+	}
+}
+
+// sourceOfPartitionTrigger returns the current trigger of a partitioned table that a trigger with the
+// name on a partition comes from, or nil
+func (g *Generator) sourceOfPartitionTrigger(trigger *Trigger) *Trigger {
+	table, isCopy := trigger.tableName, false
+	for {
+		parent, ok := g.config.PostgresPartitionTriggers[table.Schema.Name+"."+table.Name.Name+"."+trigger.name.Name.Name]
+		if !ok {
+			break
+		}
+		table, isCopy = parent, true
+	}
+	if !isCopy {
+		return nil
+	}
+	return g.findTrigger(g.currentTriggers, &Trigger{name: trigger.name, tableName: table})
 }
 
 // sameTable reports whether two names are those of one table, which this run may rename
@@ -7986,7 +8096,7 @@ func (g *Generator) areSameForeignKeys(foreignKeyA ForeignKey, foreignKeyB Forei
 	if foreignKeyA.notForReplication != foreignKeyB.notForReplication {
 		return false
 	}
-	if foreignKeyA.period != foreignKeyB.period || g.mode == GeneratorModePostgres && foreignKeyA.matchFull != foreignKeyB.matchFull {
+	if foreignKeyA.period != foreignKeyB.period {
 		return false
 	}
 	optsA := foreignKeyA.constraintOptions
