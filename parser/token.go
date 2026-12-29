@@ -1866,8 +1866,8 @@ func CreateOrReplace(sql string, mode ParserMode) string {
 }
 
 // PostgresSettings returns the SET and RESET statements among SQL statements, and whether
-// there are others
-func PostgresSettings(sql string) (settings []string, others bool) {
+// there are others, and whether one begins or ends a transaction
+func PostgresSettings(sql string) (settings []string, others bool, controlsTransaction bool) {
 	tkn := NewTokenizer(sql, ParserModePostgres)
 	tkn.postgresComments = true
 	first, start := "", 0
@@ -1880,13 +1880,17 @@ func PostgresSettings(sql string) (settings []string, others bool) {
 			// An error is an unclosed literal, which PostgreSQL rejects, or a letter outside ASCII
 			continue
 		}
+		switch first {
+		case "begin", "start", "commit", "end", "rollback", "abort", "prepare":
+			controlsTransaction = true
+		}
 		if first == "set" || first == "reset" {
 			settings = append(settings, strings.Trim(sql[start:tkn.offset()], "; \t\r\n"))
 		} else if first != "" {
 			others = true
 		}
 		if typ != ';' {
-			return settings, others
+			return settings, others, controlsTransaction
 		}
 		first, start = "", tkn.offset()
 	}

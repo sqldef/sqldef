@@ -203,8 +203,8 @@ func (r *enumRecreation) prepare(values []string) (string, error) {
 	if reason, kept := r.keptEnumTypes[r.current.name.RawString()]; kept {
 		return reason, nil
 	}
-	if r.config.DisableDdlTransaction {
-		return "A failure would leave constraints and indexes dropped without a DDL transaction.", nil
+	if r.config.DisableDdlTransaction || r.config.PostgresCommitsBefore {
+		return "A failure would leave constraints and indexes dropped without a DDL transaction of its own.", nil
 	}
 	sameName := slices.DeleteFunc(slices.Clone(r.currentTypes), func(t *Type) bool { return !r.qualifiedNamesEqual(t.name, r.current.name) })
 	if len(sameName) > 1 {
