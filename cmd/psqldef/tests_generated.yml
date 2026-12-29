@@ -1309,7 +1309,7 @@ ChangeConstraintOptions:
       b integer,
       r int4range,
       CONSTRAINT items_r EXCLUDE USING gist (r WITH &&),
-      CONSTRAINT items_fk FOREIGN KEY (a, b) REFERENCES moods (a, b)
+      CONSTRAINT items_fk FOREIGN KEY (a, b) REFERENCES moods (a, b) MATCH SIMPLE
     );
   desired: |
     CREATE TABLE moods (a integer, b integer, PRIMARY KEY (a, b));

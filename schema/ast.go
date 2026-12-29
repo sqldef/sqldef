@@ -396,6 +396,7 @@ type ForeignKey struct {
 	referenceTableName QualifiedName
 	referenceColumns   []Ident
 	matchFull          bool
+	matchSimple        bool // MATCH SIMPLE is written out, though it is the default
 	onDelete           string
 	onUpdate           string
 	notForReplication  bool

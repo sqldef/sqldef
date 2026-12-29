@@ -3454,6 +3454,80 @@ func TestPsqldefCheckWithHashAndAdditiveOperators(t *testing.T) {
 	assertApplyOutputWithEnableDrop(t, schema, nothingModified)
 }
 
+func TestPsqldefExpressionsWithNamesThatDifferInCase(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, `CREATE TABLE items ("Name" text, name text);`)
+	schema := `CREATE TABLE items (
+  "Name" text,
+  name text,
+  CONSTRAINT items_check CHECK (name <> '')
+);
+CREATE INDEX items_index ON items (lower(name)) WHERE "Name" IS NOT NULL;
+`
+	assert.Contains(t, assertApplyOutputWithConfig(t, schema, database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}), "CHECK (name <> '')")
+	assertApplyOutputWithEnableDrop(t, schema, nothingModified)
+}
+
+func TestPsqldefKeepsMatchFullThatSchemaLacks(t *testing.T) {
+	resetTestDatabase()
+	schema := `CREATE TABLE items (x integer, y integer, UNIQUE (x, y));
+CREATE TABLE refs (x integer, y integer, CONSTRAINT refs_items FOREIGN KEY (x, y) REFERENCES items (x, y)%s);
+`
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, " MATCH FULL"))
+	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, ""), nothingModified)
+	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, " MATCH SIMPLE"), wrapWithTransaction(`ALTER TABLE "public"."refs" DROP CONSTRAINT "refs_items";
+ALTER TABLE "public"."refs" ADD CONSTRAINT "refs_items" FOREIGN KEY ("x", "y") REFERENCES "public"."items" ("x", "y");
+`))
+}
+
+func TestPsqldefSubstringInExpressions(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, `CREATE TABLE items (b text);
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+`)
+	schema := `CREATE TABLE items (
+  b text,
+  CONSTRAINT items_b EXCLUDE USING btree (substring(b, 1, 2) WITH =) WHERE (substring(b from 2) <> 'x')
+);
+CREATE INDEX items_lower ON items (lower(substring(b, 1, 2))) WHERE substring(b from 1 for 2) <> 'x';
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE TRIGGER items_touch BEFORE UPDATE ON items FOR EACH ROW WHEN (substring(NEW.b from 1 for 2) = 'x') EXECUTE FUNCTION touch();
+`
+	for _, legacyIgnoreQuotes := range []bool{true, false} {
+		config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: legacyIgnoreQuotes}
+		assertApplyOutputWithConfig(t, schema, config)
+		assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, schema, config))
+	}
+}
+
+func TestPsqldefPartitionTriggerInSchemaThatPgqueryReads(t *testing.T) {
+	if strings.HasPrefix(mustGetServerVersion(), "13.") {
+		t.Skip("PostgreSQL 13 has the copies as internal triggers, which no version of psqldef exports")
+	}
+	resetTestDatabase()
+	schema := `CREATE TABLE items (id integer) PARTITION BY RANGE (id);
+CREATE TABLE items_1 PARTITION OF items FOR VALUES FROM (0) TO (10);
+CREATE TABLE docs (j jsonb);
+CREATE INDEX docs_j ON docs (j) WHERE j ? 'a';
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE TRIGGER items_touch AFTER UPDATE ON items FOR EACH ROW EXECUTE FUNCTION touch();
+`
+	mustPgExec(testDatabaseName, schema)
+	t.Setenv("PSQLDEF_PARSER", "")
+	assertApplyOutputWithEnableDrop(t, schema+"CREATE TRIGGER items_touch AFTER UPDATE ON items_1 FOR EACH ROW EXECUTE FUNCTION touch();\n", nothingModified)
+}
+
+func TestPsqldefRecreateGeneratedColumnThatTriggerCallsFunctionWith(t *testing.T) {
+	resetTestDatabase()
+	schema := `CREATE TABLE items (price integer, "Total" %s GENERATED ALWAYS AS (price) STORED);
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE TRIGGER items_touch AFTER UPDATE ON items FOR EACH ROW WHEN (abs(NEW."Total") > 1) EXECUTE FUNCTION touch();
+`
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "integer"))
+	assert.Contains(t, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "bigint"), database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}), `NEW."Total"`)
+	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, "bigint"), nothingModified)
+}
+
 func TestPsqldefLeavesInheritedGeneratedColumn(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, `

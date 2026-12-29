@@ -329,6 +329,15 @@ type columnNameResolver struct {
 
 // actualName returns the name of a column that PostgreSQL would not find, or an empty string
 func (r *columnNameResolver) actualName(name Ident) string {
+	folded := name.Name
+	if !name.Quoted {
+		folded = parser.FoldASCII(name.Name)
+	}
+	for _, column := range r.current.columns {
+		if column.name.Name == folded {
+			return ""
+		}
+	}
 	read := r.g.findColumnByName(r.desired.columns, name)
 	if read == nil {
 		return ""
@@ -337,7 +346,7 @@ func (r *columnNameResolver) actualName(name Ident) string {
 	if was := r.g.findColumnByName(r.current.columns, read.name); was != nil {
 		actual = was.name.Name
 	}
-	if name.Quoted && name.Name == actual || !name.Quoted && parser.FoldASCII(name.Name) == actual {
+	if folded == actual {
 		return ""
 	}
 	return actual

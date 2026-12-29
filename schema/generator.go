@@ -254,9 +254,12 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 		return nil, err
 	}
 
-	if mode == GeneratorModePostgres && config.LegacyIgnoreQuotes {
+	if mode == GeneratorModePostgres {
 		resolver := &Generator{dialect: newDialect(mode, config, defaultSchema), config: config}
-		resolver.resolveColumnNames(desiredDDLs, aggregated.Tables)
+		if config.LegacyIgnoreQuotes {
+			resolver.resolveColumnNames(desiredDDLs, aggregated.Tables)
+		}
+		resolver.keepMatchFull(desiredDDLs, aggregated.Tables)
 	}
 
 	desiredAggregated, err := aggregateDDLsToSchema(desiredDDLs, mode, defaultSchema, config.LegacyIgnoreQuotes, config.MysqlLowerCaseTableNames)
@@ -4534,7 +4537,7 @@ func (d dialect) generateForeignKeyDefinition(foreignKey ForeignKey) string {
 		definition += fmt.Sprintf("(%s) ", strings.Join(referenceColumns, ", "))
 	}
 
-	if foreignKey.matchFull {
+	if foreignKey.matchFull && d.mode == GeneratorModePostgres {
 		definition += "MATCH FULL "
 	}
 	if len(foreignKey.onDelete) > 0 {
@@ -6116,6 +6119,10 @@ func (g *Generator) findTrigger(triggers []*Trigger, target *Trigger) *Trigger {
 // isPartitionTrigger reports whether PostgreSQL makes a trigger itself for that of a partitioned table.
 // Schemas that older versions exported have both.
 func (g *Generator) isPartitionTrigger(trigger *Trigger) bool {
+	// pgquery reads a partition as a table of its own
+	if g.config.PostgresPartitionTriggers[trigger.tableName.Schema.Name+"."+trigger.tableName.Name.Name+"."+trigger.name.Name.Name] {
+		return true
+	}
 	partition := g.findPartitionOfByName(g.desiredPartitionOfs, trigger.tableName)
 	if partition == nil {
 		return false
@@ -6123,6 +6130,35 @@ func (g *Generator) isPartitionTrigger(trigger *Trigger) bool {
 	return slices.ContainsFunc(g.desiredTriggers, func(other *Trigger) bool {
 		return g.identsEqual(other.name.Name, trigger.name.Name) && g.qualifiedNamesEqual(other.tableName, partition.parentTable)
 	}) || g.isPartitionTrigger(&Trigger{name: trigger.name, tableName: partition.parentTable})
+}
+
+// keepMatchFull has the desired foreign keys keep a MATCH FULL that only the database has, as schemas
+// that older versions exported lack it. An explicit MATCH SIMPLE takes it away.
+func (g *Generator) keepMatchFull(desiredDDLs []DDL, currentTables []*Table) {
+	keep := func(tableName QualifiedName, foreignKey *ForeignKey) {
+		current := g.findTableByName(currentTables, tableName)
+		if current == nil || foreignKey.matchFull || foreignKey.matchSimple {
+			return
+		}
+		if slices.ContainsFunc(current.foreignKeys, func(other ForeignKey) bool {
+			return other.matchFull && g.foreignKeysMatchByColumns(other, *foreignKey) &&
+				(foreignKey.constraintName.IsEmpty() || g.identsEqual(other.constraintName, foreignKey.constraintName))
+		}) {
+			foreignKey.matchFull = true
+			slog.Warn("psqldef keeps the MATCH FULL of a foreign key that the schema has without it. Write MATCH FULL, or MATCH SIMPLE to remove it.",
+				"table", tableName.RawString(), "constraint", foreignKey.constraintName.Name)
+		}
+	}
+	for _, ddl := range desiredDDLs {
+		switch ddl := ddl.(type) {
+		case *CreateTable:
+			for i := range ddl.table.foreignKeys {
+				keep(ddl.table.name, &ddl.table.foreignKeys[i])
+			}
+		case *AddForeignKey:
+			keep(ddl.tableName, &ddl.foreignKey)
+		}
+	}
 }
 
 // sameTable reports whether two names are those of one table, which this run may rename

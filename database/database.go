@@ -118,6 +118,9 @@ type GeneratorConfig struct {
 	// PostgreSQL-specific: the generated columns, as schema.table.column, whose expression psqldef
 	// can't read. They are exported as regular columns and left as they are.
 	PostgresUnreadableGeneratedColumns map[string]bool
+	// PostgresPartitionTriggers has the copies of triggers of partitioned tables on their partitions,
+	// as schema.table.trigger, which the export leaves out
+	PostgresPartitionTriggers map[string]bool
 }
 
 type PostgresGeneratedColumnLimits struct {

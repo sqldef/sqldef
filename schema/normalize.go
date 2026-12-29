@@ -867,6 +867,11 @@ func normalizeExpr(expr parser.Expr, mode GeneratorMode) parser.Expr {
 			return normalizeExpr(elem, mode)
 		})
 		return &parser.ArrayConstructor{Elements: elements, Variadic: e.Variadic}
+	case *parser.SubstrExpr:
+		if mode == GeneratorModePostgres && e.IsSubstring {
+			return normalizeExpr(substringCall(e), mode)
+		}
+		return expr
 	case *parser.FuncExpr:
 		funcName := strings.ToLower(e.Name.Name)
 		// For PostgreSQL, normalize date/time function calls to keywords

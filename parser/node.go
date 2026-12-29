@@ -2992,6 +2992,10 @@ type NewQualifierColName struct {
 
 // Format formats the node.
 func (node *NewQualifierColName) Format(buf *nodeBuffer) {
+	if buf.comparisonKey || buf.postgresQuotes {
+		buf.Printf("NEW.%v", node.Name)
+		return
+	}
 	// We don't have to backtick NEW qualifier.
 	buf.Printf("NEW.%s", node.Name.Name)
 }
