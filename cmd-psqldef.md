@@ -546,7 +546,8 @@ The statements that create the type again are only shown as `-- Skipped:` in the
 
 - `--enable-drop` is not given, or `disable_ddl_transaction` is set.
 - A view, a function, a trigger, a policy, a domain, a generated column, a foreign key or an EXCLUDE constraint depends on the type or on a column of the type. psqldef cannot restore everything about such an object, such as the options of a view. Drop it first, or change the type by hand.
-- A column of the type is a partition key, or has a default in a partitioned table.
+- A column of the type is a partition key, or has a default in a partitioned table. The same goes for every column of the type in a table with partitions when the schema file does not have its `PARTITION BY`, which `--export` leaves out.
+- With `legacy_ignore_quotes: true`, the names of two types differ only in case.
 - The same run drops a column of the type or gives it another type. Run psqldef again after that.
 - `create_index_concurrently` is set and a unique index has an expression or a condition that depends on the type.
 - The expression of a dependent CHECK constraint, default or index would lose quotes or casts, such as `ARRAY['active'::status]`. Write `status IN ('active')` instead of `status = ANY (ARRAY['active'::status])`.

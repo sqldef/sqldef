@@ -1270,6 +1270,95 @@ RemoveEnumValueWithQuotedTypeInDefault:
   down: |
     ALTER TYPE public."Mood" ADD VALUE 'sad' BEFORE 'ok';
 
+RemoveEnumValueUsedByLiteralsInCheck:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TABLE people (id bigint, CONSTRAINT id_check CHECK (id > 0 OR 'ok'::mood < 'happy'::mood));
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok', 'happy');
+    CREATE TABLE people (id bigint, CONSTRAINT id_check CHECK (id > 0 OR 'ok'::mood < 'happy'::mood));
+  up: |
+    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    -- Skipped: CREATE TYPE public.mood AS ENUM ('ok', 'happy');
+    -- Skipped: DROP TYPE public.mood_sqldef_old;
+  down: ""
+
+RemoveEnumValueUsedByCastInComparisons:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TABLE people (id bigint, mood mood, label text, CONSTRAINT mood_check CHECK (mood <> 'ok'::mood OR 'happy'::mood = label::mood OR mood IN ('ok'::mood, 'happy'::mood)));
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok', 'happy');
+    CREATE TABLE people (id bigint, mood mood, label text, CONSTRAINT mood_check CHECK (mood <> 'ok'::mood OR 'happy'::mood = label::mood OR mood IN ('ok'::mood, 'happy'::mood)));
+  up: |
+    ALTER TABLE public.people DROP CONSTRAINT mood_check;
+    ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    CREATE TYPE public.mood AS ENUM ('ok', 'happy');
+    ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    DROP TYPE public.mood_sqldef_old;
+    ALTER TABLE public.people ADD CONSTRAINT mood_check CHECK (mood <> 'ok' OR 'happy' = label::mood OR mood in ('ok', 'happy'));
+  down: |
+    ALTER TYPE public.mood ADD VALUE 'sad' BEFORE 'ok';
+
+RemoveEnumValueOfTypeWithKeywordName:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE language AS ENUM ('sad', 'ok', 'happy');
+    CREATE FUNCTION one() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$;
+  desired: |
+    CREATE TYPE language AS ENUM ('ok', 'happy');
+    CREATE FUNCTION one() RETURNS integer LANGUAGE sql AS $$ SELECT 1 $$;
+  up: |
+    ALTER TYPE public."language" RENAME TO "language_sqldef_old";
+    CREATE TYPE public."language" AS ENUM ('ok', 'happy');
+    DROP TYPE public."language_sqldef_old";
+  down: |
+    ALTER TYPE public."language" ADD VALUE 'sad' BEFORE 'ok';
+
+RemoveEnumValueUsedByDefaultOfOtherType:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE "Mood" AS ENUM ('sad', 'ok');
+    CREATE TABLE people (label text DEFAULT 'ok'::"Mood");
+  desired: |
+    CREATE TYPE "Mood" AS ENUM ('ok');
+    CREATE TABLE people (label text DEFAULT 'ok'::"Mood");
+  up: |
+    -- Skipped: ALTER TYPE public."Mood" RENAME TO "Mood_sqldef_old";
+    -- Skipped: CREATE TYPE public."Mood" AS ENUM ('ok');
+    -- Skipped: DROP TYPE public."Mood_sqldef_old";
+  down: ""
+
+RemoveEnumValueOfPartitionedTableWithoutPartitionKey:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
+    CREATE TABLE people (id bigint, mood mood) PARTITION BY RANGE (id);
+    CREATE TABLE people_1 PARTITION OF people FOR VALUES FROM (0) TO (10);
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok', 'happy');
+    CREATE TABLE people (id bigint, mood mood);
+    CREATE TABLE people_1 PARTITION OF people FOR VALUES FROM (0) TO (10);
+  up: |
+    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    -- Skipped: CREATE TYPE public.mood AS ENUM ('ok', 'happy');
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    -- Skipped: DROP TYPE public.mood_sqldef_old;
+  down: ""
+
+KeepEnumTypesWithNamesInOtherCaseInLegacyMode:
+  legacy_ignore_quotes: true
+  current: |
+    CREATE TYPE mood AS ENUM ('a', 'b');
+    CREATE TYPE "Mood" AS ENUM ('a', 'b', 'x');
+    CREATE TABLE people (a mood, b "Mood");
+  desired: |
+    CREATE TYPE mood AS ENUM ('a', 'b');
+    CREATE TYPE "Mood" AS ENUM ('a', 'b', 'x');
+    CREATE TABLE people (a mood, b "Mood");
+
 RemoveEnumValueUsedByPartitionKey:
   legacy_ignore_quotes: false
   current: |

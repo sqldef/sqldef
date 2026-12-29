@@ -1824,26 +1824,31 @@ func CreateOrReplace(sql string, mode ParserMode) string {
 	return sql[:end] + " OR REPLACE" + sql[end:]
 }
 
-// PostgresFunctionReferences returns the names in a CREATE FUNCTION statement, split at their dots,
-// without those of the arguments and of the returned columns, which follow a parenthesis or a comma
+// PostgresFunctionReferences returns the names in the arguments and the RETURNS TABLE columns of a
+// CREATE FUNCTION statement, split at their dots, without those of the arguments and columns
+// themselves, which follow a parenthesis or a comma
 func PostgresFunctionReferences(sql string) [][]string {
 	tkn := NewTokenizer(sql, ParserModePostgres)
-	for {
-		if typ, _ := tkn.scanSkippingComments(); typ == '(' || typ == 0 || typ == LEX_ERROR {
-			break
-		}
-	}
 	var names [][]string
-	skipped := false
-	for prev := int('('); ; {
+	depth, prev := 0, 0
+	skipped, afterArguments := false, false
+	for {
 		typ, val := tkn.scanSkippingComments()
-		if typ == 0 || typ == LEX_ERROR {
-			return names
-		}
+		word := strings.ToLower(val)
 		switch {
+		case typ == 0 || typ == LEX_ERROR:
+			return names
+		case typ == '(':
+			depth++
+		case typ == ')':
+			depth--
+			afterArguments = true
+		case depth == 0:
+			if afterArguments && word != "returns" && word != "table" {
+				return names
+			}
 		case prev == '(' || prev == ',':
-			switch strings.ToLower(val) {
-			case "in", "out", "inout", "variadic":
+			if word == "in" || word == "out" || word == "inout" || word == "variadic" {
 				continue
 			}
 			skipped = true

@@ -129,6 +129,10 @@ func (r *enumRecreation) obstacle() string {
 	if r.config.DisableDdlTransaction {
 		return "A failure on a row with a removed value would leave constraints and indexes dropped without a DDL transaction."
 	}
+	sameName := slices.DeleteFunc(slices.Clone(r.currentTypes), func(t *Type) bool { return !r.qualifiedNamesEqual(t.name, r.current.name) })
+	if len(sameName) > 1 {
+		return "Another type has the same name in another case, which legacy_ignore_quotes does not tell apart."
+	}
 	if len(r.leaving) > 0 {
 		return r.leaving[0] + " still has the type before this run. Run again after it."
 	}
@@ -151,6 +155,13 @@ func (r *enumRecreation) obstacle() string {
 			return "A generated column, a column of a row type or a constraint without a name in " + table.name.RawString() + " depends on the type."
 		}
 		if desired := r.findDesiredTable(table.name); desired != nil {
+			hasPartitions := slices.ContainsFunc(r.currentPartitionOfs, func(partition *CreatePartitionOf) bool {
+				return r.qualifiedNamesEqual(partition.parentTable, table.name)
+			})
+			if hasPartitions && desired.partition == nil && len(r.columns[table]) > 0 {
+				// As in an exported schema file
+				return "The schema file does not tell the partition key of " + table.name.RawString() + ", which may be of the type."
+			}
 			if reason := r.desiredObstacle(desired); reason != "" {
 				return reason
 			}
@@ -258,7 +269,12 @@ func (r *enumRecreation) desiredObstacle(table *Table) string {
 		if table.partition != nil && hasType(column) {
 			return "The partitions of " + table.name.RawString() + " may have defaults of their own, which sqldef does not export."
 		}
-		if unwritable(plainDefault(column).expression) {
+		if hasType(column) {
+			if _, isLiteral := plainDefault(column).expression.(*parser.SQLVal); isLiteral {
+				continue
+			}
+		}
+		if unwritable(column.defaultDef.expression) {
 			return "A default of " + table.name.RawString() + lost
 		}
 	}
@@ -283,17 +299,39 @@ func (r *enumRecreation) desiredObstacle(table *Table) string {
 // losesText reports whether the DDL written for an expression would lack the quotes or the casts
 // that PostgreSQL needs to read it
 func (r *enumRecreation) losesText(expr parser.Expr) bool {
+	// The literals that take their type from what they are compared with
+	implied := map[*parser.SQLVal]bool{}
+	imply := func(typed, other parser.Expr) {
+		switch unwrapParenExpr(typed).(type) {
+		case *parser.ColName, *parser.CastExpr:
+		default:
+			return
+		}
+		literals := []parser.Expr{other}
+		if tuple, ok := other.(parser.ValTuple); ok {
+			literals = tuple
+		}
+		for _, literal := range literals {
+			if literal, ok := unwrapParenExpr(literal).(*parser.SQLVal); ok {
+				implied[literal] = true
+			}
+		}
+	}
+	anyNode(expr, func(node any) bool {
+		if comparison, ok := node.(*parser.ComparisonExpr); ok {
+			imply(comparison.Left, comparison.Right)
+			imply(comparison.Right, comparison.Left)
+		}
+		return false
+	})
 	return anyNode(expr, func(node any) bool {
 		switch node := node.(type) {
 		case *parser.ColName:
 			return r.legacyIgnoreQuotes && parser.PostgresTypeNameNeedsQuotes(node.Name.Name)
 		case *parser.CastExpr:
 			return r.desired.name.Name.Quoted && r.namesOneOf([]QualifiedName{r.desired.name}, node.Type.Type)
-		case *parser.ArrayConstructor:
-			return slices.ContainsFunc(node.Elements, func(element parser.Expr) bool {
-				literal, ok := element.(*parser.SQLVal)
-				return ok && literal.DroppedCast != nil
-			})
+		case *parser.SQLVal:
+			return node.DroppedCast != nil && !implied[node]
 		}
 		return false
 	})
@@ -484,6 +522,7 @@ func (r *enumRecreation) concernsFunction(function *Function) bool {
 			return strings.EqualFold(reference[len(reference)-1], name.Name.Name) && strings.EqualFold(schema, name.Schema.Name)
 		})
 	}) ||
+		r.namesType(strings.TrimPrefix(function.returnType, "SETOF ")) ||
 		slices.ContainsFunc(function.args, func(arg FunctionArg) bool { return r.namesType(arg.typ) })
 }
 

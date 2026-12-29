@@ -5993,14 +5993,21 @@ func (g *Generator) findTriggerByName(triggers []*Trigger, name QualifiedName) *
 }
 
 // findType finds a type by matching both schema and name with quote-aware comparison.
-// This handles both exact matches and case-insensitive matches for unquoted names.
+// This handles both exact matches and case-insensitive matches for unquoted names, of which legacy
+// mode can have several.
 func (g *Generator) findType(types []*Type, desiredType *Type) *Type {
+	var found *Type
 	for _, createType := range types {
 		if g.qualifiedNamesEqual(createType.name, desiredType.name) {
-			return createType
+			if createType.name.Name.Name == desiredType.name.Name.Name {
+				return createType
+			}
+			if found == nil {
+				found = createType
+			}
 		}
 	}
-	return nil
+	return found
 }
 
 // isEnumCastableStringType reports whether typeName is a PostgreSQL string-like
