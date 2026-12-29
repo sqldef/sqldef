@@ -553,9 +553,9 @@ psqldef asks the database beforehand, with `--dry-run` too, whether the type can
 - The connecting role, or the one that a `SET ROLE` in `--before-apply` gives, does not own the type or a table that depends on it.
 - The type has the name of a built-in type such as `time`, or with `legacy_ignore_quotes: true` differs from another type only in the case of its name.
 - The same run drops a column of the type or gives it another type. Run psqldef again after that.
-- The same run adds a constraint or an index without a name, for which PostgreSQL could generate the name of a dependent one. Run psqldef again after that.
+- The same run creates another constraint or index, possibly of a partition, for which PostgreSQL could generate the name of a dependent one. Run psqldef again after that.
 - The same run creates an index concurrently, which would commit while the indexes and constraints that depend on the type are dropped. Run psqldef again after that.
-- The expression of a dependent CHECK constraint, default or index is one that psqldef may not write back unchanged. It can only compare columns and literals with `=`, `<>`, `<`, `>`, `<=`, `>=` or `IN`, cast literals to the type and anything to `text`, and combine them with `AND`, `OR`, `NOT` and `IS`. For example, write `status IN ('active')` instead of `status = ANY (ARRAY['active'::status])`, and `('active'::status)::text` instead of `'active'::status::text`.
+- The expression of a dependent CHECK constraint, default or index is one that psqldef may not write back unchanged. It can only compare columns and literals with `=`, `<>`, `<`, `>`, `<=`, `>=` or `IN`, cast literals to the type and anything to `text`, and combine them with `AND`, `OR`, `NOT` and `IS`. For example, write `status IN ('active')` instead of `status = ANY (ARRAY['active'::status])`, and in a default `('active'::status)::text` instead of `'active'::status::text`.
 - The values change their order, and a dependent CHECK constraint, default or index compares values of the type with `<`, `>`, `<=` or `>=`. The rows may not satisfy it in the new order.
 
 ### Enum Type Renaming

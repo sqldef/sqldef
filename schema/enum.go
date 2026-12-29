@@ -219,7 +219,7 @@ func (r *enumRecreation) prepare(values []string) string {
 			return "A constraint or an index without a name in " + dependent.table.name.RawString() + " depends on the type."
 		}
 		if r.takesName(dependent) {
-			return "This run adds a constraint or an index without a name, which could take the name of " + dependent.name.Name + ". Run again after it."
+			return "PostgreSQL could give the name of " + dependent.name.Name + " to another constraint or index that this run creates. Run again after it, or rename " + dependent.name.Name + "."
 		}
 		if dependent.kind != enumDependentIndex {
 			continue
@@ -284,6 +284,9 @@ func (r *enumRecreation) desiredIndex(dependent enumDependent) *Index {
 	for _, matches := range []func(desired Index) bool{
 		func(desired Index) bool { return r.identsEqual(desired.name, dependent.name) },
 		func(desired Index) bool { return r.identsEqual(desired.renamedFrom, dependent.name) },
+		func(desired Index) bool {
+			return desired.name.IsEmpty() && desired.AccessMethod() == current.AccessMethod() && r.areSameIndexes(desiredTable.columns, *current, desired)
+		},
 		func(desired Index) bool {
 			return desired.name.IsEmpty() && r.areSameIndexes(desiredTable.columns, *current, desired)
 		},
@@ -367,7 +370,13 @@ func (r *enumRecreation) takesName(dependent enumDependent) bool {
 			dependent.kind == enumDependentCheck && current != dependent.table {
 			continue
 		}
-		if couldBeOf(desired.name, r.generatedNameLabels(current, desired)) {
+		labels := r.generatedNameLabels(current, desired)
+		if couldBeOf(desired.name, labels) {
+			return true
+		}
+		if dependent.kind == enumDependentIndex && r.namesPartitionIndexes(current, desired, labels, func(partition QualifiedName) bool {
+			return r.identsEqual(partition.Schema, dependent.table.name.Schema) && couldBeOf(partition, indexNameLabels)
+		}) {
 			return true
 		}
 	}
@@ -382,6 +391,35 @@ func (r *enumRecreation) takesName(dependent enumDependent) bool {
 		}
 	}
 	return false
+}
+
+var indexNameLabels = []string{"idx", "key", "pkey", "excl"}
+
+// namesPartitionIndexes reports whether PostgreSQL generates names for the indexes of a partition of
+// a table that matches, as it does even if the ones of the table have a name. labels are the
+// generatedNameLabels of the table.
+func (r *enumRecreation) namesPartitionIndexes(current, desired *Table, labels []string, matches func(partition QualifiedName) bool) bool {
+	addsIndex := slices.ContainsFunc(labels, func(label string) bool { return slices.Contains(indexNameLabels, label) }) ||
+		slices.ContainsFunc(r.dependents, func(dependent enumDependent) bool {
+			return dependent.kind == enumDependentIndex && dependent.table == current
+		}) ||
+		slices.ContainsFunc(desired.indexes, func(index Index) bool {
+			return !slices.ContainsFunc(current.indexes, func(existing Index) bool { return r.areSameIndexes(desired.columns, existing, index) })
+		}) ||
+		slices.ContainsFunc(desired.exclusions, func(exclusion Exclusion) bool {
+			return r.findExclusionByDefinition(current.exclusions, exclusion) == nil
+		})
+	var matchesBelow func(parent QualifiedName) bool
+	matchesBelow = func(parent QualifiedName) bool {
+		return slices.ContainsFunc(r.desiredPartitionOfs, func(partition *CreatePartitionOf) bool {
+			if !r.qualifiedNamesEqual(partition.parentTable, parent) {
+				return false
+			}
+			added := r.findPartitionOfByName(r.currentPartitionOfs, partition.tableName) == nil
+			return (addsIndex || added) && matches(partition.tableName) || matchesBelow(partition.tableName)
+		})
+	}
+	return matchesBelow(desired.name)
 }
 
 // generatedNameLabels returns how the names end that PostgreSQL generates for what a run adds to a
@@ -465,11 +503,9 @@ func (g *Generator) keptIndexName(tableName QualifiedName, index Index) Ident {
 	if table == nil || !index.name.IsEmpty() {
 		return index.name
 	}
-	for _, dependent := range g.droppedForEnums {
-		if dependent.kind != enumDependentIndex {
-			continue
-		}
-		if desired := g.findIndexByName(table.indexes, dependent.name); desired != nil && g.areSameIndexes(table.columns, *desired, index) {
+	for _, desired := range table.indexes {
+		// Another index can have the same definition, but only copies of one share its columns
+		if &desired.columns[0] == &index.columns[0] {
 			return desired.name
 		}
 	}
