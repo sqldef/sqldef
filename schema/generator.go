@@ -1833,6 +1833,10 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 
 	// Examine each foreign key
 	for _, desiredForeignKey := range desired.table.foreignKeys {
+		if g.mode == GeneratorModePostgres && skipTables([]string{desiredForeignKey.referenceTableName.RawString()}, g.config) {
+			// The current one is left out along with the table it references
+			continue
+		}
 		// Auto-generate constraint name if not specified
 		constraintName := desiredForeignKey.constraintName
 		var matchedCurrentFK *ForeignKey
@@ -4296,7 +4300,9 @@ func (d dialect) generateIndexColumnDefinition(indexColumn IndexColumn) string {
 		column = d.escapeSQLIdent(colName.Name)
 	} else {
 		// For expressions (functional indexes), format with quote awareness
-		if !d.legacyIgnoreQuotes {
+		if d.mode == GeneratorModePostgres {
+			column = d.formatPostgresExpr(indexColumn.columnExpr)
+		} else if !d.legacyIgnoreQuotes {
 			column = d.formatExprQuoteAware(indexColumn.columnExpr)
 		} else {
 			// Legacy mode: use parser.String for backward compatibility
@@ -4376,7 +4382,9 @@ func (d dialect) generateCreateIndexStatement(table QualifiedName, index Index) 
 
 	// Add WHERE clause for partial indexes
 	if index.where != nil {
-		if d.legacyIgnoreQuotes {
+		if d.mode == GeneratorModePostgres {
+			ddl += fmt.Sprintf(" WHERE %s", d.formatPostgresExpr(index.where))
+		} else if d.legacyIgnoreQuotes {
 			ddl += fmt.Sprintf(" WHERE %s", parser.String(index.where))
 		} else {
 			ddl += fmt.Sprintf(" WHERE %s", d.formatExprQuoteAware(index.where))
@@ -4532,7 +4540,7 @@ func (d dialect) generateForeignKeyDefinition(foreignKey ForeignKey) string {
 func (d dialect) generateExclusionDefinition(exclusion Exclusion) string {
 	var ex []string
 	for _, exclusionPair := range exclusion.exclusions {
-		ex = append(ex, fmt.Sprintf("%s WITH %s", parser.String(exclusionPair.expression), exclusionPair.operator))
+		ex = append(ex, fmt.Sprintf("%s WITH %s", d.formatPostgresExpr(exclusionPair.expression), exclusionPair.operator))
 	}
 	// Unnamed: let PostgreSQL generate the name.
 	var definition string
@@ -4542,7 +4550,7 @@ func (d dialect) generateExclusionDefinition(exclusion Exclusion) string {
 		definition = fmt.Sprintf("CONSTRAINT %s EXCLUDE USING %s (%s)", d.escapeSQLIdent(exclusion.constraintName), exclusion.indexType, strings.Join(ex, ", "))
 	}
 	if exclusion.where != nil {
-		definition += fmt.Sprintf(" WHERE (%s)", parser.String(exclusion.where))
+		definition += fmt.Sprintf(" WHERE (%s)", d.formatPostgresExpr(exclusion.where))
 	}
 	if exclusion.options.deferrable {
 		definition += " DEFERRABLE"
@@ -5979,7 +5987,7 @@ func (g *Generator) foreignKeysMatchByColumns(fk1, fk2 ForeignKey) bool {
 	}
 
 	// Match by reference table
-	if !g.qualifiedNamesEqual(fk1.referenceTableName, fk2.referenceTableName) {
+	if !g.sameTable(fk1.referenceTableName, fk2.referenceTableName) {
 		return false
 	}
 
@@ -6948,16 +6956,19 @@ func (d dialect) normalizeCheckExprString(expr parser.Expr) string {
 		normalized := normalizeCheckExprForOutput(expr, d.mode)
 		// Unwrap outermost parentheses for consistent output (comparison does this too)
 		normalized = unwrapOutermostParenExpr(normalized)
-		// In quote-aware mode, use formatExprQuoteAware to preserve quoting in column names
-		// In legacy mode, use parser.String for backward compatibility (no quoting in expressions)
-		// unless a name would lose its case
-		if !d.legacyIgnoreQuotes || hasQuotedColumn(normalized) {
-			d.legacyIgnoreQuotes = false
-			return d.formatExprQuoteAware(normalized)
-		}
-		return parser.String(normalized)
+		return d.formatPostgresExpr(normalized)
 	}
 	return parser.String(expr)
+}
+
+// formatPostgresExpr formats an expression for DDL
+func (d dialect) formatPostgresExpr(expr parser.Expr) string {
+	expr = asWritten(expr)
+	if d.legacyIgnoreQuotes && !hasQuotedColumn(expr) {
+		return parser.String(expr)
+	}
+	d.legacyIgnoreQuotes = false
+	return d.formatExprQuoteAware(expr)
 }
 
 // hasQuotedColumn reports whether an expression names a column that needs quotes
@@ -7891,7 +7902,7 @@ func (g *Generator) areSameForeignKeys(foreignKeyA ForeignKey, foreignKeyB Forei
 		}
 	}
 
-	if !g.qualifiedNamesEqual(foreignKeyA.referenceTableName, foreignKeyB.referenceTableName) {
+	if !g.sameTable(foreignKeyA.referenceTableName, foreignKeyB.referenceTableName) {
 		return false
 	}
 

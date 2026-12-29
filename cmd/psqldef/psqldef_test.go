@@ -3035,6 +3035,7 @@ CREATE TRIGGER items_total AFTER UPDATE ON items FOR EACH ROW WHEN (NEW.total > 
 ALTER TABLE items DISABLE TRIGGER items_total;
 CREATE INDEX items_1_total ON items_1 (total);
 COMMENT ON INDEX items_1_total IS 'an index';
+ALTER TABLE items_1 ALTER COLUMN total SET NOT NULL;
 ALTER TABLE items_1 ADD CONSTRAINT items_1_key UNIQUE (total);
 CREATE TABLE refs (total bigint);
 ALTER TABLE refs ADD CONSTRAINT refs_fkey FOREIGN KEY (total) REFERENCES items_1 (total);
@@ -3050,6 +3051,7 @@ COMMENT ON COLUMN items_1.total IS 'it''s the total';
 		"ALTER TABLE items_1 ADD CONSTRAINT items_1_check CHECK ((total >= 0));",
 		"CREATE INDEX items_1_total ON public.items_1 USING btree (total);",
 		"COMMENT ON INDEX items_1_total IS 'an index';",
+		"ALTER TABLE ONLY items_1 ALTER COLUMN total SET NOT NULL;",
 		"ALTER TABLE items_1 ADD CONSTRAINT items_1_key UNIQUE (total);",
 		"COMMENT ON CONSTRAINT items_1_check ON items_1 IS 'a check';",
 		"CREATE STATISTICS public.items_stats ON price, total FROM items;",
@@ -3190,6 +3192,27 @@ func TestPsqldefChangeGeneratedExpressionReferencedByRemovedForeignKey(t *testin
 	schema := fmt.Sprintf(createItems, "a + 1") + "CREATE TABLE refs (g integer);\n"
 	assertApplyOutputWithConfig(t, schema, database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true})
 	assertApplyOutputWithEnableDrop(t, schema, nothingModified)
+}
+
+func TestPsqldefLeavesGeneratedColumnWithExpressionOfPartition(t *testing.T) {
+	resetTestDatabase()
+	schema := `CREATE TABLE items (
+  price integer,
+  total %s STORED
+) PARTITION BY RANGE (price);
+CREATE TABLE items_1 PARTITION OF items%s FOR VALUES FROM (0) TO (10);
+`
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "integer GENERATED ALWAYS AS (price * 2)", " (total GENERATED ALWAYS AS (price * 100) STORED)"))
+	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, "integer GENERATED ALWAYS AS (price * 3)", ""), nothingModified)
+	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, "bigint GENERATED ALWAYS AS (price * 2)", ""), wrapWithTransaction(`ALTER TABLE "public"."items" ALTER COLUMN "total" TYPE bigint;`+"\n"))
+}
+
+func TestPsqldefReferencesToSkippedTableWithoutColumns(t *testing.T) {
+	resetTestDatabase()
+	schema := "CREATE TABLE refs (item integer REFERENCES items);\n"
+	mustPgExec(testDatabaseName, "CREATE TABLE items (id integer PRIMARY KEY);\n"+schema)
+	output := assertApplyOutputWithConfig(t, schema, database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true, SkipTables: []string{"public.items"}})
+	assert.Equal(t, nothingModified, output)
 }
 
 func TestPsqldefLeavesGeneratedColumnItMisreads(t *testing.T) {

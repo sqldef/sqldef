@@ -123,6 +123,8 @@ type GeneratorConfig struct {
 type PostgresGeneratedColumnLimits struct {
 	// NoVirtualSetExpression is set where PostgreSQL has no SET EXPRESSION for a virtual column
 	NoVirtualSetExpression bool
+	// PartitionExpressions is set where a partition has another expression for the column
+	PartitionExpressions bool
 	// Relatives are the tables that inherit the column from the table or the other way around,
 	// partitions aside
 	Relatives []QualifiedName

@@ -287,6 +287,16 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table) ([]statem
 				if change == generatedColumnSetExpression && limits.NoVirtualSetExpression && desiredColumn.generated.generatedType == GeneratedTypeVirtual {
 					change = generatedColumnRecreate
 				}
+				if limits.PartitionExpressions && desiredColumn.generated != nil {
+					if g.haveSameGenerationExpression(current, desired, currentColumn, desiredColumn) {
+						// The partitions keep their expressions through a change of the type
+						continue
+					}
+					slog.Warn("psqldef leaves a generated column as it is, as a partition has an expression of its own for it",
+						"table", current.name.RawString(), "column", currentColumn.name.Name)
+					g.heldBackColumns[desiredColumn] = currentColumn
+					continue
+				}
 				// PostgreSQL drops the column of both tables at once, while the schema has two of them
 				if change != generatedColumnSetExpression && slices.ContainsFunc(limits.Relatives, func(relative QualifiedName) bool { return g.findTableByName(g.currentTables, relative) != nil }) {
 					slog.Warn("psqldef leaves a generated column as it is, as another table inherits it or has it inherited",
@@ -552,7 +562,7 @@ func (g *Generator) releaseConstraintsForSetExpression(current, desired *Table, 
 	return ddls
 }
 
-// releaseColumnDependents drops the policies and the triggers that read a column of a table and the
+// releaseColumnDependents drops the policies, the exclusions and the triggers that read a column of a table and the
 // foreign keys that reference it, which PostgreSQL does not drop along with the column
 func (g *Generator) releaseColumnDependents(table *Table, column Ident) []statement {
 	var ddls []statement
@@ -569,6 +579,16 @@ func (g *Generator) releaseColumnDependents(table *Table, column Ident) []statem
 			ddls = append(ddls, dropPolicyStatement{d: g.dialect, name: policy.name, table: other.name})
 		})
 	}
+	// PostgreSQL drops an exclusion along with a column that is one of its elements only
+	table.exclusions = without(table.exclusions, func(exclusion Exclusion) bool {
+		return g.exclusionReadsColumn(exclusion, column) && !slices.ContainsFunc(exclusion.exclusions, func(pair ExclusionPair) bool {
+			name, ok := pair.expression.(*parser.ColName)
+			return ok && g.identsEqual(name.Name, column)
+		})
+	}, func(exclusion Exclusion) {
+		ddls = append(ddls, g.alterTable(table.name, dropConstraintAction{name: exclusion.constraintName}))
+		g.forgetComments("OBJECT_CONSTRAINT", table.name, exclusion.constraintName)
+	})
 	g.currentTriggers = without(g.currentTriggers, func(trigger *Trigger) bool {
 		return isTable(trigger.tableName) && (g.exprReadsColumn(trigger.when, column) || slices.ContainsFunc(trigger.event, func(event TriggerEvent) bool {
 			return slices.ContainsFunc(event.columns, func(name Ident) bool { return g.identsEqual(name, column) })

@@ -1196,3 +1196,58 @@ RecreateGeneratedColumnOfForeignKeyWithMatchFull:
     ALTER TABLE public.refs DROP COLUMN g;
     ALTER TABLE public.refs ADD COLUMN g integer GENERATED ALWAYS AS (a) STORED;
     ALTER TABLE public.refs ADD CONSTRAINT refs_fkey FOREIGN KEY (g, b) REFERENCES public.items (a, b) MATCH FULL;
+
+RecreateGeneratedColumnReadByExclusionsAndCasts:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (
+      a integer,
+      "B" integer GENERATED ALWAYS AS (a * 2) STORED,
+      r int4range,
+      d date,
+      CONSTRAINT items_key EXCLUDE USING btree ("B" WITH =),
+      CONSTRAINT items_where EXCLUDE USING gist (r WITH &&) WHERE ("B" > 0),
+      CONSTRAINT items_check CHECK ('2020-01-01'::date + a < d OR "B" > 0)
+    );
+  desired: |
+    CREATE TABLE items (
+      a integer,
+      "B" bigint GENERATED ALWAYS AS (a * 2) STORED,
+      r int4range,
+      d date,
+      CONSTRAINT items_key EXCLUDE USING btree ("B" WITH =),
+      CONSTRAINT items_where EXCLUDE USING gist (r WITH &&) WHERE ("B" > 0),
+      CONSTRAINT items_check CHECK ('2020-01-01'::date + a < d OR "B" > 0)
+    );
+  up: |
+    ALTER TABLE public.items DROP CONSTRAINT items_where;
+    ALTER TABLE public.items DROP COLUMN "B";
+    ALTER TABLE public.items ADD COLUMN "B" bigint GENERATED ALWAYS AS (a * 2) STORED;
+    ALTER TABLE public.items ADD CONSTRAINT items_check CHECK ('2020-01-01'::date + a < d OR "B" > 0);
+    ALTER TABLE public.items ADD CONSTRAINT items_key EXCLUDE USING btree ("B" WITH =);
+    ALTER TABLE public.items ADD CONSTRAINT items_where EXCLUDE USING gist (r WITH &&) WHERE ("B" > 0);
+  down: |
+    ALTER TABLE public.items DROP CONSTRAINT items_where;
+    ALTER TABLE public.items DROP COLUMN "B";
+    ALTER TABLE public.items ADD COLUMN "B" integer GENERATED ALWAYS AS (a * 2) STORED;
+    ALTER TABLE public.items ADD CONSTRAINT items_check CHECK ('2020-01-01'::date + a < d OR "B" > 0);
+    ALTER TABLE public.items ADD CONSTRAINT items_key EXCLUDE USING btree ("B" WITH =);
+    ALTER TABLE public.items ADD CONSTRAINT items_where EXCLUDE USING gist (r WITH &&) WHERE ("B" > 0);
+
+RenameTableReferencedWithoutColumns:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (id integer PRIMARY KEY);
+    CREATE TABLE refs (item integer REFERENCES items);
+  desired: |
+    CREATE TABLE products ( -- @renamed from=items
+      id integer PRIMARY KEY
+    );
+    CREATE TABLE refs (item integer REFERENCES products);
+  up: |
+    ALTER TABLE public.items RENAME TO products;
+  down: |
+    CREATE TABLE items (id integer PRIMARY KEY);
+    ALTER TABLE public.refs ADD FOREIGN KEY (item) REFERENCES public.items;
+    ALTER TABLE public.refs DROP CONSTRAINT refs_item_fkey;
+    DROP TABLE public.products;

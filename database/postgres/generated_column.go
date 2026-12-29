@@ -115,8 +115,15 @@ func (d *PostgresDatabase) generatedColumnLimits(table QualifiedName, column str
 			JOIN tables t ON t.oid = i.inhparent
 		)
 		SELECT EXISTS (SELECT 1 FROM pg_constraint c JOIN tables t ON t.oid = c.conrelid WHERE c.contype = 'c')
-			OR EXISTS (SELECT 1 FROM pg_publication_rel p JOIN tables t ON t.oid = p.prrelid)
-	`, name).Scan(&limits.NoVirtualSetExpression); err != nil {
+			OR EXISTS (SELECT 1 FROM pg_publication_rel p JOIN tables t ON t.oid = p.prrelid),
+			(
+				SELECT count(DISTINCT pg_get_expr(d.adbin, d.adrelid)) > 1
+				FROM tables t
+				JOIN pg_class c ON c.oid = t.oid AND (c.relispartition OR c.oid = $1::regclass)
+				JOIN pg_attribute a ON a.attrelid = t.oid AND a.attname = $2 AND a.attgenerated <> ''
+				JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum
+			)
+	`, name, column).Scan(&limits.NoVirtualSetExpression, &limits.PartitionExpressions); err != nil {
 		return limits, err
 	}
 	rows, err := d.db.Query(`
@@ -157,7 +164,7 @@ func (d *PostgresDatabase) columnDependents(table QualifiedName, column string) 
 			FROM pg_inherits i
 			JOIN tables t ON t.oid = i.inhparent
 		), columns AS (
-			SELECT t.oid, t.depth, a.attnum, a.attacl, a.attoptions, a.attstorage, typ.typstorage,
+			SELECT t.oid, t.depth, a.attnum, a.attacl, a.attoptions, a.attstorage, typ.typstorage, a.attnotnull,
 				to_jsonb(a)->>'attcompression' AS attcompression, (to_jsonb(a)->>'attstattarget')::int AS attstattarget,
 				format('ALTER TABLE ONLY %s ALTER COLUMN %I SET', t.oid::regclass, a.attname) AS set_column
 			FROM tables t
@@ -229,6 +236,10 @@ func (d *PostgresDatabase) columnDependents(table QualifiedName, column string) 
 			SELECT 6, depth, 0, 0, format('%s STATISTICS %s', set_column, attstattarget), '', false, '', 0, ''
 			FROM columns
 			WHERE depth > 0 AND attstattarget >= 0
+			UNION ALL
+			SELECT 6, depth, 0, 0, format('%s NOT NULL', set_column), '', false, '', 0, ''
+			FROM columns
+			WHERE depth > 0 AND attnotnull AND NOT (SELECT attnotnull FROM columns WHERE depth = 0)
 			UNION ALL
 			SELECT 7, c.depth, 0, 0, format('GRANT %s (%I) ON TABLE %s TO %s%s', acl.privilege_type, $3::text, c.oid::regclass,
 				CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE acl.grantee::regrole::text END,

@@ -26,7 +26,7 @@ ParseTextCheckConstraint:
   up: |
     ALTER TABLE "public"."test" DROP CONSTRAINT "test_col_check";
   down: |
-    ALTER TABLE "public"."test" ADD CHECK (col <> '');
+    ALTER TABLE "public"."test" ADD CHECK (col <> ''::text);
 CheckConstraintWithReservedWordColumnName:
   desired: |
     CREATE TABLE test (
@@ -336,9 +336,9 @@ CheckConstraint:
     ALTER TABLE "public"."test" ADD CHECK (n3 > 0) NO INHERIT;
     ALTER TABLE "public"."test" ADD CHECK (t1 ~~ 'x');
     ALTER TABLE "public"."test" ADD CHECK (t2 !~~ 'x');
-    ALTER TABLE "public"."test" ADD CHECK (t3 <> '');
+    ALTER TABLE "public"."test" ADD CHECK (t3 <> ''::text);
     ALTER TABLE "public"."test" ADD CHECK (t4::text ~ '[0-9]');
-    ALTER TABLE "public"."test" ADD CHECK (d1 >= '2022-01-01');
+    ALTER TABLE "public"."test" ADD CHECK (d1 >= '2022-01-01'::date);
     ALTER TABLE "public"."test" ADD CHECK (d2 >= '2022-01-01');
   down: |
     ALTER TABLE "public"."test" DROP CONSTRAINT "test_n1_check";
@@ -2714,7 +2714,7 @@ CheckConstraintComparingParenthesizedComparison:
       CONSTRAINT assets_interval_check CHECK ((format = 'animated'::text) = (interval_ms IS NOT NULL))
     );
   up: |
-    ALTER TABLE public.assets ADD CONSTRAINT assets_interval_check CHECK ((format = 'animated') = (interval_ms is not null));
+    ALTER TABLE public.assets ADD CONSTRAINT assets_interval_check CHECK ((format = 'animated'::text) = (interval_ms is not null));
   down: |
     ALTER TABLE public.assets DROP CONSTRAINT assets_interval_check;
 
