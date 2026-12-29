@@ -218,6 +218,9 @@ func (r *enumRecreation) prepare(values []string) string {
 		if dependent.name.IsEmpty() {
 			return "A constraint or an index without a name in " + dependent.table.name.RawString() + " depends on the type."
 		}
+		if r.takesName(dependent) {
+			return "This run adds a constraint or an index without a name to " + dependent.table.name.RawString() + ", which could take the name of " + dependent.name.Name + ". Run again after it."
+		}
 		if dependent.kind != enumDependentIndex {
 			continue
 		}
@@ -337,6 +340,29 @@ func (r *enumRecreation) keepName(dependent enumDependent) {
 			desired.name = dependent.name
 		}
 	}
+}
+
+// takesName reports whether this run adds an unnamed constraint or index, for which PostgreSQL could
+// generate the name of a dropped dependent
+func (r *enumRecreation) takesName(dependent enumDependent) bool {
+	desiredTable := r.findDesiredTable(dependent.table.name)
+	if desiredTable == nil {
+		return false
+	}
+	switch dependent.kind {
+	case enumDependentCheck:
+		current := tableChecks(dependent.table)
+		return slices.ContainsFunc(tableChecks(desiredTable), func(desired *CheckDefinition) bool {
+			return desired.constraintName.IsEmpty() &&
+				!slices.ContainsFunc(current, func(check *CheckDefinition) bool { return r.areSameCheckDefinition(check, desired) })
+		})
+	case enumDependentIndex:
+		return slices.ContainsFunc(desiredTable.indexes, func(desired Index) bool {
+			return desired.name.IsEmpty() && !desired.primary &&
+				!slices.ContainsFunc(dependent.table.indexes, func(index Index) bool { return r.areSameIndexes(desiredTable.columns, index, desired) })
+		})
+	}
+	return false
 }
 
 func tableChecks(table *Table) []*CheckDefinition {

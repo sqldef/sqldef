@@ -1972,3 +1972,28 @@ CheckWithCastToTypeNamedLikeKeyword:
   desired: |
     CREATE TYPE public.position AS ENUM ('a', 'b');
     CREATE TABLE people (label text, CONSTRAINT c CHECK (label::public.position IS NOT NULL));
+
+RemoveEnumValueWithUnnamedConstraintsAndIndexes:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE people (id bigint PRIMARY KEY, email text UNIQUE, mood mood UNIQUE, age int CHECK (age > 0), CHECK (mood = 'ok'), UNIQUE (id, mood));
+    CREATE INDEX ON people (age);
+    CREATE INDEX ON people (id) WHERE mood = 'ok';
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE people (id bigint PRIMARY KEY, email text UNIQUE, mood mood UNIQUE, age int CHECK (age > 0), CHECK (mood = 'ok'), UNIQUE (id, mood));
+    CREATE INDEX ON people (age);
+    CREATE INDEX ON people (id) WHERE mood = 'ok';
+  up: |
+    ALTER TABLE public.people DROP CONSTRAINT people_mood_check;
+    DROP INDEX public.people_id_idx;
+    ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    CREATE TYPE public.mood AS ENUM ('ok');
+    ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    DROP TYPE public.mood_sqldef_old;
+    ALTER TABLE public.people ADD CONSTRAINT people_mood_check CHECK (mood = 'ok');
+    CREATE INDEX people_id_idx ON public.people (id) WHERE mood = 'ok';
+    ANALYZE public.people;
+  down: |
+    ALTER TYPE public.mood ADD VALUE 'sad' BEFORE 'ok';

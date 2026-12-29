@@ -148,6 +148,8 @@ func TestPsqldefEnumRecreationInSecondRun(t *testing.T) {
 	const table = "CREATE TABLE q (id bigint); CREATE TABLE people (id bigint, mood mood); CREATE UNIQUE INDEX people_ok ON people (id) WHERE mood = 'ok';"
 	tests := map[string]struct{ current, desired, first string }{
 		"ConcurrentIndexOfOtherTable": {before + table, after + table + "CREATE INDEX CONCURRENTLY q_id ON q (id);", "CREATE INDEX CONCURRENTLY q_id"},
+		"UnnamedIndexOfSameName":      {before + "CREATE TABLE a (id bigint, m mood); CREATE INDEX a_id_idx ON a (id) WHERE m = 'ok';", after + "CREATE TABLE a (id bigint, m mood); CREATE INDEX ON a (id); CREATE INDEX a_id_idx ON a (id) WHERE m = 'ok';", "CREATE INDEX ON public.a (id);"},
+		"UnnamedCheckOfSameName":      {before + "CREATE TABLE a (id bigint, m mood, CONSTRAINT a_id_check CHECK (m = 'ok' OR id > 1));", after + "CREATE TABLE a (id bigint CHECK (id > 0), m mood, CONSTRAINT a_id_check CHECK (m = 'ok' OR id > 1));", "ADD CHECK (id > 0);"},
 		"ObsoleteTableRename":         {before + "CREATE TABLE old (mood mood); CREATE TABLE people (mood mood);", after + "CREATE TABLE people /* @renamed from=old */ (mood mood);", "DROP TABLE public.old;"},
 	}
 	for name, test := range tests {
