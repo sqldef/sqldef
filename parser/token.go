@@ -19,6 +19,7 @@ package parser
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"unicode"
@@ -87,6 +88,8 @@ type Tokenizer struct {
 	generationDepth int
 	// lastTokens are the tokens before the one being read
 	lastTokens [3]int
+	// previousToken is the token that Scan returned last
+	previousToken int
 
 	buf     string
 	bufPos  int
@@ -805,6 +808,14 @@ func (tkn *Tokenizer) Error(err string) {
 // Scan scans the tokenizer for the next token and returns
 // the token type and an optional value.
 func (tkn *Tokenizer) Scan() (int, string) {
+	typ, val := tkn.scan()
+	if typ != COMMENT {
+		tkn.previousToken = typ
+	}
+	return typ, val
+}
+
+func (tkn *Tokenizer) scan() (int, string) {
 	if tkn.specialComment != nil {
 		// Enter specialComment scan mode.
 		// for scanning such kind of comment: /*! MySQL-specific code */
@@ -930,7 +941,8 @@ func (tkn *Tokenizer) Scan() (int, string) {
 				return int(ch), ""
 			}
 		case '#':
-			if tkn.mode == ParserModePostgres {
+			// PostgreSQL has no such comments, but psqldef takes them where no operator can be
+			if tkn.mode == ParserModePostgres && !slices.Contains([]int{0, ';', ',', '('}, tkn.previousToken) {
 				return tkn.scanCustomOp('#')
 			}
 			return tkn.scanCommentType1("#")
@@ -1755,9 +1767,11 @@ func (tkn *Tokenizer) peekTokens(n int) []peekedToken {
 	savedBufPos := tkn.bufPos
 	savedPeeking := tkn.peeking
 	savedQuoted := tkn.lastIdentifierQuoted
+	savedPrevious := tkn.previousToken
 
 	defer func() {
 		tkn.peeking = savedPeeking
+		tkn.previousToken = savedPrevious
 		tkn.lastChar, tkn.lastSize = savedLastChar, savedLastSize
 		tkn.Position = savedPosition
 		tkn.bufPos = savedBufPos

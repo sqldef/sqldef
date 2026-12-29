@@ -6194,9 +6194,8 @@ func (g *Generator) keepMatchFull(desiredDDLs []DDL, currentTables []*Table, for
 	}
 }
 
-// leaveUnknownReferences takes REFERENCES without columns to a table that is skipped or that the schema
-// lacks out of the foreign keys to compare, as psqldef does not see the foreign keys to the one and drops
-// those to the other
+// leaveUnknownReferences takes REFERENCES without columns to a table that only the database has out of the
+// foreign keys to compare, as psqldef drops the foreign keys to it
 func (g *Generator) leaveUnknownReferences(desiredDDLs, currentDDLs []DDL) {
 	hasTable := func(ddls []DDL, name QualifiedName) bool {
 		return slices.ContainsFunc(ddls, func(ddl DDL) bool {
@@ -6217,9 +6216,11 @@ func (g *Generator) leaveUnknownReferences(desiredDDLs, currentDDLs []DDL) {
 		create.table.foreignKeys = slices.DeleteFunc(create.table.foreignKeys, func(foreignKey ForeignKey) bool {
 			name := foreignKey.referenceTableName
 			if !foreignKey.inline || len(foreignKey.referenceColumns) > 0 ||
-				!skipTables([]string{name.RawString()}, g.config) && (hasTable(desiredDDLs, name) || !hasTable(currentDDLs, name)) {
+				hasTable(desiredDDLs, name) || !hasTable(currentDDLs, name) {
 				return false
 			}
+			slog.Warn("psqldef does not add the foreign key of a column, as the schema lacks the table that it references",
+				"table", create.table.name.RawString(), "column", foreignKey.indexColumns[0].Name, "references", name.RawString())
 			column := g.findColumnByName(create.table.columns, foreignKey.indexColumns[0])
 			if column.references.IsEmpty() {
 				column.references = foreignKey.referenceTableName.Name

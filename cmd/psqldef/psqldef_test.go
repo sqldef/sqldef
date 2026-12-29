@@ -3718,6 +3718,27 @@ func TestPsqldefAddColumnWithReferencesToOtherSchema(t *testing.T) {
 	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, schema, config))
 }
 
+func TestPsqldefAddColumnWithReferencesToSkippedTable(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TABLE items (id integer PRIMARY KEY);\nCREATE TABLE refs (x integer);\n")
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true, SkipTables: []string{`public\.items`}}
+	schema := "CREATE TABLE refs (x integer, z integer REFERENCES items);\n"
+	assert.Contains(t, assertApplyOutputWithConfig(t, schema, config), `REFERENCES "public"."items"`)
+	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, schema, config))
+}
+
+func TestPsqldefCommentsWithHash(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TABLE items (a integer, b integer);")
+	assertApplyOutputWithEnableDrop(t, `# items
+CREATE TABLE items ( # the table
+  a integer, # the first
+  # the second
+  b integer
+);
+`, nothingModified)
+}
+
 func TestPsqldefLeavesInheritedGeneratedColumn(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, `
