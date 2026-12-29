@@ -1301,3 +1301,54 @@ AddReferencesWithTypeOfOtherSchema:
     ALTER TABLE public.items DROP CONSTRAINT items_b_fkey;
     ALTER TABLE public.items DROP COLUMN b;
     ALTER TABLE public.items DROP COLUMN a;
+
+ChangeConstraintOptions:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE moods (a integer, b integer, PRIMARY KEY (a, b));
+    CREATE TABLE items (
+      a integer,
+      b integer,
+      r int4range,
+      CONSTRAINT items_r EXCLUDE USING gist (r WITH &&),
+      CONSTRAINT items_fk FOREIGN KEY (a, b) REFERENCES moods (a, b)
+    );
+  desired: |
+    CREATE TABLE moods (a integer, b integer, PRIMARY KEY (a, b));
+    CREATE TABLE items (
+      a integer,
+      b integer,
+      r int4range,
+      CONSTRAINT items_r EXCLUDE USING gist (r WITH &&) INITIALLY DEFERRED,
+      CONSTRAINT items_fk FOREIGN KEY (a, b) REFERENCES moods (a, b) MATCH FULL
+    );
+  up: |
+    ALTER TABLE public.items DROP CONSTRAINT items_fk;
+    ALTER TABLE public.items DROP CONSTRAINT items_r;
+    ALTER TABLE public.items ADD CONSTRAINT items_r EXCLUDE USING gist (r WITH &&) DEFERRABLE INITIALLY DEFERRED;
+    ALTER TABLE public.items ADD CONSTRAINT items_fk FOREIGN KEY (a, b) REFERENCES public.moods (a, b) MATCH FULL;
+  down: |
+    ALTER TABLE public.items DROP CONSTRAINT items_fk;
+    ALTER TABLE public.items DROP CONSTRAINT items_r;
+    ALTER TABLE public.items ADD CONSTRAINT items_r EXCLUDE USING gist (r WITH &&);
+    ALTER TABLE public.items ADD CONSTRAINT items_fk FOREIGN KEY (a, b) REFERENCES public.moods (a, b);
+
+RecreateUnnamedForeignKeyWithMatchFull:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE moods (a integer, b integer, PRIMARY KEY (a, b));
+    CREATE TABLE items (a integer, b integer, CONSTRAINT items_fk FOREIGN KEY (a, b) REFERENCES moods (a, b) MATCH FULL);
+  desired: |
+    CREATE TABLE moods (a integer, b integer, PRIMARY KEY (a, b));
+    CREATE TABLE items (a integer, b integer, FOREIGN KEY (a, b) REFERENCES moods (a, b) MATCH FULL ON DELETE CASCADE);
+  up: |
+    ALTER TABLE public.items DROP CONSTRAINT items_fk;
+    ALTER TABLE public.items ADD CONSTRAINT items_fk FOREIGN KEY (a, b) REFERENCES public.moods (a, b) MATCH FULL ON DELETE CASCADE;
+  down: |
+    ALTER TABLE public.items DROP CONSTRAINT items_fk;
+    ALTER TABLE public.items ADD CONSTRAINT items_fk FOREIGN KEY (a, b) REFERENCES public.moods (a, b) MATCH FULL;
+
+CheckWithVariadicArray:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE items (s text, CONSTRAINT items_s CHECK (concat_ws(',', VARIADIC ARRAY['a', s]::text[]) <> 'a'));

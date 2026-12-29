@@ -1883,17 +1883,7 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 		// Create a modified ForeignKey with the generated constraint name if needed
 		fkWithName := desiredForeignKey
 		if desiredForeignKey.constraintName.IsEmpty() && !constraintName.IsEmpty() {
-			fkWithName = ForeignKey{
-				constraintName:     constraintName,
-				indexName:          desiredForeignKey.indexName,
-				indexColumns:       desiredForeignKey.indexColumns,
-				referenceTableName: desiredForeignKey.referenceTableName,
-				referenceColumns:   desiredForeignKey.referenceColumns,
-				onDelete:           desiredForeignKey.onDelete,
-				onUpdate:           desiredForeignKey.onUpdate,
-				notForReplication:  desiredForeignKey.notForReplication,
-				constraintOptions:  desiredForeignKey.constraintOptions,
-			}
+			fkWithName.constraintName = constraintName
 		}
 
 		// Use the matched FK from earlier if we found one, otherwise look up by name
@@ -7944,7 +7934,7 @@ func (g *Generator) areSameForeignKeys(foreignKeyA ForeignKey, foreignKeyB Forei
 	if foreignKeyA.notForReplication != foreignKeyB.notForReplication {
 		return false
 	}
-	if foreignKeyA.period != foreignKeyB.period {
+	if foreignKeyA.period != foreignKeyB.period || g.mode == GeneratorModePostgres && foreignKeyA.matchFull != foreignKeyB.matchFull {
 		return false
 	}
 	optsA := foreignKeyA.constraintOptions
@@ -7970,7 +7960,7 @@ func (g *Generator) areSameForeignKeys(foreignKeyA ForeignKey, foreignKeyB Forei
 }
 
 func (g *Generator) areSameExclusions(exclusionA Exclusion, exclusionB Exclusion) bool {
-	if exclusionA.indexType != exclusionB.indexType {
+	if exclusionA.indexType != exclusionB.indexType || exclusionA.options != exclusionB.options {
 		return false
 	}
 	if len(exclusionA.exclusions) != len(exclusionB.exclusions) {

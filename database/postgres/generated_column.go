@@ -12,9 +12,13 @@ import (
 	"github.com/sqldef/sqldef/v3/util"
 )
 
-// isSameGenerationExpression has PostgreSQL store both expressions in a temporary table, which is
-// always rolled back, and compares what it reads back
 func (d *PostgresDatabase) isSameGenerationExpression(table QualifiedName, column, expression string, columns map[string]string) (bool, error) {
+	return d.areSameGenerationExpressions(table, column, "", expression, columns)
+}
+
+// areSameGenerationExpressions has PostgreSQL store both expressions in a temporary table, which is
+// always rolled back, and compares what it reads back. An empty expression is that of the column.
+func (d *PostgresDatabase) areSameGenerationExpressions(table QualifiedName, column, expression, other string, columns map[string]string) (bool, error) {
 	tx, err := d.db.BeginTx(context.Background(), nil)
 	if err != nil {
 		return false, err
@@ -38,7 +42,7 @@ func (d *PostgresDatabase) isSameGenerationExpression(table QualifiedName, colum
 	// A prepared statement cannot hold several statements, which could end the transaction and run in a
 	// dry run
 	addColumn := func(column, expression string) error {
-		statement, err := tx.Prepare(fmt.Sprintf("ALTER TABLE pg_temp.sqldef_generated ADD COLUMN %s %s GENERATED ALWAYS AS (%s) STORED", column, columnType, expression))
+		statement, err := tx.Prepare(fmt.Sprintf("ALTER TABLE pg_temp.sqldef_generated ADD COLUMN %s %s GENERATED ALWAYS AS (%s\n) STORED", column, columnType, expression))
 		if err != nil {
 			return err
 		}
@@ -54,15 +58,25 @@ func (d *PostgresDatabase) isSameGenerationExpression(table QualifiedName, colum
 		`, column).Scan(&text, &tree)
 		return text, notationInTree.ReplaceAllString(tree, ""), err
 	}
-	if err := addColumn("sqldef_current", current); err != nil {
-		return false, err
+	if expression == "" {
+		if err := addColumn("sqldef_current", current); err != nil {
+			return false, err
+		}
 	}
 	for oldName, newName := range util.CanonicalMapIter(columns) {
 		if _, err := tx.Exec(fmt.Sprintf("ALTER TABLE pg_temp.sqldef_generated RENAME COLUMN %s TO %s", pq.QuoteIdentifier(oldName), pq.QuoteIdentifier(newName))); err != nil {
 			return false, err
 		}
 	}
-	if err := addColumn("sqldef_desired", expression); err != nil {
+	if expression != "" {
+		if err := addColumn("sqldef_current", expression); err != nil {
+			return false, err
+		}
+		if current, _, err = storedExpression("sqldef_current"); err != nil {
+			return false, err
+		}
+	}
+	if err := addColumn("sqldef_desired", other); err != nil {
 		if isInvalidExpression(err) {
 			// It reads what this run creates
 			return false, nil
@@ -171,7 +185,26 @@ func (d *PostgresDatabase) generatedColumnLimits(table QualifiedName, column str
 		)
 		ORDER BY 1, 2
 	`, name, column)
-	return limits, err
+	if err != nil {
+		return limits, err
+	}
+	return limits, d.db.QueryRow(`
+		WITH RECURSIVE columns AS (
+			SELECT $1::regclass::oid AS oid
+			UNION
+			SELECT i.inhrelid
+			FROM pg_inherits i
+			JOIN columns c ON c.oid = i.inhparent
+		)
+		SELECT EXISTS (
+			SELECT 1
+			FROM columns c
+			JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = $2 AND NOT a.attisdropped
+			JOIN pg_depend d ON d.refclassid = 'pg_class'::regclass AND d.refobjid = a.attrelid AND d.refobjsubid = a.attnum
+			WHERE d.deptype = 'n' AND d.classid NOT IN ('pg_class'::regclass, 'pg_rewrite'::regclass, 'pg_constraint'::regclass,
+				'pg_trigger'::regclass, 'pg_policy'::regclass, 'pg_statistic_ext'::regclass, 'pg_attrdef'::regclass)
+		)
+	`, name, column).Scan(&limits.OtherReaders)
 }
 
 func (d *PostgresDatabase) queryNames(query string, args ...any) ([]QualifiedName, error) {
@@ -305,9 +338,9 @@ func (d *PostgresDatabase) columnDependents(table QualifiedName, column string) 
 			SELECT 10, c.depth, 0, 0, format('ALTER TABLE ONLY %s %s TRIGGER %I', c.oid::regclass,
 				CASE t.tgenabled WHEN 'D' THEN 'DISABLE' WHEN 'R' THEN 'ENABLE REPLICA' ELSE 'ENABLE ALWAYS' END, t.tgname), '', false, 'trigger', c.oid, t.tgname::text
 			FROM columns c
-			JOIN pg_trigger t ON t.tgrelid = c.oid AND (NOT t.tgisinternal OR t.tgparentid <> 0) AND t.tgenabled <> 'O'
+			JOIN pg_trigger t ON t.tgrelid = c.oid AND (NOT t.tgisinternal OR (to_jsonb(t)->>'tgparentid')::oid <> 0) AND t.tgenabled <> 'O'
 			-- The trigger of a partition depends on that of the partitioned table alone
-			JOIN pg_trigger read ON read.oid = t.oid OR t.tgparentid <> 0 AND read.tgname = t.tgname
+			JOIN pg_trigger read ON read.oid = t.oid OR (to_jsonb(t)->>'tgparentid')::oid <> 0 AND read.tgname = t.tgname
 			JOIN dependents d ON d.classid = 'pg_trigger'::regclass AND d.objid = read.oid
 			UNION ALL
 			SELECT 11, 0, 0, 0, format('COMMENT ON POLICY %I ON %s IS %L', p.polname, p.polrelid::regclass, obj_description(p.oid, 'pg_policy')), '', false, 'policy', p.polrelid, p.polname::text

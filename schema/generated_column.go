@@ -80,6 +80,14 @@ func (g *Generator) haveSameGenerationExpression(currentTable, desiredTable *Tab
 		}
 		var err error
 		same, err = g.config.PostgresIsSameGenerationExpression(currentTable.name, current.name.Name, g.formatGenerationExpression(desiredExpr), renames)
+		if err == nil && !same && desired.generated.source != "" {
+			// The parser may have misread it
+			same, err = g.config.PostgresIsSameGenerationExpression(currentTable.name, current.name.Name, desired.generated.source, renames)
+			if err == nil && !same {
+				faithful, err := g.config.PostgresAreSameGenerationExpressions(currentTable.name, current.name.Name, desired.generated.source, g.formatGenerationExpression(desiredExpr), renames)
+				desired.generated.misread = err == nil && !faithful
+			}
+		}
 		if err == nil {
 			g.sameGenerationExpressions[desired.generated] = same
 			return same
@@ -292,8 +300,8 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table) ([]statem
 				reason := ""
 				if limits.PartitionExpressions && desiredColumn.generated != nil {
 					reason = "a partition has an expression of its own for it"
-				} else if change == generatedColumnRecreate && slices.ContainsFunc(limits.Readers, func(reader QualifiedName) bool { return !g.managesRelation(reader) }) {
-					reason = "a table or view that psqldef doesn't manage reads it"
+				} else if change == generatedColumnRecreate && (limits.OtherReaders || slices.ContainsFunc(limits.Readers, func(reader QualifiedName) bool { return !g.managesRelation(reader) })) {
+					reason = "something that psqldef doesn't create again reads it"
 				}
 				if reason != "" {
 					if currentColumn.generated != nil && desiredColumn.generated != nil && currentColumn.generated.generatedType == desiredColumn.generated.generatedType &&
@@ -464,6 +472,9 @@ func (g *Generator) appendGeneratedColumnExpression(ddls []statement, currentTab
 func (d dialect) generatedColumnExpr(generated *Generated) string {
 	if d.mode != GeneratorModePostgres {
 		return generated.expr
+	}
+	if generated.misread {
+		return generated.source
 	}
 	return d.formatGenerationExpression(generated.exprAST)
 }

@@ -4565,18 +4565,18 @@ column_definition_type:
   }
 | column_definition_type GENERATED identity_behavior AS '(' expression ')' VIRTUAL
   {
-    $1.Generated = &GeneratedColumn{Expr: $6, GeneratedType: "VIRTUAL"}
+    $1.Generated = &GeneratedColumn{Expr: $6, GeneratedType: "VIRTUAL", Source: yylex.(*Tokenizer).takeGenerationSource()}
     $$ = $1
   }
 | column_definition_type GENERATED identity_behavior AS '(' expression ')' STORED
   {
-    $1.Generated = &GeneratedColumn{Expr: $6, GeneratedType: "STORED"}
+    $1.Generated = &GeneratedColumn{Expr: $6, GeneratedType: "STORED", Source: yylex.(*Tokenizer).takeGenerationSource()}
     $$ = $1
   }
 // SQLite3: trailing VIRTUAL/STORED is optional and defaults to VIRTUAL
 | column_definition_type GENERATED identity_behavior AS '(' expression ')'
   {
-    $1.Generated = &GeneratedColumn{Expr: $6, GeneratedType: "VIRTUAL"}
+    $1.Generated = &GeneratedColumn{Expr: $6, GeneratedType: "VIRTUAL", Source: yylex.(*Tokenizer).takeGenerationSource()}
     $$ = $1
   }
 // for PostgreSQL

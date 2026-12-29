@@ -737,7 +737,7 @@ func castArrayElements(array *parser.ArrayConstructor, arrayType *parser.Convert
 		}
 		return normalizeExpr(&parser.CastExpr{Expr: element, Type: elementType}, mode)
 	})
-	return &parser.ArrayConstructor{Elements: elements}
+	return &parser.ArrayConstructor{Elements: elements, Variadic: array.Variadic}
 }
 
 // isUnsizedStringCastType reports whether a cast is to text or character varying without a length,
@@ -866,7 +866,7 @@ func normalizeExpr(expr parser.Expr, mode GeneratorMode) parser.Expr {
 		elements := util.TransformSlice(e.Elements, func(elem parser.Expr) parser.Expr {
 			return normalizeExpr(elem, mode)
 		})
-		return &parser.ArrayConstructor{Elements: elements}
+		return &parser.ArrayConstructor{Elements: elements, Variadic: e.Variadic}
 	case *parser.FuncExpr:
 		funcName := strings.ToLower(e.Name.Name)
 		// For PostgreSQL, normalize date/time function calls to keywords
@@ -2274,7 +2274,7 @@ func normalizeComparisonExpr(e *parser.ComparisonExpr, mode GeneratorMode, recur
 			if forComparison {
 				normalizedElements = sortAndDeduplicateValues(normalizedElements)
 			}
-			right = &parser.ArrayConstructor{Elements: normalizedElements}
+			right = &parser.ArrayConstructor{Elements: normalizedElements, Variadic: arrayConst.Variadic}
 		}
 
 		// PostgreSQL folds a single-element IN into a scalar comparison (IN ('a') becomes

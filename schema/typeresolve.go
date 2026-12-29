@@ -363,7 +363,7 @@ func (tc *typeContext) resolveNode(expr parser.Expr, scope columnScope) (parser.
 		if array, ok := e.Expr.(*parser.ArrayConstructor); ok && isArrayType && len(array.Elements) > 0 {
 			if to, ok := tc.castType(e.Type); ok {
 				// PostgreSQL casts the elements of ARRAY[...]::t[] to t, each but those of t already
-				resolved := &parser.ArrayConstructor{Elements: util.TransformSlice(array.Elements, func(element parser.Expr) parser.Expr {
+				resolved := &parser.ArrayConstructor{Variadic: array.Variadic, Elements: util.TransformSlice(array.Elements, func(element parser.Expr) parser.Expr {
 					var cast parser.Expr = &parser.CastExpr{Expr: element, Type: elementType}
 					switch element := element.(type) {
 					case *parser.ArrayConstructor:

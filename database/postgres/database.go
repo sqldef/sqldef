@@ -83,6 +83,7 @@ func (d *PostgresDatabase) SetGeneratorConfig(config database.GeneratorConfig) {
 	config.PostgresGeneratedColumnLimits = d.generatedColumnLimits
 	config.PostgresColumnDependents = d.columnDependents
 	config.PostgresIsSameGenerationExpression = d.isSameGenerationExpression
+	config.PostgresAreSameGenerationExpressions = d.areSameGenerationExpressions
 	d.generatorConfig = config
 	// Sync TargetSchema to d.config for backward compatibility
 	// (other methods read from d.config.TargetSchema)

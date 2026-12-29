@@ -127,6 +127,7 @@ func parseDDL(mode GeneratorMode, ddl string, stmt parser.Statement, defaultSche
 					notForReplication:  stmt.ForeignKey.NotForReplication,
 					constraintOptions:  constraintOptions,
 					period:             stmt.ForeignKey.Period,
+					matchFull:          stmt.ForeignKey.Match.Name == "MATCH FULL",
 				},
 			}, nil
 		} else if stmt.Action == parser.AddExclusion {
@@ -1085,6 +1086,7 @@ func parseGenerated(genc *parser.GeneratedColumn) *Generated {
 	return &Generated{
 		expr:          parser.String(genc.Expr),
 		exprAST:       genc.Expr,
+		source:        genc.Source,
 		generatedType: typ,
 	}
 }

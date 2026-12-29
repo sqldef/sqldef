@@ -236,6 +236,7 @@ func (p PostgresParser) parseGenerationExpressionsApart(statement string) ([]dat
 	}
 	tokens := scanned.Tokens
 	var expressions []parser.Expr
+	var sources []string
 	var rest strings.Builder
 	copied := 0
 	for i := 3; i < len(tokens); i++ {
@@ -261,6 +262,7 @@ func (p PostgresParser) parseGenerationExpressionsApart(statement string) ([]dat
 			return nil, err
 		}
 		expressions = append(expressions, expr)
+		sources = append(sources, strings.TrimSpace(statement[start:end]))
 		rest.WriteString(statement[copied:start])
 		rest.WriteString("NULL")
 		copied = end
@@ -285,8 +287,8 @@ func (p PostgresParser) parseGenerationExpressionsApart(statement string) ([]dat
 			if len(expressions) == 0 {
 				return nil, errors.New("a generation expression is missing")
 			}
-			column.Type.Generated.Expr = expressions[0]
-			expressions = expressions[1:]
+			column.Type.Generated.Expr, column.Type.Generated.Source = expressions[0], sources[0]
+			expressions, sources = expressions[1:], sources[1:]
 		}
 	}
 	if len(expressions) > 0 {

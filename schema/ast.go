@@ -623,6 +623,8 @@ type DomainConstraint struct {
 type Generated struct {
 	expr          string
 	exprAST       parser.Expr // preserved for dependency analysis (function calls in the expression)
+	source        string      // the expression as written, if known
+	misread       bool        // exprAST has another meaning than source
 	generatedType GeneratedType
 }
 

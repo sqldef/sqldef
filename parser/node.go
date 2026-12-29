@@ -1239,6 +1239,8 @@ type Sequence struct {
 type GeneratedColumn struct {
 	Expr          Expr
 	GeneratedType string
+	// Source is the expression as written after GENERATED ALWAYS AS, if the generic parser read it
+	Source string
 }
 
 type IdentityOpt struct {

@@ -3231,6 +3231,26 @@ ALTER TABLE "public"."refs" ADD CONSTRAINT "refs_id" FOREIGN KEY ("id") REFERENC
 `))
 }
 
+func TestPsqldefGeneratedColumnThatParserMisreads(t *testing.T) {
+	resetTestDatabase()
+	schema := "CREATE TABLE items (s text, code text GENERATED ALWAYS AS (s || U&'\\%s') STORED);\n"
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "0041"))
+	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, "0041"), nothingModified)
+	desired := fmt.Sprintf(schema, "0042")
+	assert.Contains(t, assertApplyOutputWithConfig(t, desired, database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}), `(s || U&'\0042')`)
+	assertApplyOutputWithEnableDrop(t, desired, nothingModified)
+}
+
+func TestPsqldefLeavesGeneratedColumnReadByPublication(t *testing.T) {
+	if version, _, _ := strings.Cut(mustGetServerVersion(), "."); version < "18" {
+		t.Skip("PostgreSQL publishes generated columns since 18")
+	}
+	resetTestDatabase()
+	schema := "CREATE TABLE items (id integer PRIMARY KEY, price integer, total %s STORED);\n"
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "integer GENERATED ALWAYS AS (price * 2)")+"CREATE PUBLICATION sales FOR TABLE items (id, total);\n")
+	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, "bigint GENERATED ALWAYS AS (price * 3)"), nothingModified)
+}
+
 func TestPsqldefLeavesInheritedGeneratedColumn(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, `

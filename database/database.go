@@ -115,6 +115,10 @@ type GeneratorConfig struct {
 	// Nil in offline mode.
 	PostgresIsSameGenerationExpression func(table QualifiedName, column, expression string, columns map[string]string) (bool, error)
 
+	// PostgreSQL-specific: whether PostgreSQL would store the same expression for two expressions of a
+	// generated column of the database. Nil in offline mode.
+	PostgresAreSameGenerationExpressions func(table QualifiedName, column, a, b string, columns map[string]string) (bool, error)
+
 	// PostgreSQL-specific: the generated columns, as schema.table.column, whose expression psqldef
 	// can't read. They are exported as regular columns and left as they are.
 	PostgresUnreadableGeneratedColumns map[string]bool
@@ -131,6 +135,9 @@ type PostgresGeneratedColumnLimits struct {
 	// Readers are the tables with a foreign key to the column and the views that read it, which
 	// PostgreSQL does not drop the column with
 	Readers []QualifiedName
+	// OtherReaders is set where something else that psqldef can't create again keeps the column from
+	// being dropped, such as a function with an SQL body or a publication
+	OtherReaders bool
 }
 
 // PostgresColumnDependent is a statement that brings back what is dropped with a column
