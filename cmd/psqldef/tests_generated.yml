@@ -1251,3 +1251,53 @@ RenameTableReferencedWithoutColumns:
     ALTER TABLE public.refs ADD FOREIGN KEY (item) REFERENCES public.items;
     ALTER TABLE public.refs DROP CONSTRAINT refs_item_fkey;
     DROP TABLE public.products;
+
+AddExpressionsWithQuotedTypes:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE "Mood" AS ENUM ('a', 'b');
+    CREATE TABLE items (m "Mood");
+  desired: |
+    CREATE TYPE "Mood" AS ENUM ('a', 'b');
+    CREATE TABLE items (
+      m "Mood",
+      a boolean GENERATED ALWAYS AS (m = 'a'::"Mood") STORED,
+      b boolean GENERATED ALWAYS AS (m = 'b'::public."Mood") STORED,
+      CONSTRAINT items_m CHECK (m <> 'a'::"Mood")
+    );
+  up: |
+    ALTER TABLE public.items ADD COLUMN a boolean GENERATED ALWAYS AS (m = 'a'::"Mood") STORED;
+    ALTER TABLE public.items ADD COLUMN b boolean GENERATED ALWAYS AS (m = 'b'::public."Mood") STORED;
+    ALTER TABLE public.items ADD CONSTRAINT items_m CHECK (m <> 'a'::"Mood");
+  down: |
+    ALTER TABLE public.items DROP CONSTRAINT items_m;
+    ALTER TABLE public.items DROP COLUMN b;
+    ALTER TABLE public.items DROP COLUMN a;
+
+DeferrableExclusionWithUnquotedName:
+  legacy_ignore_quotes: true
+  desired: |
+    CREATE TABLE items (r int4range, CONSTRAINT items_r EXCLUDE USING gist (r WITH &&) DEFERRABLE);
+
+AddReferencesWithTypeOfOtherSchema:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE SCHEMA s;
+    CREATE TYPE s.mood AS ENUM ('a');
+    CREATE TABLE moods (m s.mood PRIMARY KEY);
+    CREATE TABLE items (id integer);
+  desired: |
+    CREATE SCHEMA s;
+    CREATE TYPE s.mood AS ENUM ('a');
+    CREATE TABLE moods (m s.mood PRIMARY KEY);
+    CREATE TABLE items (id integer, a s.mood REFERENCES moods, b s.mood REFERENCES moods (m));
+  up: |
+    ALTER TABLE public.items ADD COLUMN a s.mood;
+    ALTER TABLE public.items ADD COLUMN b s.mood;
+    ALTER TABLE public.items ADD FOREIGN KEY (a) REFERENCES public.moods;
+    ALTER TABLE public.items ADD FOREIGN KEY (b) REFERENCES public.moods (m);
+  down: |
+    ALTER TABLE public.items DROP CONSTRAINT items_a_fkey;
+    ALTER TABLE public.items DROP CONSTRAINT items_b_fkey;
+    ALTER TABLE public.items DROP COLUMN b;
+    ALTER TABLE public.items DROP COLUMN a;

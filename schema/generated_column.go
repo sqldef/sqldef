@@ -266,8 +266,10 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table) ([]statem
 		current, desired *Column
 	}
 	var releases []release
+	desiredCurrents := map[*Column]bool{}
 	for _, desiredColumn := range getSortedColumns(desired.columns) {
 		if currentColumn := g.currentColumn(current, desiredColumn); currentColumn != nil {
+			desiredCurrents[currentColumn] = true
 			if g.config.PostgresUnreadableGeneratedColumns[current.name.Schema.Name+"."+current.name.Name.Name+"."+currentColumn.name.Name] {
 				g.heldBackColumns[desiredColumn] = currentColumn
 				continue
@@ -310,8 +312,8 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table) ([]statem
 	}
 	if g.config.EnableDrop {
 		for _, column := range getSortedColumns(current.columns) {
-			kept := slices.ContainsFunc(releases, func(r release) bool { return r.current == column })
-			if !kept && column.generated != nil && g.readsReplacedColumn(current, desired, column) {
+			// A column left as it is stays, and PostgreSQL refuses the change of the column it reads
+			if !desiredCurrents[column] && column.generated != nil && g.readsReplacedColumn(current, desired, column) {
 				releases = append(releases, release{change: generatedColumnRecreate, current: column})
 			}
 		}

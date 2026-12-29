@@ -4288,7 +4288,7 @@ column_type:
   }
 | ID '.' ID
   {
-    $$ = ColumnType{Type: $1.Name + "." + $3.Name}
+    $$ = ColumnType{Type: $1.Name + "." + $3.Name, QualifiedTypeName: collationNamePart(yylex, $1) + "." + collationNamePart(yylex, $3)}
   }
 | ID '.' ID '(' type_modifier_list ')'
   {
@@ -5312,10 +5312,14 @@ character_cast_opt:
     } else {
       // A type of pg_catalog is named as PostgreSQL writes it
       typeName := $2.Type
-      if base, ok := strings.CutPrefix(typeName, "pg_catalog."); ok {
+      if $2.TypeIdent.Quoted {
+        typeName = castTypeName(yylex, $2.TypeIdent)
+      } else if base, ok := strings.CutPrefix(typeName, "pg_catalog."); ok {
         typeName = PostgresTypeName(base)
       } else if !strings.Contains(typeName, ".") {
         typeName = PostgresTypeName(typeName)
+      } else if $2.QualifiedTypeName != "" {
+        typeName = $2.QualifiedTypeName
       }
       // The time zone follows the precision, as in timestamp(3) with time zone
       timeZone := ""

@@ -140,6 +140,10 @@ type Generator struct {
 	currentSequences []*CreateSequence
 	sequenceUsers    []sequenceUser // in the current schema
 
+	// foreignKeysToSkippedTables are the current foreign keys, by the table that has them, that the
+	// filters leave out along with the table they reference, while the desired table may declare them
+	foreignKeysToSkippedTables map[string][]ForeignKey
+
 	desiredPartitionOfs []*CreatePartitionOf
 	currentPartitionOfs []*CreatePartitionOf
 
@@ -221,6 +225,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 		return nil, err
 	}
 	sequenceUsers := collectSequenceUsers(currentDDLs, mode)
+	foreignKeysToSkippedTables := collectForeignKeysToSkippedTables(currentDDLs, config)
 	currentDDLs = FilterObjects(currentDDLs, config, mode, defaultSchema)
 	currentDDLs = FilterSchemas(currentDDLs, config)
 	currentDDLs = FilterPrivileges(currentDDLs, config)
@@ -297,6 +302,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	// Build index-to-table mapping before any tables are dropped
 	generator.buildIndexToTableMap()
 	generator.sequenceUsers = sequenceUsers
+	generator.foreignKeysToSkippedTables = foreignKeysToSkippedTables
 	for _, user := range collectSequenceUsers(desiredDDLs, mode) {
 		if user.serial && generator.findSequenceByName(generator.desiredSequences, user.sequence) != nil {
 			return nil, fmt.Errorf("CREATE SEQUENCE %s declares the sequence that the serial column %s.%s creates", user.sequence.RawString(), user.table.RawString(), user.column.Name)
@@ -716,7 +722,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 
 		// Table is expected to exist. Drop exclusion constraints.
 		for _, exclusion := range currentTable.exclusions {
-			if slices.Contains(convertExclusionToConstraintNames(desiredTable.exclusions), exclusion.constraintName) {
+			if g.findExclusionByName(desiredTable.exclusions, exclusion.constraintName) != nil {
 				continue // Exclusion constraint is expected to exist.
 			}
 
@@ -1832,11 +1838,8 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 	}
 
 	// Examine each foreign key
+	currentForeignKeys := slices.Concat(currentTable.foreignKeys, g.foreignKeysToSkippedTables[currentTable.name.RawString()])
 	for _, desiredForeignKey := range desired.table.foreignKeys {
-		if g.mode == GeneratorModePostgres && skipTables([]string{desiredForeignKey.referenceTableName.RawString()}, g.config) {
-			// The current one is left out along with the table it references
-			continue
-		}
 		// Auto-generate constraint name if not specified
 		constraintName := desiredForeignKey.constraintName
 		var matchedCurrentFK *ForeignKey
@@ -1847,7 +1850,7 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 			// databases auto-generate names (e.g., MySQL's "books_ibfk_1", PostgreSQL's
 			// "table_column_fkey", or MSSQL's "FK__posts__user_id__...") but the user's
 			// schema doesn't specify a name.
-			matchedCurrentFK = g.findForeignKeyByColumns(currentTable.foreignKeys, desiredForeignKey)
+			matchedCurrentFK = g.findForeignKeyByColumns(currentForeignKeys, desiredForeignKey)
 			if matchedCurrentFK != nil {
 				// Use the existing constraint name from the current state
 				constraintName = matchedCurrentFK.constraintName
@@ -1887,7 +1890,7 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 		// Use the matched FK from earlier if we found one, otherwise look up by name
 		currentForeignKey := matchedCurrentFK
 		if currentForeignKey == nil {
-			currentForeignKey = g.findForeignKeyByName(currentTable.foreignKeys, constraintName)
+			currentForeignKey = g.findForeignKeyByName(currentForeignKeys, constraintName)
 		}
 		if currentForeignKey != nil {
 			// Drop and add foreign key as needed.
@@ -2326,7 +2329,7 @@ func (g *Generator) generateDDLsForAddExclusion(tableName QualifiedName, desired
 	// Examine indexes in desiredTable to delete obsoleted indexes later
 	desiredTable := g.findTableByName(g.desiredTables, tableName)
 	// Only add to desiredTable.exclusions if it doesn't already exist (it may have been pre-populated from aggregation)
-	if !slices.Contains(convertExclusionToConstraintNames(desiredTable.exclusions), desiredExclusion.constraintName) {
+	if g.findExclusionByName(desiredTable.exclusions, desiredExclusion.constraintName) == nil {
 		desiredTable.exclusions = append(desiredTable.exclusions, desiredExclusion)
 	}
 
@@ -8065,14 +8068,6 @@ func convertIndexesToIndexNames(indexes []Index) []string {
 	return indexNames
 }
 
-func convertExclusionToConstraintNames(exclusions []Exclusion) []Ident {
-	constraintNames := []Ident{}
-	for _, exclusion := range exclusions {
-		constraintNames = append(constraintNames, exclusion.constraintName)
-	}
-	return constraintNames
-}
-
 func convertForeignKeysToIndexNames(foreignKeys []ForeignKey) []string {
 	indexNames := []string{}
 	for _, foreignKey := range foreignKeys {
@@ -8483,6 +8478,17 @@ func createdObjectNames(ddls []DDL, config database.GeneratorConfig) map[string]
 		}
 	}
 	return names
+}
+
+func collectForeignKeysToSkippedTables(ddls []DDL, config database.GeneratorConfig) map[string][]ForeignKey {
+	foreignKeys := map[string][]ForeignKey{}
+	for _, ddl := range ddls {
+		if add, ok := ddl.(*AddForeignKey); ok && skipTables([]string{add.foreignKey.referenceTableName.RawString()}, config) {
+			table := add.tableName.RawString()
+			foreignKeys[table] = append(foreignKeys[table], add.foreignKey)
+		}
+	}
+	return foreignKeys
 }
 
 func FilterTables(ddls []DDL, config database.GeneratorConfig) []DDL {

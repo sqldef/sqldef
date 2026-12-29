@@ -592,7 +592,9 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 
 		// Clear the references field from the column since it's now represented as a foreign key
 		// This prevents it from being used for type qualification
-		column.references = Ident{}
+		if mode != GeneratorModePostgres || !strings.HasSuffix(column.references.Name, ".") {
+			column.references = Ident{}
+		}
 		column.referenceDeferrable = nil
 		column.referenceInitiallyDeferred = nil
 	}

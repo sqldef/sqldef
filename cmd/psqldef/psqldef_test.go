@@ -3195,6 +3195,9 @@ func TestPsqldefChangeGeneratedExpressionReferencedByRemovedForeignKey(t *testin
 }
 
 func TestPsqldefLeavesGeneratedColumnWithExpressionOfPartition(t *testing.T) {
+	if strings.HasPrefix(mustGetServerVersion(), "13.") {
+		t.Skip("PostgreSQL 13 has no generated columns in partitions")
+	}
 	resetTestDatabase()
 	schema := `CREATE TABLE items (
   price integer,
@@ -3205,6 +3208,35 @@ CREATE TABLE items_1 PARTITION OF items%s FOR VALUES FROM (0) TO (10);
 	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "integer GENERATED ALWAYS AS (price * 2)", " (total GENERATED ALWAYS AS (price * 100) STORED)"))
 	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, "integer GENERATED ALWAYS AS (price * 3)", ""), nothingModified)
 	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, "bigint GENERATED ALWAYS AS (price * 2)", ""), wrapWithTransaction(`ALTER TABLE "public"."items" ALTER COLUMN "total" TYPE bigint;`+"\n"))
+}
+
+func TestPsqldefKeepsLeftGeneratedColumnReadingChangedColumn(t *testing.T) {
+	if strings.HasPrefix(mustGetServerVersion(), "13.") {
+		t.Skip("PostgreSQL 13 has no generated columns in partitions")
+	}
+	resetTestDatabase()
+	schema := `CREATE TABLE items (
+  id integer,
+  price %s,
+  total integer GENERATED ALWAYS AS (price * 2) STORED
+) PARTITION BY RANGE (id);
+CREATE TABLE items_1 PARTITION OF items%s FOR VALUES FROM (0) TO (10);
+`
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "integer", " (total GENERATED ALWAYS AS (price * 100) STORED)"))
+	tu.WriteFile("schema.sql", fmt.Sprintf(schema, "bigint", ""))
+	out := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "--dry-run", "--file", "schema.sql")...)
+	assert.NotContains(t, out, "DROP COLUMN")
+}
+
+func TestPsqldefAddsReferencesToSkippedTable(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TABLE items (id integer PRIMARY KEY);\nCREATE TABLE refs (id integer);\n")
+	config := database.GeneratorConfig{LegacyIgnoreQuotes: true, TargetTables: []string{`public\.refs`}}
+	schema := "CREATE TABLE refs (id integer, item integer REFERENCES items (id), CONSTRAINT refs_id FOREIGN KEY (id) REFERENCES items (id));\n"
+	output := assertApplyOutputWithConfig(t, schema, config)
+	assert.Contains(t, output, `FOREIGN KEY ("item") REFERENCES "public"."items"`)
+	assert.Contains(t, output, `CONSTRAINT "refs_id" FOREIGN KEY`)
+	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, schema, config))
 }
 
 func TestPsqldefReferencesToSkippedTableWithoutColumns(t *testing.T) {
