@@ -553,7 +553,12 @@ The statements that create the type again are only shown as `-- Skipped:` in the
 - The expression of a dependent CHECK constraint, default or index would lose quotes or casts, such as `ARRAY['active'::status]`. Write `status IN ('active')` instead of `status = ANY (ARRAY['active'::status])`.
 - An object that the configuration excludes, such as a table in `skip_tables`, depends on the type.
 
-The migration fails and is rolled back when an object that psqldef does not see depends on the type, such as a composite type, a table outside `target_schema`, a child table made with `INHERITS`, or a function whose body is not a string.
+The migration fails and is rolled back, rather than skipped, when psqldef does not see that an object depends on the type:
+
+- A composite type, a table outside `target_schema`, a child table made with `INHERITS`, or a function whose body is not a string.
+- A view with `--skip-view`, or a partitioned table with `--skip-partition`.
+- A generated column or a partition key that the schema file does not declare.
+- An expression with a chain of casts such as `'active'::status::text`, or one in a schema file that only the fallback parser reads.
 
 ### Enum Type Renaming
 

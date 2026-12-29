@@ -1834,7 +1834,6 @@ func PostgresFunctionReferences(sql string) [][]string {
 	skipped, afterArguments := false, false
 	for {
 		typ, val := tkn.scanSkippingComments()
-		word := strings.ToLower(val)
 		switch {
 		case typ == 0 || typ == LEX_ERROR:
 			return names
@@ -1844,11 +1843,11 @@ func PostgresFunctionReferences(sql string) [][]string {
 			depth--
 			afterArguments = true
 		case depth == 0:
-			if afterArguments && word != "returns" && word != "table" {
+			if afterArguments && typ != RETURNS && typ != TABLE {
 				return names
 			}
 		case prev == '(' || prev == ',':
-			if word == "in" || word == "out" || word == "inout" || word == "variadic" {
+			if typ == IN || typ == OUT || typ == INOUT || typ == VARIADIC {
 				continue
 			}
 			skipped = true

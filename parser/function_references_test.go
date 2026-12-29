@@ -10,7 +10,7 @@ func TestPostgresFunctionReferences(t *testing.T) {
 		`CREATE FUNCTION public.mood(mood text, IN a s."Mood", s.mood, OUT status integer) RETURNS SETOF v AS $$ x $$`: {
 			{"text"}, {"s", "Mood"}, {"integer"},
 		},
-		`CREATE FUNCTION f(a text DEFAULT 'ok'::public.mood) RETURNS TABLE(id integer, m mood) LANGUAGE sql AS $$ x $$`: {
+		`CREATE FUNCTION f(a text DEFAULT 'ok'::public.mood) RETURNS TABLE(id integer, "in" mood) LANGUAGE sql AS $$ x $$`: {
 			{"text"}, {"default"}, {"::"}, {"public", "mood"}, {"integer"}, {"mood"},
 		},
 	} {

@@ -328,6 +328,8 @@ func (r *enumRecreation) losesText(expr parser.Expr) bool {
 		switch node := node.(type) {
 		case *parser.ColName:
 			return r.legacyIgnoreQuotes && parser.PostgresTypeNameNeedsQuotes(node.Name.Name)
+		case *parser.FuncExpr:
+			return r.legacyIgnoreQuotes && node.Name.Name != strings.ToLower(node.Name.Name)
 		case *parser.CastExpr:
 			return r.desired.name.Name.Quoted && r.namesOneOf([]QualifiedName{r.desired.name}, node.Type.Type)
 		case *parser.SQLVal:
@@ -497,7 +499,7 @@ func indexExpressions(index Index) []parser.Expr {
 }
 
 func (r *enumRecreation) concernsView(view *View) bool {
-	if r.namedIn(view.definition) {
+	if r.namedIn(view.definition) || slices.ContainsFunc(view.indexes, func(index Index) bool { return r.concernsIndex(view.name, index) }) {
 		return true
 	}
 	deps := extractViewDependencies(view.definition, r.defaultSchema, r.mode, r.legacyIgnoreQuotes, r.config.MysqlLowerCaseTableNames)
