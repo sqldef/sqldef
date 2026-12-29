@@ -3967,6 +3967,19 @@ COMMENT ON CONSTRAINT items_key ON items IS 'constraint';
 	}
 }
 
+func TestPsqldefChangeGenerationExpressionThatParserMisreads(t *testing.T) {
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	schema := "CREATE TABLE items (a integer, t text, g double precision GENERATED ALWAYS AS (%s) STORED, h boolean GENERATED ALWAYS AS (%s) STORED);\n"
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "a / 2", "t BETWEEN 'a' AND 'b'"))
+	for _, expressions := range [][]any{{"a / float8 '2'", "t BETWEEN SYMMETRIC 'a' AND 'b'"}, {"items.a / 2", "t BETWEEN 'a' AND 'b'"}} {
+		output := assertApplyOutputWithConfig(t, fmt.Sprintf(schema, expressions...), config)
+		assert.Contains(t, output, "a / ")
+		assert.Contains(t, output, "BETWEEN")
+		assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, expressions...), config))
+	}
+}
+
 func TestPsqldefCollationOfLiteralInGeneratedColumn(t *testing.T) {
 	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
 	schema := `CREATE TABLE items (name text, g boolean GENERATED ALWAYS AS (name < 'x'::text%s) STORED);` + "\n"

@@ -71,7 +71,14 @@ func (g *Generator) haveSameGenerationExpression(currentTable, desiredTable *Tab
 	}
 	currentExpr := g.withRenamedColumns(current.generated.exprAST, currentTable, desiredTable)
 	desiredExpr := withoutColumnQualifiers(desired.generated.exprAST)
-	same := g.formatGenerationExpression(currentExpr) == g.formatGenerationExpression(desiredExpr)
+	desiredText := g.formatGenerationExpression(desiredExpr)
+	same := g.formatGenerationExpression(currentExpr) == desiredText
+	isQualified := g.formatGenerationExpression(desired.generated.exprAST) != desiredText
+	if source := desired.generated.source; source != "" && !isQualified {
+		// The parser may have misread it
+		desiredText = source
+		same = same && source == current.generated.source
+	}
 	if !same && g.config.PostgresIsSameGenerationExpression != nil {
 		renames := map[string]string{}
 		for _, column := range desiredTable.columns {
@@ -80,11 +87,7 @@ func (g *Generator) haveSameGenerationExpression(currentTable, desiredTable *Tab
 			}
 		}
 		var err error
-		same, err = g.config.PostgresIsSameGenerationExpression(currentTable.name, current.name.Name, g.formatGenerationExpression(desiredExpr), renames)
-		if err == nil && !same && desired.generated.source != "" {
-			// The parser may have misread it
-			same, err = g.config.PostgresIsSameGenerationExpression(currentTable.name, current.name.Name, desired.generated.source, renames)
-		}
+		same, err = g.config.PostgresIsSameGenerationExpression(currentTable.name, current.name.Name, desiredText, renames)
 		if err == nil {
 			g.sameGenerationExpressions[desired.generated] = same
 			return same
