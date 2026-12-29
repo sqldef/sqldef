@@ -720,13 +720,30 @@ func (tkn *Tokenizer) forgetGenerationStart() {
 	tkn.generationStart = -1
 }
 
-// ReplaceIdentifiers replaces the identifiers of an expression, but for the names of functions, and leaves
-// the rest of it as written. replace returns an empty string to keep one. It can't tell a column from the
+// Identifiers returns the identifiers of a statement, but for the names of functions
+func Identifiers(statement string, mode ParserMode) []Ident {
+	var names []Ident
+	NewTokenizer(statement, mode).replaceIdentifiers(func(name Ident) string {
+		names = append(names, name)
+		return ""
+	})
+	return names
+}
+
+// ReplaceIdentifiers replaces the identifiers of a generation expression, but for the names of functions and
+// collations, and leaves the rest of it as written. replace returns an empty string to keep one. It can't tell a column from the
 // name of a type or a field, so the caller has to check the result.
 func ReplaceIdentifiers(expr string, mode ParserMode, replace func(Ident) string) string {
 	tkn := NewTokenizer(expr, mode)
+	tkn.generationDepth = 1
+	return tkn.replaceIdentifiers(replace)
+}
+
+func (tkn *Tokenizer) replaceIdentifiers(replace func(Ident) string) string {
+	expr := tkn.buf
 	var replaced strings.Builder
 	copied, previous := 0, 0
+	inCollation := false
 	for {
 		typ, name := tkn.scanSkippingComments()
 		if typ == 0 || typ == LEX_ERROR {
@@ -735,7 +752,10 @@ func ReplaceIdentifiers(expr string, mode ParserMode, replace func(Ident) string
 		}
 		// A keyword may name a column too
 		_, isKeyword := keywords[name]
-		if (typ == ID || isKeyword && typ != STRING) && previous != TYPECAST && tkn.peekTokens(1)[0].id != '(' {
+		if typ == COLLATE || typ != '.' && previous != COLLATE && previous != '.' {
+			inCollation = typ == COLLATE
+		}
+		if (typ == ID || isKeyword && typ != STRING) && !inCollation && previous != TYPECAST && tkn.peekTokens(1)[0].id != '(' {
 			end := tkn.offset()
 			start := end - len(name)
 			ident := NewIdent(expr[start:end], false)

@@ -7324,10 +7324,11 @@ func (d dialect) formatExprQuoteAware(expr parser.Expr) string {
 	case *parser.BinaryExpr:
 		return d.formatExprQuoteAware(e.Left) + " " + e.Operator + " " + d.formatExprQuoteAware(e.Right)
 	case *parser.UnaryExpr:
-		if _, unary := e.Expr.(*parser.UnaryExpr); unary {
-			return e.Operator + " " + d.formatExprQuoteAware(e.Expr)
+		operand := d.formatExprQuoteAware(e.Expr)
+		if parser.StartsWithOperator(operand) {
+			return e.Operator + " " + operand
 		}
-		return e.Operator + d.formatExprQuoteAware(e.Expr)
+		return e.Operator + operand
 	case *parser.IsExpr:
 		// IsExpr has Operator (e.g., "is null", "is not null") and Expr
 		return d.formatExprQuoteAware(e.Expr) + " " + e.Operator

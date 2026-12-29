@@ -3081,11 +3081,31 @@ const (
 
 // Format formats the node.
 func (node *UnaryExpr) Format(buf *nodeBuffer) {
-	if _, unary := node.Expr.(*UnaryExpr); unary {
+	if StartsWithOperator(String(node.Expr)) {
 		buf.Printf("%s %v", node.Operator, node.Expr)
 		return
 	}
 	buf.Printf("%s%v", node.Operator, node.Expr)
+}
+
+// unquotedCollation returns a collation of a type as CollateExpr has it, which quotes it when formatted
+func unquotedCollation(collation string) string {
+	var parts []string
+	for _, name := range Identifiers(collation, ParserModePostgres) {
+		if !name.Quoted {
+			name.Name = FoldASCII(name.Name)
+		}
+		parts = append(parts, name.Name)
+	}
+	if parts[0] == "pg_catalog" {
+		parts = parts[1:]
+	}
+	return strings.Join(parts, `"."`)
+}
+
+// StartsWithOperator reports whether an operator right before an operand would read as one with it
+func StartsWithOperator(operand string) bool {
+	return operand != "" && isOperatorChar(rune(operand[0]))
 }
 
 // IntervalExpr represents a date-time INTERVAL expression.
@@ -3427,6 +3447,8 @@ type ConvertType struct {
 	// ImplicitLength is set where Length is the 1 that character and bit written as keywords
 	// have without one
 	ImplicitLength bool
+	// Collation is that of a COLLATE after the type, which belongs to the cast rather than to the type
+	Collation string
 }
 
 // this string is "character set" and this comment is required

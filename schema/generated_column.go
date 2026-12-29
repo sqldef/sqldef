@@ -376,8 +376,9 @@ func (r *columnNameResolver) resolveTable(table *Table) {
 			column.check.definition = r.resolve(column.check.definition)
 		}
 		if column.generated != nil {
+			written := r.g.formatGenerationExpression(column.generated.exprAST)
 			column.generated.exprAST = r.resolve(column.generated.exprAST)
-			column.generated.source = r.resolveSource(column.generated)
+			column.generated.source = r.resolveSource(column.generated, written)
 		}
 	}
 	for i := range table.checks {
@@ -408,15 +409,17 @@ func (r *columnNameResolver) resolveExclusion(exclusion *Exclusion) {
 }
 
 // resolveSource returns the source of a generation expression with the names of the resolved one, or an
-// empty string if it does not read as that one, for it to be written from the AST
-func (r *columnNameResolver) resolveSource(generated *Generated) string {
+// empty string if it does not read as that one, for it to be written from the AST. written is the expression before it was
+// resolved.
+func (r *columnNameResolver) resolveSource(generated *Generated, written string) string {
 	source := parser.ReplaceIdentifiers(generated.source, parser.ParserModePostgres, func(name Ident) string {
 		if actual := r.actualName(name); actual != "" {
 			return parser.QuotePostgresIdent(actual)
 		}
 		return ""
 	})
-	if source == generated.source {
+	resolved := r.g.formatGenerationExpression(generated.exprAST)
+	if source == generated.source && resolved == written {
 		return source
 	}
 	stmt, err := parser.ParseDDL("CREATE TABLE t (c text GENERATED ALWAYS AS ("+source+"\n) STORED)", parser.ParserModePostgres)
@@ -424,7 +427,7 @@ func (r *columnNameResolver) resolveSource(generated *Generated) string {
 		return ""
 	}
 	expr := stmt.(*parser.DDL).TableSpec.Columns[0].Type.Generated.Expr
-	if r.g.formatGenerationExpression(expr) != r.g.formatGenerationExpression(generated.exprAST) {
+	if r.g.formatGenerationExpression(expr) != resolved {
 		return ""
 	}
 	return source
@@ -1113,11 +1116,10 @@ func (g *Generator) isReadInOtherCase(current, desired *Table, column *Column, d
 			return false
 		}
 		reads, inOtherCase := false, false
-		parser.ReplaceIdentifiers(ddl.Statement(), parser.ParserModePostgres, func(name Ident) string {
+		for _, name := range parser.Identifiers(ddl.Statement(), parser.ParserModePostgres) {
 			reads = reads || g.identsEqual(name, column.name)
 			inOtherCase = inOtherCase || resolver.actualName(name) != ""
-			return ""
-		})
+		}
 		return reads && inOtherCase
 	})
 }

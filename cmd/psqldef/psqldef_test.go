@@ -3928,6 +3928,37 @@ COMMENT ON CONSTRAINT items_key ON items IS 'constraint';
 	}
 }
 
+func TestPsqldefCollationOfLiteralInGeneratedColumn(t *testing.T) {
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	schema := `CREATE TABLE items (name text, g boolean GENERATED ALWAYS AS (name < 'x'::text%s) STORED);` + "\n"
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, ""))
+	for _, collation := range []string{` COLLATE "C"`, ` COLLATE "POSIX"`} {
+		assert.Contains(t, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, collation), config), collation)
+		assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, collation), config))
+	}
+}
+
+func TestPsqldefAddGeneratedColumnThatReadsNamesInOtherCase(t *testing.T) {
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	for expression, expected := range map[string]string{
+		`Name || ('x'::text COLLATE "C")`: `("Name" || ('x'::text COLLATE "C"))`,
+		"(c # Num)::text":                 `((c # "Num")::text)`,
+		"(~(-3) + Num)::text":             `~ -3 + "Num"`,
+		"名前 || Name":                      `|| "Name"`,
+	} {
+		t.Run(expression, func(t *testing.T) {
+			resetTestDatabase()
+			// Neither can the generic parser read all of them
+			t.Setenv("PSQLDEF_PARSER", "")
+			mustPgExec(testDatabaseName, `CREATE TABLE items ("Name" text, c integer, "Num" integer, "名前" text);`)
+			schema := "CREATE TABLE items (Name text, c integer, Num integer, \"名前\" text, g text GENERATED ALWAYS AS (" + expression + ") STORED);\n"
+			assert.Contains(t, assertApplyOutputWithConfig(t, schema, config), expected)
+			assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, schema, config))
+		})
+	}
+}
+
 func TestPsqldefHashAfterPeekedParentheses(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, "CREATE TABLE items (a integer, comment integer);\nCREATE VIEW notes AS SELECT (comment) AS c, (a # 3) AS d FROM items;\n")

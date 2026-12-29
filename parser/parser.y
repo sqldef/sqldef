@@ -5308,6 +5308,9 @@ character_cast_opt:
     // Return the innermost type for chained casts like ::varchar::text
     if $4 != nil {
       $$ = $4
+      if $$.Collation == "" {
+        $$.Collation = $2.Collate
+      }
     } else {
       // A type of pg_catalog is named as PostgreSQL writes it
       typeName := $2.Type
@@ -5328,7 +5331,7 @@ character_cast_opt:
       if $3 {
         typeName = typeName + "[]"
       }
-      $$ = &ConvertType{Type: typeName, Length: $2.Length, Scale: $2.Scale, TimeZone: timeZone}
+      $$ = &ConvertType{Type: typeName, Length: $2.Length, Scale: $2.Scale, TimeZone: timeZone, Collation: $2.Collate}
       if $$.Length == nil {
         // bit(n) keeps its length as a display width
         $$.Length = $2.DisplayWidth
@@ -8682,6 +8685,9 @@ value:
       $$ = newStrVal(yylex, $1)
     } else {
       $$ = NewStringCast(newStrVal(yylex, $1), $2)
+      if $2.Collation != "" {
+        $$ = &CollateExpr{Expr: $$, Charset: unquotedCollation($2.Collation)}
+      }
     }
   }
 | UNICODE_STRING
