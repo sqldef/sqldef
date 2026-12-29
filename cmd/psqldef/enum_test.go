@@ -299,6 +299,16 @@ func TestPsqldefEnumRecreationWithNewValueNextToRejectedOne(t *testing.T) {
 	assert.Equal(t, "{y,new}{p,q}", strings.TrimSpace(values))
 }
 
+func TestPsqldefEnumRecreationNextToRejectedOneRenamedInMixedCase(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE TYPE kind AS ENUM ('a', 'b'); CREATE TABLE t (m mood DEFAULT 'sad', k kind);")
+
+	applyEnumSchema(t, "CREATE TYPE Mood2 /* @renamed from=mood */ AS ENUM ('ok'); CREATE TYPE kind AS ENUM ('b'); CREATE TABLE t (m Mood2 DEFAULT 'sad', k kind, note text);", database.GeneratorConfig{})
+	values, err := pgQuery(testDatabaseName, "SELECT enum_range(NULL::mood2)::text || enum_range(NULL::kind)::text")
+	assert.NoError(t, err)
+	assert.Equal(t, "{sad,ok}{b}", strings.TrimSpace(values))
+}
+
 func TestPsqldefEnumRecreationNextToOtherFailure(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, "CREATE TYPE kind AS ENUM ('a', 'b'); CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE TABLE t (k kind, m mood, n int); INSERT INTO t VALUES ('b', 'ok', NULL);")

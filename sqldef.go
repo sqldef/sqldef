@@ -181,11 +181,7 @@ func RunDDLs(generatorMode schema.GeneratorMode, db database.Database, sqlParser
 		return schema.GenerateIdempotentDDLsKeepingEnumTypes(generatorMode, sqlParser, options.DesiredDDLs, currentDDLs, options.Config, db.GetDefaultSchema(), kept)
 	}
 	run := func(ddls []string) error {
-		err := database.RunDDLs(db, ddls, options.BeforeApply, ddlSuffix, logger)
-		if err == nil {
-			currentDDLs, err = db.ExportDDLs()
-		}
-		return err
+		return database.RunDDLs(db, ddls, options.BeforeApply, ddlSuffix, logger)
 	}
 
 	others, _, err := generate(kept)
@@ -205,6 +201,11 @@ func RunDDLs(generatorMode schema.GeneratorMode, db database.Database, sqlParser
 		if err != nil && !database.IsUseOfNewEnumValue(err) {
 			return err
 		}
+		if err == nil {
+			if currentDDLs, err = db.ExportDDLs(); err != nil {
+				return err
+			}
+		}
 	}
 	for _, name := range recreatedEnums {
 		allButOne := maps.Clone(kept)
@@ -219,6 +220,9 @@ func RunDDLs(generatorMode schema.GeneratorMode, db database.Database, sqlParser
 		if err := run(ddls); err == nil {
 			if options.Config.PostgresUpdatesBefore {
 				return nil
+			}
+			if currentDDLs, err = db.ExportDDLs(); err != nil {
+				return err
 			}
 		} else if database.IsRejection(err) {
 			kept[name] = reason + err.Error()

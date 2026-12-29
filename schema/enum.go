@@ -197,10 +197,18 @@ const (
 	enumDependentIndex
 )
 
+// key names the type like the database does after a rename by this run, which a later run goes by
+func (r *enumRecreation) key() string {
+	if r.config.LegacyIgnoreQuotes {
+		return r.current.name.RawString() // which is written with quotes
+	}
+	return normalizeNameKey(r.current.name, r.defaultSchema, r.mode, false, 0)
+}
+
 // prepare returns why the type is not created again, or "", which spares the run from failing.
 // values are those of the current type under their names after this run.
 func (r *enumRecreation) prepare(values []string) (string, error) {
-	if reason, kept := r.keptEnumTypes[r.current.name.RawString()]; kept {
+	if reason, kept := r.keptEnumTypes[r.key()]; kept {
 		return reason, nil
 	}
 	if r.config.DisableDdlTransaction || r.config.PostgresCommitsBefore {
@@ -649,7 +657,7 @@ func plainDefault(column *Column) *DefaultDefinition {
 }
 
 func (r *enumRecreation) run() []statement {
-	r.recreatedEnums = append(r.recreatedEnums, r.current.name.RawString())
+	r.recreatedEnums = append(r.recreatedEnums, r.key())
 	for _, dependent := range r.dependents {
 		r.keepName(dependent)
 	}
