@@ -8018,19 +8018,19 @@ function_call_keyword:
   }
 | SUBSTRING '(' select_expression ',' value_expression ')'
   {
-    $$ = &SubstrExpr{Name: $3, From: $5, To: nil}
+    $$ = &SubstrExpr{Name: $3, From: $5, To: nil, IsSubstring: true}
   }
 | SUBSTRING '(' select_expression ',' value_expression ',' value_expression ')'
   {
-    $$ = &SubstrExpr{Name: $3, From: $5, To: $7}
+    $$ = &SubstrExpr{Name: $3, From: $5, To: $7, IsSubstring: true}
   }
 | SUBSTRING '(' select_expression FROM value_expression ')'
   {
-    $$ = &SubstrExpr{Name: $3, From: $5, To: nil}
+    $$ = &SubstrExpr{Name: $3, From: $5, To: nil, IsSubstring: true}
   }
 | SUBSTRING '(' select_expression FROM value_expression FOR value_expression ')'
   {
-    $$ = &SubstrExpr{Name: $3, From: $5, To: $7}
+    $$ = &SubstrExpr{Name: $3, From: $5, To: $7, IsSubstring: true}
   }
 | EXTRACT '(' extract_field FROM value_expression ')'
   {

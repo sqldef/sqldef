@@ -3054,6 +3054,58 @@ COMMENT ON COLUMN items_1.total IS 'it''s the total';
 	assertApplyOutputWithEnableDrop(t, desired, nothingModified)
 }
 
+func TestPsqldefRecreateGeneratedColumnsKeepsSettings(t *testing.T) {
+	resetTestDatabase()
+	schema := `CREATE TABLE items (
+  id integer,
+  name text,
+  upper_name text GENERATED ALWAYS AS (upper(name)) STORED NOT NULL,
+  lower_name text GENERATED ALWAYS AS (lower(name)) STORED
+);
+CREATE UNIQUE INDEX items_upper_name ON items (upper_name);
+ALTER TABLE items ENABLE ROW LEVEL SECURITY;
+CREATE POLICY items_policy ON items USING (upper_name <> '');
+`
+	mustPgExec(testDatabaseName, schema+`
+ALTER TABLE items REPLICA IDENTITY USING INDEX items_upper_name;
+ALTER TABLE items CLUSTER ON items_upper_name;
+ALTER TABLE items ALTER COLUMN upper_name SET STORAGE EXTERNAL, ALTER COLUMN upper_name SET (n_distinct = 5);
+CREATE STATISTICS items_stats ON upper_name, lower_name FROM items;
+CREATE STATISTICS items_id_stats ON id, upper_name FROM items;
+ALTER STATISTICS items_stats SET STATISTICS 50;
+COMMENT ON STATISTICS items_stats IS 'names';
+COMMENT ON POLICY items_policy ON items IS 'named';
+`)
+	desired := strings.Replace(schema, "  id integer,\n  name text", "  name varchar(10)", 1)
+	output := assertApplyOutputWithConfig(t, desired, database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true})
+	for _, statement := range []string{
+		"CREATE STATISTICS public.items_stats ON upper_name, lower_name FROM items;",
+		"ALTER STATISTICS public.items_stats SET STATISTICS 50;",
+		"COMMENT ON STATISTICS public.items_stats IS 'names';",
+		"ALTER TABLE ONLY items ALTER COLUMN upper_name SET STORAGE EXTERNAL;",
+		"ALTER TABLE ONLY items ALTER COLUMN upper_name SET (n_distinct = 5);",
+		"ALTER TABLE items REPLICA IDENTITY USING INDEX items_upper_name;",
+		"ALTER TABLE items CLUSTER ON items_upper_name;",
+		"COMMENT ON POLICY items_policy ON items IS 'named';",
+	} {
+		assert.Equal(t, 1, strings.Count(output, statement), statement)
+	}
+	// PostgreSQL drops it with the column id
+	assert.NotContains(t, output, "items_id_stats")
+	assertApplyOutputWithEnableDrop(t, desired, nothingModified)
+}
+
+func TestPsqldefTriggerOfPartitionFromOlderExport(t *testing.T) {
+	resetTestDatabase()
+	schema := `CREATE TABLE items (price integer) PARTITION BY RANGE (price);
+CREATE TABLE items_1 PARTITION OF items FOR VALUES FROM (0) TO (10);
+CREATE FUNCTION log_price() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$;
+CREATE TRIGGER items_price AFTER UPDATE ON items FOR EACH ROW EXECUTE FUNCTION log_price();
+`
+	mustPgExec(testDatabaseName, schema)
+	assertApplyOutputWithEnableDrop(t, schema+"CREATE TRIGGER items_price AFTER UPDATE ON items_1 FOR EACH ROW EXECUTE FUNCTION log_price();\n", nothingModified)
+}
+
 func TestPsqldefTimestampConstantsInServerTimeZone(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, fmt.Sprintf("ALTER DATABASE %s SET timezone = 'Asia/Tokyo'", testDatabaseName))
@@ -3062,13 +3114,13 @@ func TestPsqldefTimestampConstantsInServerTimeZone(t *testing.T) {
   a boolean GENERATED ALWAYS AS (at_time > '2020-01-01') STORED,
   b boolean GENERATED ALWAYS AS (at_time > '2020-01-01T00:00:00Z') STORED,
   c boolean GENERATED ALWAYS AS (at_time > '2020-01-01 00:00+05:30') STORED,
-  CONSTRAINT events_check CHECK (at_time > '%s')
+  d boolean GENERATED ALWAYS AS (at_time > '%s') STORED
 );
 `
 	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "2020-01-01 00:00:00+09"))
 	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, "2020-01-01"), nothingModified)
 	output := assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "2020-01-01 00:00:00Z"), database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true})
-	assert.Contains(t, output, `ADD CONSTRAINT "events_check"`)
+	assert.Contains(t, output, "at_time > '2020-01-01 00:00:00Z'")
 }
 
 func TestPsqldefSkipViewWithOwners(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/sqldef/sqldef/v3/database"
 	"github.com/sqldef/sqldef/v3/parser"
 	"github.com/sqldef/sqldef/v3/util"
 )
@@ -44,8 +45,7 @@ func (g *Generator) postgresGeneratedColumnChange(currentTable, desiredTable *Ta
 	if g.readsReplacedColumn(currentTable, desiredTable, current) {
 		return generatedColumnRecreate
 	}
-	currentExpr, desiredExpr := g.typed(current.generated.exprAST, desired.generated.exprAST)
-	if g.areSameCheckExprs(g.withRenamedColumns(currentExpr, currentTable, desiredTable), desiredExpr) {
+	if g.haveSameGenerationExpression(currentTable, desiredTable, current, desired) {
 		// A change of the type alone would cast the stored values instead of generating them again
 		if desired.generated.generatedType == GeneratedTypeStored && !g.haveSameColumnType(current, desired) {
 			return generatedColumnRecreate
@@ -61,6 +61,48 @@ func (g *Generator) postgresGeneratedColumnChange(currentTable, desiredTable *Ta
 		return generatedColumnRecreate
 	}
 	return generatedColumnSetExpression
+}
+
+// haveSameGenerationExpression has PostgreSQL compare the expressions, as it writes one back with casts,
+// operators and constants of its own. Offline, only the forms that the parser knows compare equal.
+func (g *Generator) haveSameGenerationExpression(currentTable, desiredTable *Table, current, desired *Column) bool {
+	if same, ok := g.sameGenerationExpressions[desired.generated]; ok {
+		return same
+	}
+	currentExpr := g.withRenamedColumns(current.generated.exprAST, currentTable, desiredTable)
+	desiredExpr := withoutColumnQualifiers(desired.generated.exprAST)
+	same := g.formatGenerationExpression(currentExpr) == g.formatGenerationExpression(desiredExpr)
+	if !same && g.config.PostgresIsSameGenerationExpression != nil {
+		renames := map[string]string{}
+		for _, column := range desiredTable.columns {
+			if renamed := g.renamedColumn(currentTable, column); renamed != nil {
+				renames[renamed.name.Name] = column.name.Name
+			}
+		}
+		var err error
+		same, err = g.config.PostgresIsSameGenerationExpression(currentTable.name, current.name.Name, g.formatGenerationExpression(desiredExpr), renames)
+		if err == nil {
+			g.sameGenerationExpressions[desired.generated] = same
+			return same
+		}
+		slog.Warn("PostgreSQL can't compare the expressions of a generated column in a temporary table, so psqldef compares them itself and may take the same one for another",
+			"table", currentTable.name.RawString(), "column", current.name.Name, "error", err)
+	}
+	if !same {
+		currentExpr, desiredExpr = g.typed(current.generated.exprAST, desired.generated.exprAST)
+		same = g.areSameCheckExprs(g.withRenamedColumns(currentExpr, currentTable, desiredTable), withoutColumnQualifiers(desiredExpr))
+	}
+	g.sameGenerationExpressions[desired.generated] = same
+	return same
+}
+
+// withoutColumnQualifiers returns an expression without the names of the table before its columns,
+// which PostgreSQL leaves out where an expression reads one table
+func withoutColumnQualifiers(expr parser.Expr) parser.Expr {
+	if name, ok := expr.(*parser.ColName); ok {
+		return &parser.ColName{Name: name.Name}
+	}
+	return mapChildExprs(expr, withoutColumnQualifiers)
 }
 
 func hasCheck(table *Table) bool {
@@ -296,26 +338,67 @@ func (g *Generator) releaseUnreadDependents(currentTable, desiredTable *Table, c
 	if g.config.PostgresColumnDependents == nil {
 		return nil
 	}
-	dependents, err := g.config.PostgresColumnDependents(currentTable.name.Schema.Name, currentTable.name.Name.Name, current.name.Name)
+	dependents, err := g.config.PostgresColumnDependents(currentTable.name, current.name.Name)
 	if err != nil {
 		return err
 	}
 	renamed := !g.qualifiedNamesEqual(currentTable.name, desiredTable.name) || !g.identsEqual(current.name, desired.name)
+	kept, renamedColumns := map[string]bool{}, map[string]bool{}
+	for _, column := range desiredTable.columns {
+		if was := g.currentColumn(currentTable, column); was != nil {
+			kept[was.name.Name] = true
+			renamedColumns[was.name.Name] = !g.identsEqual(was.name, column.name)
+		}
+	}
 	for _, dependent := range dependents {
 		if dependent.Grantee != "" && isManagedGrantee(g.config, dependent.Grantee) {
 			continue
 		}
-		if dependent.Trigger != "" && !slices.ContainsFunc(g.desiredTriggers, func(trigger *Trigger) bool { return trigger.name.Name.Name == dependent.Trigger }) {
+		var statement statement = rawStatement(dependent.Statement)
+		if slices.Contains(g.releasedDependents, statement) {
+			// Another column that is created again has it too
 			continue
 		}
-		if renamed {
+		if g.config.EnableDrop && slices.ContainsFunc(dependent.Columns, func(name string) bool { return !kept[name] }) {
+			// PostgreSQL drops it with the other column
+			continue
+		}
+		if !g.createsDependent(currentTable, dependent) {
+			continue
+		}
+		if renamed || slices.ContainsFunc(dependent.Columns, func(name string) bool { return renamedColumns[name] }) {
 			// The statement has the old names
-			slog.Warn("A column is renamed, dropped and created again, which loses what this statement created", "statement", dependent.Statement)
+			slog.Warn("A column is dropped and created again along with a rename, which loses what this statement created", "statement", dependent.Statement)
 			continue
 		}
-		g.releasedDependents = append(g.releasedDependents, rawStatement(dependent.Statement))
+		if dependent.OfType && !g.haveSameColumnType(current, desired) {
+			slog.Warn("A column is dropped and created again with another type, which loses what this statement created", "statement", dependent.Statement)
+			continue
+		}
+		g.releasedDependents = append(g.releasedDependents, statement)
 	}
 	return nil
+}
+
+// createsDependent reports whether the desired schema has the object that a statement changes, if any
+func (g *Generator) createsDependent(currentTable *Table, dependent database.PostgresColumnDependent) bool {
+	isObject := func(name Ident) bool { return name.Name == dependent.ObjectName }
+	switch dependent.ObjectType {
+	case "trigger":
+		return slices.ContainsFunc(g.desiredTriggers, func(trigger *Trigger) bool {
+			return isObject(trigger.name.Name) && g.sameTable(trigger.tableName, dependent.ObjectTable)
+		})
+	case "policy":
+		table := g.findTableByName(g.desiredTables, dependent.ObjectTable)
+		return table != nil && slices.ContainsFunc(table.policies, func(policy Policy) bool { return isObject(policy.name) })
+	case "index":
+		if slices.ContainsFunc(g.desiredTableOf(currentTable).indexes, func(index Index) bool { return isObject(index.name) }) {
+			return true
+		}
+		slog.Warn("An index is dropped with a column and has no name in the schema, which loses what this statement created", "statement", dependent.Statement)
+		return false
+	}
+	return true
 }
 
 // appendGeneratedColumnExpression appends the statement that changes the expression of a generated
@@ -332,18 +415,30 @@ func (d dialect) generatedColumnExpr(generated *Generated) string {
 	if d.mode != GeneratorModePostgres {
 		return generated.expr
 	}
-	// A quoted name keeps its quotes in legacy mode too, where dropping them would fold its case
-	d.legacyIgnoreQuotes = false
-	return d.formatExprQuoteAware(withLiteralCasts(generated.exprAST))
+	return d.formatGenerationExpression(generated.exprAST)
 }
 
-// withLiteralCasts returns an expression with the casts of string constants that the parser sets aside,
-// without which PostgreSQL may not find an operator
-func withLiteralCasts(expr parser.Expr) parser.Expr {
+func (d dialect) formatGenerationExpression(expr parser.Expr) string {
+	// A quoted name keeps its quotes in legacy mode too, where dropping them would fold its case
+	d.legacyIgnoreQuotes = false
+	return d.formatExprQuoteAware(asWritten(expr))
+}
+
+// asWritten returns an expression with what formatting it would lose: the casts of string constants that
+// the parser sets aside, without which PostgreSQL may not find an operator, and SUBSTRING
+func asWritten(expr parser.Expr) parser.Expr {
 	if val, ok := expr.(*parser.SQLVal); ok && val.DroppedCast != nil {
 		return &parser.CastExpr{Expr: &parser.SQLVal{Type: val.Type, Val: val.Val}, Type: val.DroppedCast}
 	}
-	return mapChildExprs(expr, withLiteralCasts)
+	expr = mapChildExprs(expr, asWritten)
+	if substr, ok := expr.(*parser.SubstrExpr); ok && substr.IsSubstring {
+		call := &parser.FuncExpr{Name: parser.NewIdent("substring", false), Exprs: parser.SelectExprs{substr.Name, &parser.AliasedExpr{Expr: substr.From}}}
+		if substr.To != nil {
+			call.Exprs = append(call.Exprs, &parser.AliasedExpr{Expr: substr.To})
+		}
+		return call
+	}
+	return expr
 }
 
 // without returns a copy of the items that leaves out those to drop, and calls dropped with each

@@ -3252,6 +3252,8 @@ type SubstrExpr struct {
 	Name SelectExpr
 	From Expr
 	To   Expr
+	// IsSubstring is set for SUBSTRING, which PostgreSQL has as another function than SUBSTR
+	IsSubstring bool
 }
 
 // Format formats the node.

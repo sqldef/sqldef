@@ -13,7 +13,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/goccy/go-yaml"
 	"github.com/sqldef/sqldef/v3/parser"
@@ -106,22 +105,29 @@ type GeneratorConfig struct {
 
 	// PostgreSQL-specific: returns what PostgreSQL drops along with a column and psqldef does not
 	// create again itself. Nil in offline mode.
-	PostgresColumnDependents func(schema, table, column string) ([]PostgresColumnDependent, error)
+	PostgresColumnDependents func(table QualifiedName, column string) ([]PostgresColumnDependent, error)
 
-	// PostgreSQL-specific: the time zone of the server, in which it reads a constant without one.
-	// Nil in offline mode and when it cannot be determined.
-	PostgresTimeZone *time.Location
+	// PostgreSQL-specific: whether PostgreSQL would store the same expression for a generated column of
+	// the database as the one it has. columns are the names of renamed columns, by the old ones.
+	// Nil in offline mode.
+	PostgresIsSameGenerationExpression func(table QualifiedName, column, expression string, columns map[string]string) (bool, error)
 
 	// PostgreSQL-specific: the generated columns, as schema.table.column, whose expression psqldef
 	// can't read. They are exported as regular columns and left as they are.
 	PostgresUnreadableGeneratedColumns map[string]bool
 }
 
-// PostgresColumnDependent is a statement that brings back an object dropped with a column
+// PostgresColumnDependent is a statement that brings back what is dropped with a column
 type PostgresColumnDependent struct {
 	Statement string
-	Grantee   string // of a privilege on a column that psqldef may manage
-	Trigger   string // whose state is brought back
+	Grantee   string   // of a privilege on a column that psqldef may manage
+	Columns   []string // of the table, that the statement reads
+	OfType    bool     // The statement only suits the type that the column has
+
+	// The object that the statement changes, if psqldef creates it: a trigger, a policy or an index
+	ObjectType  string
+	ObjectTable QualifiedName
+	ObjectName  string
 }
 
 type ManageObjectRule struct {

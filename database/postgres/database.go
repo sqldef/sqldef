@@ -13,7 +13,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/lib/pq"
 	"github.com/lib/pq/pqerror"
@@ -82,15 +81,7 @@ func (d *PostgresDatabase) SetGeneratorConfig(config database.GeneratorConfig) {
 		)
 	}
 	config.PostgresColumnDependents = d.columnDependents
-	config.PostgresTimeZone = nil
-	var timeZone string
-	if err := d.db.QueryRow("SHOW timezone").Scan(&timeZone); err != nil {
-		slog.Debug("Failed to get the time zone", "error", err)
-	} else if location, err := time.LoadLocation(timeZone); err != nil {
-		slog.Debug("Unknown time zone", "error", err)
-	} else {
-		config.PostgresTimeZone = location
-	}
+	config.PostgresIsSameGenerationExpression = d.isSameGenerationExpression
 	d.generatorConfig = config
 	// Sync TargetSchema to d.config for backward compatibility
 	// (other methods read from d.config.TargetSchema)
@@ -1176,79 +1167,6 @@ func (d *PostgresDatabase) functions() ([]string, error) {
 		return nil, err
 	}
 	return ddls, nil
-}
-
-// columnDependents returns what PostgreSQL drops along with a column and the schema that psqldef reads
-// does not have: extended statistics, the indexes and the constraints of a partition alone, the
-// privileges on the column, the comments on it in partitions, and the states of triggers
-func (d *PostgresDatabase) columnDependents(schema, table, column string) ([]database.PostgresColumnDependent, error) {
-	rows, err := d.db.Query(`
-		WITH RECURSIVE tables AS (
-			SELECT c.oid, 0 AS depth
-			FROM pg_class c
-			JOIN pg_namespace n ON n.oid = c.relnamespace
-			WHERE n.nspname = $1 AND c.relname = $2
-			UNION ALL
-			SELECT i.inhrelid, t.depth + 1
-			FROM pg_inherits i
-			JOIN tables t ON t.oid = i.inhparent
-		), columns AS (
-			SELECT t.oid, t.depth, a.attnum, a.attacl
-			FROM tables t
-			JOIN pg_attribute a ON a.attrelid = t.oid AND a.attname = $3 AND NOT a.attisdropped
-		), dependents AS (
-			SELECT DISTINCT d.classid, d.objid
-			FROM columns c
-			JOIN pg_depend d ON d.refclassid = 'pg_class'::regclass AND d.refobjid = c.oid AND d.refobjsubid = c.attnum
-		)
-		SELECT 1 AS rank, c.depth, format('ALTER TABLE %s ADD CONSTRAINT %I %s', c.oid::regclass, con.conname, pg_get_constraintdef(con.oid)) AS statement, '' AS grantee, '' AS trigger
-		FROM dependents d
-		JOIN pg_constraint con ON d.classid = 'pg_constraint'::regclass AND con.oid = d.objid
-		JOIN columns c ON c.oid = con.conrelid AND c.depth > 0
-		WHERE con.contype IN ('c', 'f', 'p', 'u', 'x') AND con.conparentid = 0 AND con.coninhcount = 0
-		UNION ALL
-		SELECT 2, c.depth, pg_get_indexdef(i.indexrelid), '', ''
-		FROM dependents d
-		JOIN pg_index i ON d.classid = 'pg_class'::regclass AND i.indexrelid = d.objid
-		JOIN columns c ON c.oid = i.indrelid AND c.depth > 0
-		WHERE NOT EXISTS (SELECT 1 FROM pg_inherits h WHERE h.inhrelid = i.indexrelid)
-		AND NOT EXISTS (SELECT 1 FROM pg_constraint con WHERE con.conindid = i.indexrelid AND con.conrelid = i.indrelid)
-		UNION ALL
-		SELECT 3, 0, pg_get_statisticsobjdef(d.objid), '', ''
-		FROM dependents d
-		WHERE d.classid = 'pg_statistic_ext'::regclass
-		UNION ALL
-		SELECT 4, c.depth, format('GRANT %s (%I) ON TABLE %s TO %s%s', acl.privilege_type, $3::text, c.oid::regclass,
-			CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE acl.grantee::regrole::text END,
-			CASE WHEN acl.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END),
-			CASE WHEN c.depth > 0 THEN '' WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(acl.grantee)::text END, ''
-		FROM columns c, aclexplode(c.attacl) acl
-		UNION ALL
-		SELECT 5, c.depth, format('COMMENT ON COLUMN %s.%I IS %L', c.oid::regclass, $3::text, col_description(c.oid, c.attnum)), '', ''
-		FROM columns c
-		WHERE c.depth > 0 AND col_description(c.oid, c.attnum) IS NOT NULL
-		UNION ALL
-		SELECT 6, c.depth, format('ALTER TABLE %s %s TRIGGER %I', c.oid::regclass,
-			CASE t.tgenabled WHEN 'D' THEN 'DISABLE' WHEN 'R' THEN 'ENABLE REPLICA' ELSE 'ENABLE ALWAYS' END, t.tgname), '', t.tgname::text
-		FROM columns c
-		JOIN pg_trigger t ON t.tgrelid = c.oid AND NOT t.tgisinternal AND t.tgenabled <> 'O'
-		JOIN dependents d ON d.classid = 'pg_trigger'::regclass AND d.objid = t.oid
-		ORDER BY rank, depth, statement
-	`, schema, table, column)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var dependents []database.PostgresColumnDependent
-	for rows.Next() {
-		var rank, depth int
-		var dependent database.PostgresColumnDependent
-		if err := rows.Scan(&rank, &depth, &dependent.Statement, &dependent.Grantee, &dependent.Trigger); err != nil {
-			return nil, err
-		}
-		dependents = append(dependents, dependent)
-	}
-	return dependents, rows.Err()
 }
 
 // triggers fetches user-defined triggers from the database

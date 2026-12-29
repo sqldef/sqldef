@@ -431,8 +431,7 @@ func normalizeCheckExprWith(expr parser.Expr, mode GeneratorMode, forComparison 
 			//       ARRAY['a'::varchar::text]   -> ARRAY['a'::varchar] (after stripping ::text on element)
 			// Empty arrays (ARRAY[]) need the typecast or PostgreSQL can't determine the type.
 			normalizedExpr := recur(e.Expr, mode)
-			// (ARRAY[...])::text[] is ARRAY[...]::text[]
-			if arrayConstructor, isArrayConstructor := unwrapParenExpr(normalizedExpr).(*parser.ArrayConstructor); isArrayConstructor {
+			if arrayConstructor, isArrayConstructor := normalizedExpr.(*parser.ArrayConstructor); isArrayConstructor {
 				// The DDL keeps the cast, which castArrayElements may move onto elements that print without it
 				if _, isArrayType := arrayElementType(e.Type); isArrayType && len(arrayConstructor.Elements) > 0 && forComparison {
 					return recur(castArrayElements(arrayConstructor, e.Type, mode), mode)
@@ -577,25 +576,13 @@ func normalizeCheckExprWith(expr parser.Expr, mode GeneratorMode, forComparison 
 		recurUnwrapped := func(expr parser.Expr) parser.Expr {
 			return unwrapParenExpr(recur(expr, mode))
 		}
-		normalized := &parser.CaseExpr{
+		return &parser.CaseExpr{
 			Expr: recurUnwrapped(e.Expr),
 			Whens: util.TransformSlice(e.Whens, func(when *parser.When) *parser.When {
 				return &parser.When{Cond: recurUnwrapped(when.Cond), Val: recurUnwrapped(when.Val)}
 			}),
 			Else: recurUnwrapped(e.Else),
 		}
-		// PostgreSQL writes a CASE without ELSE with ELSE NULL::type, and THEN NULL with THEN NULL::type
-		if mode == GeneratorModePostgres && forComparison {
-			if isNullConstant(normalized.Else) {
-				normalized.Else = nil
-			}
-			for _, when := range normalized.Whens {
-				if isNullConstant(when.Val) {
-					when.Val = &parser.NullVal{}
-				}
-			}
-		}
-		return normalized
 	case *parser.SubstrExpr:
 		name := e.Name
 		if aliased, ok := name.(*parser.AliasedExpr); ok {
@@ -610,7 +597,7 @@ func normalizeCheckExprWith(expr parser.Expr, mode GeneratorMode, forComparison 
 		normalizedElements := util.TransformSlice(e.Elements, func(elem parser.Expr) parser.Expr {
 			return recur(elem, mode)
 		})
-		return &parser.ArrayConstructor{Elements: normalizedElements, Variadic: e.Variadic}
+		return &parser.ArrayConstructor{Elements: normalizedElements}
 	case *parser.IsExpr:
 		return &parser.IsExpr{
 			Operator: e.Operator,
@@ -677,9 +664,6 @@ func normalizeCheckExprWith(expr parser.Expr, mode GeneratorMode, forComparison 
 		// Strip the prefix for temporal/json/uuid: pg_get_constraintdef emits typed
 		// literals but user SQL writes bare ones; dropping it on both sides compares equal.
 		return recur(e.Value, mode)
-	case *parser.ExtractExpr:
-		// Only the comparison for PostgreSQL puts back the parentheses that normalization drops
-		return &parser.ExtractExpr{Field: e.Field, Source: unwrapParenExpr(recur(e.Source, mode))}
 	case *parser.ConvertExpr:
 		if mode == GeneratorModeMysql {
 			return &parser.ConvertExpr{
@@ -694,15 +678,6 @@ func normalizeCheckExprWith(expr parser.Expr, mode GeneratorMode, forComparison 
 		// For all other expression types (literals, etc.), return as-is
 		return expr
 	}
-}
-
-// isNullConstant reports whether an expression is NULL or NULL::type
-func isNullConstant(expr parser.Expr) bool {
-	if cast, ok := expr.(*parser.CastExpr); ok {
-		expr = cast.Expr
-	}
-	_, isNull := expr.(*parser.NullVal)
-	return isNull
 }
 
 // atTimeZoneFromTimezoneCall converts a PostgreSQL timezone(zone, ts) call into
@@ -1183,8 +1158,14 @@ func normalizeExpr(expr parser.Expr, mode GeneratorMode) parser.Expr {
 		}
 		normalizedElse := normalizeExpr(e.Else, mode)
 		// PostgreSQL adds ELSE NULL to CASE expressions, normalize it away
-		if isNullConstant(normalizedElse) {
+		if _, ok := normalizedElse.(*parser.NullVal); ok {
 			normalizedElse = nil
+		}
+		// Also handle ELSE NULL::type (cast to null)
+		if castExpr, ok := normalizedElse.(*parser.CastExpr); ok {
+			if _, isNull := castExpr.Expr.(*parser.NullVal); isNull {
+				normalizedElse = nil
+			}
 		}
 		return &parser.CaseExpr{
 			Expr:  normalizeExpr(e.Expr, mode),
@@ -2075,7 +2056,6 @@ func normalizeViewColumnsFromDefinition(def parser.SelectStatement, mode Generat
 // PostgreSQL stores certain operators in a canonical form:
 // - LIKE is stored as ~~
 // - NOT LIKE is stored as !~~
-// - ILIKE and NOT ILIKE are stored as ~~* and !~~*
 // - != is stored as <>
 func normalizeOperator(op string, mode GeneratorMode) string {
 	op = strings.ToLower(op)
@@ -2086,10 +2066,6 @@ func normalizeOperator(op string, mode GeneratorMode) string {
 			return "~~"
 		case "not like":
 			return "!~~"
-		case "ilike":
-			return "~~*"
-		case "not ilike":
-			return "!~~*"
 		case "!=":
 			return "<>"
 		}

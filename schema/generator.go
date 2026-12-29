@@ -121,6 +121,8 @@ type Generator struct {
 	// releasedDependents bring back what the schema does not have and PostgreSQL drops with a column to
 	// recreate, from generateDDLs on
 	releasedDependents []statement
+	// sameGenerationExpressions caches whether desired generated columns have their current expressions
+	sameGenerationExpressions map[*Generated]bool
 	// heldBackColumns are the current columns, by the desired ones, that keep their generation
 	// expression, or the lack of one, as enable_drop holds the change back
 	heldBackColumns map[*Column]*Column
@@ -248,47 +250,48 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	}
 
 	generator := Generator{
-		dialect:             newDialect(mode, config, defaultSchema),
-		desiredTables:       desiredAggregated.Tables,
-		currentTables:       aggregated.Tables,
-		desiredViews:        desiredAggregated.Views,
-		currentViews:        aggregated.Views,
-		desiredTriggers:     desiredAggregated.Triggers,
-		currentTriggers:     aggregated.Triggers,
-		desiredEvents:       desiredAggregated.Events,
-		currentEvents:       aggregated.Events,
-		desiredFunctions:    desiredAggregated.Functions,
-		currentFunctions:    aggregated.Functions,
-		desiredTypes:        desiredAggregated.Types,
-		currentTypes:        aggregated.Types,
-		desiredDomains:      desiredAggregated.Domains,
-		currentDomains:      aggregated.Domains,
-		desiredSequences:    desiredAggregated.Sequences,
-		currentSequences:    aggregated.Sequences,
-		desiredPartitionOfs: desiredAggregated.PartitionOfs,
-		currentPartitionOfs: aggregated.PartitionOfs,
-		desiredComments:     desiredAggregated.Comments,
-		currentComments:     aggregated.Comments,
-		recreatedViews:      make(map[string]recreatedView),
-		desiredExtensions:   desiredAggregated.Extensions,
-		currentExtensions:   aggregated.Extensions,
-		desiredSchemas:      desiredAggregated.Schemas,
-		currentSchemas:      aggregated.Schemas,
-		desiredPrivileges:   desiredAggregated.Privileges,
-		currentPrivileges:   aggregated.Privileges,
-		algorithm:           config.Algorithm,
-		lock:                config.Lock,
-		config:              config,
-		heldBackColumns:     make(map[*Column]*Column),
-		handledForeignKeys:  make(map[string]bool),
-		droppedTables:       make(map[string]bool),
-		droppedColumns:      make(map[string]bool),
-		droppedIndexes:      make(map[string]bool),
-		heldBackIndexes:     make(map[string]bool),
-		indexToTable:        make(map[string]QualifiedName),
-		postgresCheckPlans:  make(map[string]*postgresCheckMatchPlan),
-		emittedPrivileges:   make(map[string]bool),
-		postgresIndexPlans:  make(map[string]*postgresIndexMatchPlan),
+		dialect:                   newDialect(mode, config, defaultSchema),
+		desiredTables:             desiredAggregated.Tables,
+		currentTables:             aggregated.Tables,
+		desiredViews:              desiredAggregated.Views,
+		currentViews:              aggregated.Views,
+		desiredTriggers:           desiredAggregated.Triggers,
+		currentTriggers:           aggregated.Triggers,
+		desiredEvents:             desiredAggregated.Events,
+		currentEvents:             aggregated.Events,
+		desiredFunctions:          desiredAggregated.Functions,
+		currentFunctions:          aggregated.Functions,
+		desiredTypes:              desiredAggregated.Types,
+		currentTypes:              aggregated.Types,
+		desiredDomains:            desiredAggregated.Domains,
+		currentDomains:            aggregated.Domains,
+		desiredSequences:          desiredAggregated.Sequences,
+		currentSequences:          aggregated.Sequences,
+		desiredPartitionOfs:       desiredAggregated.PartitionOfs,
+		currentPartitionOfs:       aggregated.PartitionOfs,
+		desiredComments:           desiredAggregated.Comments,
+		currentComments:           aggregated.Comments,
+		recreatedViews:            make(map[string]recreatedView),
+		desiredExtensions:         desiredAggregated.Extensions,
+		currentExtensions:         aggregated.Extensions,
+		desiredSchemas:            desiredAggregated.Schemas,
+		currentSchemas:            aggregated.Schemas,
+		desiredPrivileges:         desiredAggregated.Privileges,
+		currentPrivileges:         aggregated.Privileges,
+		algorithm:                 config.Algorithm,
+		lock:                      config.Lock,
+		config:                    config,
+		heldBackColumns:           make(map[*Column]*Column),
+		sameGenerationExpressions: make(map[*Generated]bool),
+		handledForeignKeys:        make(map[string]bool),
+		droppedTables:             make(map[string]bool),
+		droppedColumns:            make(map[string]bool),
+		droppedIndexes:            make(map[string]bool),
+		heldBackIndexes:           make(map[string]bool),
+		indexToTable:              make(map[string]QualifiedName),
+		postgresCheckPlans:        make(map[string]*postgresCheckMatchPlan),
+		emittedPrivileges:         make(map[string]bool),
+		postgresIndexPlans:        make(map[string]*postgresIndexMatchPlan),
 	}
 	if mode == GeneratorModePostgres {
 		generator.desiredSizedVarcharColumns = sizedVarcharColumns(desiredAggregated.Tables, mode)
@@ -498,6 +501,9 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 			}
 			viewDDLs = append(viewDDLs, ddls...)
 		case *Trigger:
+			if g.isPartitionTrigger(desired) {
+				continue
+			}
 			triggerDDLs, err := g.generateDDLsForCreateTrigger(desired.name, desired)
 			if err != nil {
 				return nil, err
@@ -6077,6 +6083,18 @@ func (g *Generator) findTrigger(triggers []*Trigger, target *Trigger) *Trigger {
 		}
 	}
 	return nil
+}
+
+// isPartitionTrigger reports whether PostgreSQL makes a trigger itself for that of a partitioned table.
+// Schemas that older versions exported have both.
+func (g *Generator) isPartitionTrigger(trigger *Trigger) bool {
+	partition := g.findPartitionOfByName(g.desiredPartitionOfs, trigger.tableName)
+	if partition == nil {
+		return false
+	}
+	return slices.ContainsFunc(g.desiredTriggers, func(other *Trigger) bool {
+		return g.identsEqual(other.name.Name, trigger.name.Name) && g.qualifiedNamesEqual(other.tableName, partition.parentTable)
+	}) || g.isPartitionTrigger(&Trigger{name: trigger.name, tableName: partition.parentTable})
 }
 
 // sameTable reports whether two names are those of one table, which this run may rename

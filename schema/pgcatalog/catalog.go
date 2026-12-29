@@ -301,11 +301,6 @@ type candidate struct {
 	returnsSet bool
 }
 
-// IsBuiltinFunction reports whether pg_catalog has a function of a name
-func IsBuiltinFunction(name string) bool {
-	return len(loadCatalog().funcs[name]) > 0
-}
-
 // ResolveFunction chooses the function of pg_catalog that PostgreSQL calls for a name and
 // argument types, as func_get_detail() does. It returns false where PostgreSQL would fail, or
 // where the call needs what the resolver does not know.

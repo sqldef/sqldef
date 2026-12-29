@@ -1,15 +1,11 @@
 package schema
 
 import (
-	"encoding/json"
 	"maps"
-	"math/big"
 	"reflect"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/sqldef/sqldef/v3/parser"
 	"github.com/sqldef/sqldef/v3/schema/pgcatalog"
@@ -364,10 +360,10 @@ func (tc *typeContext) resolveNode(expr parser.Expr, scope columnScope) (parser.
 		return tc.resolveNode(&parser.CastExpr{Expr: e.Expr, Type: e.Type}, scope)
 	case *parser.CastExpr:
 		elementType, isArrayType := arrayElementType(e.Type)
-		if array, ok := unwrapParenExpr(e.Expr).(*parser.ArrayConstructor); ok && isArrayType && len(array.Elements) > 0 {
+		if array, ok := e.Expr.(*parser.ArrayConstructor); ok && isArrayType && len(array.Elements) > 0 {
 			if to, ok := tc.castType(e.Type); ok {
 				// PostgreSQL casts the elements of ARRAY[...]::t[] to t, each but those of t already
-				resolved := &parser.ArrayConstructor{Variadic: array.Variadic, Elements: util.TransformSlice(array.Elements, func(element parser.Expr) parser.Expr {
+				resolved := &parser.ArrayConstructor{Elements: util.TransformSlice(array.Elements, func(element parser.Expr) parser.Expr {
 					var cast parser.Expr = &parser.CastExpr{Expr: element, Type: elementType}
 					switch element := element.(type) {
 					case *parser.ArrayConstructor:
@@ -419,20 +415,17 @@ func (tc *typeContext) resolveNode(expr parser.Expr, scope columnScope) (parser.
 	case *parser.ComparisonExpr:
 		left, lt := tc.resolve(e.Left, scope)
 		right, rt := tc.resolve(e.Right, scope)
-		resolved := &parser.ComparisonExpr{Operator: e.Operator, Left: left, Right: tc.withoutElementCasts(right, lt, scope), Escape: e.Escape, All: e.All, Any: e.Any}
+		resolved := &parser.ComparisonExpr{Operator: e.Operator, Left: left, Right: right, Escape: e.Escape, All: e.All, Any: e.Any}
 		if e.Escape != nil || e.Any || e.All {
 			// The casts of the operands of these comparisons are not modeled
 			tc.unresolved++
 			return resolved, boolType
 		}
-		op, ok := comparisonOperators[e.Operator]
-		if !ok {
-			// The pgquery parser reads every binary operator, such as @>, as a comparison
-			op = e.Operator
-		}
-		if args, t, ok := tc.resolveOperator(op, []parser.Expr{left, right}, []exprType{lt, rt}); ok {
-			resolved.Left, resolved.Right = args[0], args[1]
-			return resolved, t
+		if op, ok := comparisonOperators[e.Operator]; ok {
+			if args, t, ok := tc.resolveOperator(op, []parser.Expr{left, right}, []exprType{lt, rt}); ok {
+				resolved.Left, resolved.Right = args[0], args[1]
+				return resolved, t
+			}
 		}
 		// The comparison is still boolean, but the casts of its operands are unknown
 		tc.unresolved++
@@ -540,254 +533,18 @@ func (tc *typeContext) resolveOperator(name string, args []parser.Expr, types []
 	if !tc.allKnown(types) {
 		return nil, exprType{}, false
 	}
-	resolve := func(types []string) (*pgcatalog.Call, bool) {
-		if len(types) == 1 {
-			return tc.resolver.ResolveOperator(name, "", types[0])
-		}
-		return tc.resolver.ResolveOperator(name, types[0], types[1])
+	var call *pgcatalog.Call
+	var ok bool
+	if len(args) == 1 {
+		call, ok = tc.resolver.ResolveOperator(name, "", types[0].name)
+	} else {
+		call, ok = tc.resolver.ResolveOperator(name, types[0].name, types[1].name)
 	}
-	call, ok := resolve(typeNames(types))
 	if !ok {
 		return nil, exprType{}, false
 	}
-	args, types = tc.withoutLiteralCasts(args, types, call.Params, func(types []string) ([]string, bool) {
-		call, ok := resolve(types)
-		if !ok {
-			return nil, false
-		}
-		return call.Params, true
-	})
 	return tc.withCasts(args, types, call.Params), exprType{name: call.Result}, true
 }
-
-func (tc *typeContext) equalityParams(types []string) ([]string, bool) {
-	call, ok := tc.resolver.ResolveOperator("=", types[0], types[1])
-	if !ok {
-		return nil, false
-	}
-	return call.Params, true
-}
-
-// commonParams returns the types of values that PostgreSQL converts to one type
-func (tc *typeContext) commonParams(types []string) ([]string, bool) {
-	common, ok := tc.resolver.CommonType(types)
-	return slices.Repeat([]string{common}, len(types)), ok
-}
-
-// withoutElementCasts applies withoutLiteralCasts to the elements of the list or the array that a value
-// is compared with, where they have its type
-func (tc *typeContext) withoutElementCasts(list parser.Expr, value exprType, scope columnScope) parser.Expr {
-	params := []string{value.name, value.name}
-	if resolved, ok := tc.equalityParams(params); value.name == "" || !ok || !slices.Equal(resolved, params) {
-		return list
-	}
-	elements := func(elements []parser.Expr) []parser.Expr {
-		return util.TransformSlice(elements, func(element parser.Expr) parser.Expr {
-			_, t := tc.resolve(element, scope)
-			args, _ := tc.withoutLiteralCasts([]parser.Expr{&parser.NullVal{}, element}, []exprType{value, t}, params, tc.equalityParams)
-			return args[1]
-		})
-	}
-	switch e := list.(type) {
-	case parser.ValTuple:
-		return parser.ValTuple(elements(e))
-	case *parser.ParenExpr:
-		return &parser.ParenExpr{Expr: tc.withoutElementCasts(e.Expr, value, scope)}
-	case *parser.ArrayConstructor:
-		return &parser.ArrayConstructor{Elements: elements(e.Elements), Variadic: e.Variadic}
-	case *parser.FuncExpr:
-		if args, ok := aliasedExprs(e.Exprs); ok && len(args) == 1 && (strings.EqualFold(e.Name.Name, "any") || strings.EqualFold(e.Name.Name, "all")) {
-			call := *e
-			call.Exprs = funcCall("", tc.withoutElementCasts(args[0], value, scope)).Exprs
-			return &call
-		}
-	}
-	return list
-}
-
-// withoutLiteralCasts returns the arguments of a call without the casts of string constants that
-// PostgreSQL adds: those to the type of the parameter that the constant gets without a cast too.
-// resolve returns the types of the parameters for those of the arguments.
-func (tc *typeContext) withoutLiteralCasts(args []parser.Expr, types []exprType, params []string, resolve func([]string) ([]string, bool)) ([]parser.Expr, []exprType) {
-	args, types = slices.Clone(args), slices.Clone(types)
-	for i, arg := range args {
-		if types[i].name != params[i] && types[i].name != pgcatalog.Unknown {
-			continue
-		}
-		literal, isCast := arg, false
-		if cast, ok := unwrapParenExpr(arg).(*parser.CastExpr); ok {
-			// The comparison folds the constants of these types itself
-			if isFoldableType(cast.Type.Type) {
-				continue
-			}
-			literal, isCast = cast.Expr, true
-		}
-		val, ok := literal.(*parser.SQLVal)
-		if !ok || val.Type != parser.StrVal {
-			continue
-		}
-		if isCast {
-			untyped := typeNames(types)
-			untyped[i] = pgcatalog.Unknown
-			if untypedParams, ok := resolve(untyped); !ok || !slices.Equal(untypedParams, params) {
-				args[i] = &parser.CastExpr{Expr: tc.canonicalLiteral(val, params[i]), Type: unwrapParenExpr(arg).(*parser.CastExpr).Type}
-				continue
-			}
-			types[i] = exprType{name: pgcatalog.Unknown}
-		}
-		if t := tc.resolver.Type(params[i]); t != nil && isFoldableType(t.CastName()) {
-			if number, err := strconv.ParseFloat(val.Val, 64); err == nil && (params[i] == "float4" || params[i] == "float8") {
-				val = parser.NewStrVal(strconv.FormatFloat(number, 'f', -1, 64))
-			}
-			args[i] = &parser.CastExpr{Expr: val, Type: &parser.ConvertType{Type: t.CastName()}}
-			types[i] = exprType{name: params[i]}
-			continue
-		}
-		args[i] = tc.canonicalLiteral(val, params[i])
-	}
-	return args, types
-}
-
-func isFoldableType(name string) bool {
-	return parser.IsFoldableValueCastTypeName(strings.ToLower(name))
-}
-
-// canonicalLiteral returns a string constant in one of the forms that PostgreSQL rewrites to the same
-func (tc *typeContext) canonicalLiteral(val *parser.SQLVal, typ string) *parser.SQLVal {
-	canonical := *val
-	switch typ {
-	case "jsonb":
-		decoder := json.NewDecoder(strings.NewReader(val.Val))
-		decoder.UseNumber()
-		var parsed any
-		if decoder.Decode(&parsed) != nil {
-			return val
-		}
-		encoded, err := json.Marshal(withPlainNumbers(parsed))
-		if err != nil {
-			panic(err)
-		}
-		canonical.Val = string(encoded)
-	case "date", "timestamp", "timestamptz":
-		canonical.Val = tc.canonicalTimestamp(val.Val, typ)
-	case "regconfig", "regdictionary":
-		canonical.Val = strings.TrimPrefix(val.Val, "pg_catalog.")
-	case "time":
-		for _, layout := range []string{"15:4", "15:4:5"} {
-			if parsed, err := time.Parse(layout, strings.TrimSpace(val.Val)); err == nil {
-				canonical.Val = parsed.Format("15:04:05.999999")
-			}
-		}
-	case "jsonpath":
-		// PostgreSQL writes $.a [*] as $."a"[*]
-		canonical.Val = jsonPathToken.ReplaceAllStringFunc(val.Val, func(token string) string {
-			if name, ok := strings.CutPrefix(token, `."`); ok {
-				return "." + strings.TrimSuffix(name, `"`)
-			}
-			return strings.TrimSpace(token)
-		})
-	}
-	if strings.HasPrefix(typ, "_") {
-		canonical.Val = canonicalArray(val.Val)
-	}
-	return &canonical
-}
-
-// canonicalTimestamp returns a date or a timestamp in ISO format as PostgreSQL writes it, one with a
-// time zone in UTC. A time zone that is not known is taken for UTC.
-func (tc *typeContext) canonicalTimestamp(val, typ string) string {
-	location := time.UTC
-	zones := []string{""}
-	if typ == "timestamptz" {
-		zones = []string{"", "-07", "-07:00", "Z07:00"}
-		if tc.g.config.PostgresTimeZone != nil {
-			location = tc.g.config.PostgresTimeZone
-		}
-	}
-	for _, layout := range []string{"2006-1-2", "2006-1-2 15:4", "2006-1-2 15:4:5", "2006-1-2T15:4:5"} {
-		for _, zone := range zones {
-			parsed, err := time.ParseInLocation(layout+zone, strings.TrimSpace(val), location)
-			if err != nil {
-				continue
-			}
-			if typ == "date" {
-				return parsed.Format("2006-01-02")
-			}
-			return parsed.UTC().Format("2006-01-02 15:04:05.999999")
-		}
-	}
-	return val
-}
-
-// canonicalArray returns an array constant without the spaces and the quotes it does not need
-func canonicalArray(val string) string {
-	return arrayToken.ReplaceAllStringFunc(val, func(token string) string {
-		if element := strings.Trim(token, `"`); plainArrayElement.MatchString(element) && !strings.EqualFold(element, "null") {
-			return element
-		}
-		return strings.TrimSpace(token)
-	})
-}
-
-var (
-	// arrayToken matches a quoted element, or a delimiter with the spaces around it
-	arrayToken        = regexp.MustCompile(`"(?:[^"\\]|\\.)*"|\s*[{},]\s*`)
-	plainArrayElement = regexp.MustCompile(`^[^\s{},"\\]+$`)
-)
-
-// withPlainNumbers returns a JSON value with its numbers without exponents, as numeric writes them
-func withPlainNumbers(value any) any {
-	switch v := value.(type) {
-	case map[string]any:
-		for key, member := range v {
-			v[key] = withPlainNumbers(member)
-		}
-	case []any:
-		for i, element := range v {
-			v[i] = withPlainNumbers(element)
-		}
-	case json.Number:
-		return json.Number(plainNumber(v.String()))
-	}
-	return value
-}
-
-// plainNumber returns a number as numeric writes it, without an exponent as in 1.5e3 and with the digits
-// that .5 leaves out
-func plainNumber(val string) string {
-	val = withoutExponent(val)
-	digits, negative := strings.CutPrefix(val, "-")
-	integer, fraction, _ := strings.Cut(digits, ".")
-	if strings.Trim(integer+fraction, "0123456789") != "" {
-		return val
-	}
-	integer = strings.TrimLeft(integer, "0")
-	if integer == "" {
-		integer = "0"
-	}
-	if fraction != "" {
-		integer += "." + fraction
-	}
-	if negative {
-		return "-" + integer
-	}
-	return integer
-}
-
-func withoutExponent(val string) string {
-	mantissa, exponent, ok := strings.Cut(strings.ToLower(val), "e")
-	exp, err := strconv.Atoi(exponent)
-	// numeric has no larger ones
-	if !ok || err != nil || exp > 131072 || exp < -16383 {
-		return val
-	}
-	number, _ := new(big.Rat).SetString(val)
-	_, fraction, _ := strings.Cut(mantissa, ".")
-	return number.FloatString(max(0, len(fraction)-exp))
-}
-
-// jsonPathToken matches a quoted member name that needs no quotes, a string or a run of spaces
-var jsonPathToken = regexp.MustCompile(`\."[A-Za-z_][A-Za-z0-9_]*"|"(?:[^"\\]|\\.)*"|\s+`)
 
 func (tc *typeContext) allKnown(types []exprType) bool {
 	for _, t := range types {
@@ -887,7 +644,6 @@ func (tc *typeContext) resolveFunc(e *parser.FuncExpr, scope columnScope) (parse
 			params[i] = common
 		}
 		result = commonType(types, common)
-		args, types = tc.withoutLiteralCasts(args, types, params, tc.commonParams)
 	case "nullif":
 		if len(types) != 2 {
 			return &resolved, exprType{}
@@ -896,15 +652,14 @@ func (tc *typeContext) resolveFunc(e *parser.FuncExpr, scope columnScope) (parse
 		if !ok {
 			return &resolved, exprType{}
 		}
-		args, types = tc.withoutLiteralCasts(args, types, call.Params, tc.equalityParams)
 		// The result has the type of the first argument converted for the operator
 		params, result = call.Params, exprType{name: call.Params[0]}
 		if result.name == types[0].name {
 			result = types[0]
 		}
 	default:
-		// A function named like a type is a cast where no function takes its one argument
-		if _, isType := pgcatalog.BuiltinTypeName(name); isType && len(types) == 1 {
+		// A function named like a type is a cast where no function takes the argument
+		if _, isType := pgcatalog.BuiltinTypeName(name); isType {
 			return &resolved, exprType{}
 		}
 		call, ok := tc.resolver.ResolveFunction(name, typeNames(types))
@@ -912,15 +667,6 @@ func (tc *typeContext) resolveFunc(e *parser.FuncExpr, scope columnScope) (parse
 			return &resolved, exprType{}
 		}
 		params, result = call.Params, exprType{name: call.Result}
-		if e.WithinGroup == nil {
-			args, types = tc.withoutLiteralCasts(args, types, params, func(types []string) ([]string, bool) {
-				call, ok := tc.resolver.ResolveFunction(name, types)
-				if !ok {
-					return nil, false
-				}
-				return call.Params, true
-			})
-		}
 		// A hypothetical-set aggregate converts each direct argument and its aggregated
 		// argument to their common type
 		if e.WithinGroup != nil && direct*2 == len(args) && slices.Equal(slices.Compact(slices.Clone(params)), []string{"any"}) {
@@ -1009,7 +755,6 @@ func (tc *typeContext) resolveCase(e *parser.CaseExpr, scope columnScope) (parse
 	for i := range params {
 		params[i] = common
 	}
-	results, types = tc.withoutLiteralCasts(results, types, params, tc.commonParams)
 	cast := tc.withCasts(results, types, params)
 	for i := range resolved.Whens {
 		resolved.Whens[i].Val = cast[i]
@@ -1055,18 +800,10 @@ func (g *Generator) resolveExpressionTypes() {
 
 func (g *Generator) resolveTableExpressionTypes(tc *typeContext, table *Table) {
 	scope := tc.tableScope(table)
-	addPolicy := func(expr parser.Expr) {
-		if expr != nil && hashableExpr(expr) {
-			g.typedExprs[expr] = resolveForms(tc, func() parser.Expr {
-				resolved, _ := tc.resolve(tc.asStored(expr), scope)
-				return resolved
-			})
-		}
-	}
 	add := func(expr parser.Expr) {
 		if expr != nil && hashableExpr(expr) {
 			g.typedExprs[expr] = resolveForms(tc, func() parser.Expr {
-				resolved, _ := tc.resolve(tc.asStored(withoutColumnQualifiers(expr)), scope)
+				resolved, _ := tc.resolve(expr, scope)
 				return resolved
 			})
 		}
@@ -1095,8 +832,8 @@ func (g *Generator) resolveTableExpressionTypes(tc *typeContext, table *Table) {
 		add(exclusion.where)
 	}
 	for _, policy := range table.policies {
-		addPolicy(policy.using)
-		addPolicy(policy.withCheck)
+		add(policy.using)
+		add(policy.withCheck)
 	}
 }
 
@@ -1147,8 +884,8 @@ func (g *Generator) typedViews(a, b parser.SelectStatement) (parser.SelectStatem
 }
 
 // extractAsDatePart rewrites EXTRACT(field FROM source) to date_part('field', source), as PostgreSQL
-// before 14 does when it parses a view or an expression
-func extractAsDatePart[T any](tree T) T {
+// before 14 does when it parses a view
+func extractAsDatePart(definition parser.SelectStatement) parser.SelectStatement {
 	var rewrite func(expr parser.Expr) parser.Expr
 	rewrite = func(expr parser.Expr) parser.Expr {
 		expr = mapChildExprs(expr, rewrite)
@@ -1161,117 +898,7 @@ func extractAsDatePart[T any](tree T) T {
 			&parser.AliasedExpr{Expr: extract.Source},
 		}}
 	}
-	return copyTree(reflect.ValueOf(&tree).Elem(), replaceExprs(rewrite)).Interface().(T)
-}
-
-// asStored returns an expression of a table as PostgreSQL writes it back, types aside
-func (tc *typeContext) asStored(expr parser.Expr) parser.Expr {
-	if tc.g.config.PostgresDatePartIsExtractAlias {
-		expr = extractAsDatePart(expr)
-	}
-	var rewrite func(expr parser.Expr) parser.Expr
-	rewrite = func(expr parser.Expr) parser.Expr {
-		expr = mapChildExprs(expr, rewrite)
-		switch e := expr.(type) {
-		case *parser.SQLVal:
-			switch e.Type {
-			case parser.FloatVal:
-				return parser.NewFloatVal(plainNumber(e.Val))
-			case parser.IntVal:
-				return parser.NewIntVal(plainNumber(e.Val))
-			}
-		case *parser.TypedLiteral:
-			if val, ok := e.Value.(*parser.SQLVal); ok {
-				return parser.NewStringCast(val, &parser.ConvertType{Type: e.Type})
-			}
-		case *parser.ComparisonExpr:
-			if e.Escape == nil {
-				return expr
-			}
-			// x LIKE y ESCAPE z is x ~~ like_escape(y, z)
-			like := *e
-			like.Right = funcCall("like_escape", e.Right, e.Escape)
-			like.Escape = nil
-			return &like
-		case *parser.RangeCond:
-			// x BETWEEN a AND b is x >= a AND x <= b
-			compare := func(operator string, bound parser.Expr) parser.Expr {
-				return &parser.ComparisonExpr{Left: e.Left, Operator: operator, Right: bound}
-			}
-			switch e.Operator {
-			case parser.BetweenStr:
-				return &parser.AndExpr{Left: compare(parser.GreaterEqualStr, e.From), Right: compare(parser.LessEqualStr, e.To)}
-			case parser.NotBetweenStr:
-				return &parser.OrExpr{Left: compare(parser.LessThanStr, e.From), Right: compare(parser.GreaterThanStr, e.To)}
-			}
-		case *parser.FuncExpr:
-			return tc.callAsStored(e)
-		}
-		return expr
-	}
-	return rewrite(expr)
-}
-
-func funcCall(name string, args ...parser.Expr) *parser.FuncExpr {
-	return &parser.FuncExpr{Name: parser.NewIdent(name, false), Exprs: util.TransformSlice(args, func(arg parser.Expr) parser.SelectExpr {
-		return &parser.AliasedExpr{Expr: arg}
-	})}
-}
-
-// withoutColumnQualifiers returns an expression without the names of the table before its columns,
-// which PostgreSQL leaves out where an expression reads one table
-func withoutColumnQualifiers(expr parser.Expr) parser.Expr {
-	if name, ok := expr.(*parser.ColName); ok {
-		return &parser.ColName{Name: name.Name}
-	}
-	return mapChildExprs(expr, withoutColumnQualifiers)
-}
-
-// variadicElements returns the elements of an array passed as VARIADIC, each with a cast of the array
-func variadicElements(arg parser.Expr) ([]parser.Expr, bool) {
-	switch e := unwrapParenExpr(arg).(type) {
-	case *parser.ArrayConstructor:
-		return e.Elements, e.Variadic
-	case *parser.CastExpr:
-		elementType, isArray := arrayElementType(e.Type)
-		elements, ok := variadicElements(e.Expr)
-		if !isArray || !ok {
-			return nil, false
-		}
-		return util.TransformSlice(elements, func(element parser.Expr) parser.Expr {
-			return &parser.CastExpr{Expr: element, Type: elementType}
-		}), true
-	}
-	return nil, false
-}
-
-func (tc *typeContext) callAsStored(e *parser.FuncExpr) parser.Expr {
-	call := *e
-	// The pgquery parser reads SUBSTRING(x FROM y) as pg_catalog.substring(x, y)
-	if parser.IsPgCatalog(call.Qualifier) && !tc.userFunctions[tc.functionKey(call.Name)] {
-		call.Qualifier = Ident{}
-	}
-	// A function of the default schema goes without its schema, unless a built-in one has its name
-	if !call.Qualifier.IsEmpty() && tc.functionKey(call.Qualifier) == tc.g.defaultSchema && !pgcatalog.IsBuiltinFunction(tc.functionKey(call.Name)) {
-		call.Qualifier = Ident{}
-	}
-	args, ok := aliasedExprs(call.Exprs)
-	if !ok || len(args) == 0 {
-		return &call
-	}
-	// PostgreSQL writes f(a, b) as f(VARIADIC ARRAY[a, b]) where f takes an array of them
-	if elements, ok := variadicElements(args[len(args)-1]); ok {
-		call.Exprs = funcCall("", append(slices.Clone(args[:len(args)-1]), elements...)...).Exprs
-	}
-	// The generic parser reads POSITION((x) IN (y)) as a call with the argument x IN (y)
-	if len(args) == 1 && call.Qualifier.IsEmpty() && tc.functionKey(call.Name) == "position" {
-		if in, ok := args[0].(*parser.ComparisonExpr); ok && in.Operator == parser.InStr {
-			if list, ok := in.Right.(parser.ValTuple); ok && len(list) == 1 {
-				return funcCall("position", list[0], in.Left)
-			}
-		}
-	}
-	return &call
+	return copyTree(reflect.ValueOf(&definition).Elem(), replaceExprs(rewrite)).Interface().(parser.SelectStatement)
 }
 
 func (g *Generator) viewForms(definition parser.SelectStatement) typedForms[parser.SelectStatement] {
