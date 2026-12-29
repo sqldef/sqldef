@@ -873,103 +873,71 @@ RemoveEnumValueWithDependentObjects:
   legacy_ignore_quotes: false
   current: |
     CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy');
-    CREATE FUNCTION is_ok(v mood) RETURNS boolean LANGUAGE sql AS $$ SELECT v = 'ok' $$;
-    CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
-    CREATE TABLE moods (
-      mood mood NOT NULL PRIMARY KEY
-    );
     CREATE TABLE people (
       id bigint NOT NULL PRIMARY KEY,
       mood mood NOT NULL,
       label text DEFAULT ('ok'::mood)::text,
       CONSTRAINT mood_check CHECK (mood <> 'ok' OR id > 0),
       CONSTRAINT label_check CHECK (label IS NULL OR label::mood = 'ok'),
-      CONSTRAINT id_check CHECK (id > 0),
-      CONSTRAINT people_mood_fkey FOREIGN KEY (mood) REFERENCES moods (mood)
+      CONSTRAINT id_check CHECK (id > 0)
     );
-    CREATE FUNCTION count_mood(v mood) RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM people WHERE mood = v $$;
     CREATE INDEX people_mood ON people (mood);
     CREATE INDEX people_ok ON people (id) WHERE mood = 'ok';
     CREATE UNIQUE INDEX people_is_ok ON people ((mood = 'ok'), id);
     CREATE POLICY people_policy ON people USING (mood = 'ok');
-    CREATE TRIGGER people_when BEFORE UPDATE ON people FOR EACH ROW WHEN (NEW.mood = 'ok') EXECUTE FUNCTION touch();
-    CREATE TRIGGER people_of BEFORE UPDATE OF mood ON people FOR EACH ROW EXECUTE FUNCTION touch();
     CREATE VIEW ok_people AS SELECT id, mood FROM people WHERE mood = 'ok';
     CREATE VIEW ok_ids AS SELECT id FROM ok_people;
     CREATE VIEW people_ids AS SELECT id FROM people;
     COMMENT ON TYPE mood IS 'Mood';
     COMMENT ON INDEX people_ok IS 'OK';
     COMMENT ON CONSTRAINT mood_check ON people IS 'Check';
-    COMMENT ON TRIGGER people_when ON people IS 'When';
     COMMENT ON VIEW ok_people IS 'OK';
   desired: |
     CREATE TYPE mood AS ENUM ('ok', 'happy');
-    CREATE FUNCTION is_ok(v mood) RETURNS boolean LANGUAGE sql AS $$ SELECT v = 'ok' $$;
-    CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
-    CREATE TABLE moods (
-      mood mood NOT NULL PRIMARY KEY
-    );
     CREATE TABLE people (
       id bigint NOT NULL PRIMARY KEY,
       mood mood NOT NULL,
       label text DEFAULT ('ok'::mood)::text,
       CONSTRAINT mood_check CHECK (mood <> 'ok' OR id > 0),
       CONSTRAINT label_check CHECK (label IS NULL OR label::mood = 'ok'),
-      CONSTRAINT id_check CHECK (id > 0),
-      CONSTRAINT people_mood_fkey FOREIGN KEY (mood) REFERENCES moods (mood)
+      CONSTRAINT id_check CHECK (id > 0)
     );
-    CREATE FUNCTION count_mood(v mood) RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM people WHERE mood = v $$;
     CREATE INDEX people_mood ON people (mood);
     CREATE INDEX people_ok ON people (id) WHERE mood = 'ok';
     CREATE UNIQUE INDEX people_is_ok ON people ((mood = 'ok'), id);
     CREATE POLICY people_policy ON people USING (mood = 'ok');
-    CREATE TRIGGER people_when BEFORE UPDATE ON people FOR EACH ROW WHEN (NEW.mood = 'ok') EXECUTE FUNCTION touch();
-    CREATE TRIGGER people_of BEFORE UPDATE OF mood ON people FOR EACH ROW EXECUTE FUNCTION touch();
     CREATE VIEW ok_people AS SELECT id, mood FROM people WHERE mood = 'ok';
     CREATE VIEW ok_ids AS SELECT id FROM ok_people;
     CREATE VIEW people_ids AS SELECT id FROM people;
     COMMENT ON TYPE mood IS 'Mood';
     COMMENT ON INDEX people_ok IS 'OK';
     COMMENT ON CONSTRAINT mood_check ON people IS 'Check';
-    COMMENT ON TRIGGER people_when ON people IS 'When';
     COMMENT ON VIEW ok_people IS 'OK';
   up: |
-    DROP TRIGGER people_of ON public.people;
-    DROP TRIGGER people_when ON public.people;
     DROP POLICY people_policy ON public.people;
     DROP VIEW public.ok_ids;
     DROP VIEW public.ok_people;
-    ALTER TABLE public.people DROP CONSTRAINT people_mood_fkey;
     ALTER TABLE public.people DROP CONSTRAINT label_check;
     ALTER TABLE public.people ALTER COLUMN label DROP DEFAULT;
     ALTER TABLE public.people DROP CONSTRAINT mood_check;
     DROP INDEX public.people_ok;
     DROP INDEX public.people_is_ok;
-    DROP FUNCTION public.count_mood(public.mood);
-    DROP FUNCTION public.is_ok(public.mood);
     ALTER TYPE public.mood RENAME TO mood_sqldef_old;
     CREATE TYPE mood AS ENUM ('ok', 'happy');
-    ALTER TABLE public.moods ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
     ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
     DROP TYPE public.mood_sqldef_old;
-    CREATE FUNCTION is_ok(v mood) RETURNS boolean LANGUAGE sql AS $$ SELECT v = 'ok' $$;
-    CREATE FUNCTION count_mood(v mood) RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM people WHERE mood = v $$;
     ALTER TABLE public.people ALTER COLUMN label SET DEFAULT 'ok'::mood::text;
     ALTER TABLE public.people ADD CONSTRAINT mood_check CHECK (mood <> 'ok' OR id > 0);
     ALTER TABLE public.people ADD CONSTRAINT label_check CHECK (label is null OR label::mood = 'ok');
     CREATE POLICY people_policy ON people USING (mood = 'ok');
-    CREATE TRIGGER people_when before update ON public.people FOR EACH ROW WHEN (NEW.mood = 'ok') EXECUTE FUNCTION touch();
-    CREATE TRIGGER people_of before update OF mood ON public.people FOR EACH ROW EXECUTE FUNCTION touch();
     CREATE VIEW ok_people AS SELECT id, mood FROM people WHERE mood = 'ok';
     CREATE VIEW ok_ids AS SELECT id FROM ok_people;
     COMMENT ON TYPE public.mood IS 'Mood';
     COMMENT ON CONSTRAINT mood_check ON public.people IS 'Check';
-    COMMENT ON TRIGGER people_when ON public.people IS 'When';
     COMMENT ON VIEW public.ok_people IS 'OK';
     CREATE INDEX people_ok ON public.people (id) WHERE mood = 'ok';
     CREATE UNIQUE INDEX people_is_ok ON public.people ((mood = 'ok'), id);
     COMMENT ON INDEX public.people_ok IS 'OK';
-    ALTER TABLE public.people ADD CONSTRAINT people_mood_fkey FOREIGN KEY (mood) REFERENCES public.moods (mood);
   down: |
     ALTER TYPE public.mood ADD VALUE 'sad' BEFORE 'ok';
 
@@ -998,14 +966,14 @@ RemoveEnumValueWithRenamesAndColumnsLeavingType:
   up: |
     ALTER TYPE s.mood RENAME TO feeling;
     ALTER TYPE s.feeling RENAME VALUE 'happy' TO 'glad';
+    ALTER TABLE public.people ALTER COLUMN mood DROP DEFAULT;
+    ALTER TABLE public.people ALTER COLUMN label DROP DEFAULT;
     ALTER TYPE s.feeling RENAME TO feeling_sqldef_old;
     CREATE TYPE s.feeling /* @renamed from=mood */ AS ENUM ('ok', 'glad' /* @renamed from=happy */);
-    ALTER TABLE public.people ALTER COLUMN mood DROP DEFAULT;
     ALTER TABLE public.people ALTER COLUMN mood TYPE s.feeling USING mood::text::s.feeling;
     ALTER TABLE public.people RENAME TO persons;
     ALTER TABLE public.persons RENAME COLUMN mood TO feeling;
     ALTER TABLE public.persons ALTER COLUMN feeling SET DEFAULT 'glad';
-    ALTER TABLE public.persons ALTER COLUMN label DROP DEFAULT;
     ALTER TABLE public.persons ALTER COLUMN label TYPE text;
     ALTER TABLE public.persons ALTER COLUMN label SET DEFAULT 'sad';
     DROP TABLE public.gone;
@@ -1038,49 +1006,179 @@ AddEnumValueWithStaleRenameAnnotation:
     CREATE TYPE mood AS ENUM ('ok');
     DROP TYPE public.mood_sqldef_old;
 
-RemoveEnumValueUsedThroughFunctions:
+RemoveEnumValueUsedByFunction:
   legacy_ignore_quotes: false
   current: |
-    CREATE TYPE "Mood" AS ENUM ('sad', 'ok', 'happy');
-    CREATE FUNCTION default_mood() RETURNS "Mood" LANGUAGE sql IMMUTABLE AS $$ SELECT 'ok'::"Mood" $$;
-    CREATE FUNCTION score(v "Mood"[], w integer) RETURNS integer LANGUAGE sql IMMUTABLE AS $$ SELECT w $$;
-    CREATE FUNCTION moods() RETURNS TABLE(id integer, val "Mood") LANGUAGE sql AS $$ SELECT 1, 'ok'::"Mood" $$;
-    CREATE TABLE people (
-      id bigint NOT NULL PRIMARY KEY,
-      mood "Mood" DEFAULT default_mood(),
-      score integer DEFAULT score('{ok}', 1)
-    );
-    CREATE VIEW moods_view AS SELECT default_mood() AS m;
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE people (mood mood);
+    CREATE FUNCTION is_ok(v mood) RETURNS boolean LANGUAGE sql AS $$ SELECT v = 'ok' $$;
   desired: |
-    CREATE TYPE "Mood" AS ENUM ('ok', 'happy');
-    CREATE FUNCTION default_mood() RETURNS "Mood" LANGUAGE sql IMMUTABLE AS $$ SELECT 'ok'::"Mood" $$;
-    CREATE FUNCTION score(v "Mood"[], w integer) RETURNS integer LANGUAGE sql IMMUTABLE AS $$ SELECT w $$;
-    CREATE FUNCTION moods() RETURNS TABLE(id integer, val "Mood") LANGUAGE sql AS $$ SELECT 1, 'ok'::"Mood" $$;
-    CREATE TABLE people (
-      id bigint NOT NULL PRIMARY KEY,
-      mood "Mood" DEFAULT default_mood(),
-      score integer DEFAULT score('{ok}', 1)
-    );
-    CREATE VIEW moods_view AS SELECT default_mood() AS m;
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE people (mood mood);
+    CREATE FUNCTION is_ok(v mood) RETURNS boolean LANGUAGE sql AS $$ SELECT v = 'ok' $$;
   up: |
-    DROP VIEW public.moods_view;
-    ALTER TABLE public.people ALTER COLUMN mood DROP DEFAULT;
-    ALTER TABLE public.people ALTER COLUMN score DROP DEFAULT;
-    DROP FUNCTION public.default_mood();
-    DROP FUNCTION public.moods();
-    DROP FUNCTION public.score(public."Mood"[], integer);
-    ALTER TYPE public."Mood" RENAME TO "Mood_sqldef_old";
-    CREATE TYPE "Mood" AS ENUM ('ok', 'happy');
-    ALTER TABLE public.people ALTER COLUMN mood TYPE public."Mood" USING mood::text::public."Mood";
-    DROP TYPE public."Mood_sqldef_old";
-    CREATE FUNCTION default_mood() RETURNS "Mood" LANGUAGE sql IMMUTABLE AS $$ SELECT 'ok'::"Mood" $$;
-    CREATE FUNCTION score(v "Mood"[], w integer) RETURNS integer LANGUAGE sql IMMUTABLE AS $$ SELECT w $$;
-    CREATE FUNCTION moods() RETURNS TABLE(id integer, val "Mood") LANGUAGE sql AS $$ SELECT 1, 'ok'::"Mood" $$;
-    ALTER TABLE public.people ALTER COLUMN mood SET DEFAULT default_mood();
-    ALTER TABLE public.people ALTER COLUMN score SET DEFAULT score('{ok}', 1);
-    CREATE VIEW moods_view AS SELECT default_mood() AS m;
+    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    -- Skipped: CREATE TYPE mood AS ENUM ('ok');
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    -- Skipped: DROP TYPE public.mood_sqldef_old;
+  down: ""
+
+RemoveEnumValueUsedByTableFunction:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE people (mood mood);
+    CREATE FUNCTION moods() RETURNS TABLE(id integer, val mood) LANGUAGE sql AS $$ SELECT 1, 'ok'::mood $$;
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE people (mood mood);
+    CREATE FUNCTION moods() RETURNS TABLE(id integer, val mood) LANGUAGE sql AS $$ SELECT 1, 'ok'::mood $$;
+  up: |
+    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    -- Skipped: CREATE TYPE mood AS ENUM ('ok');
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    -- Skipped: DROP TYPE public.mood_sqldef_old;
+  down: ""
+
+RemoveEnumValueUsedByTrigger:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE people (mood mood);
+    CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER people_touch BEFORE UPDATE OF mood ON people FOR EACH ROW EXECUTE FUNCTION touch();
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE people (mood mood);
+    CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TRIGGER people_touch BEFORE UPDATE OF mood ON people FOR EACH ROW EXECUTE FUNCTION touch();
+  up: |
+    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    -- Skipped: CREATE TYPE mood AS ENUM ('ok');
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    -- Skipped: DROP TYPE public.mood_sqldef_old;
+  down: ""
+
+RemoveEnumValueUsedByForeignKey:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE people (mood mood);
+    CREATE TABLE moods (mood mood PRIMARY KEY);
+    ALTER TABLE people ADD CONSTRAINT people_mood_fkey FOREIGN KEY (mood) REFERENCES moods (mood);
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE people (mood mood);
+    CREATE TABLE moods (mood mood PRIMARY KEY);
+    ALTER TABLE people ADD CONSTRAINT people_mood_fkey FOREIGN KEY (mood) REFERENCES moods (mood);
+  up: |
+    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    -- Skipped: CREATE TYPE mood AS ENUM ('ok');
+    -- Skipped: ALTER TABLE public.moods ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    -- Skipped: DROP TYPE public.mood_sqldef_old;
+  down: ""
+
+RemoveEnumValueUsedByGeneratedColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE people (mood mood);
+    CREATE TABLE stats (mood mood, ok boolean GENERATED ALWAYS AS (mood = 'ok') STORED);
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE people (mood mood);
+    CREATE TABLE stats (mood mood, ok boolean GENERATED ALWAYS AS (mood = 'ok') STORED);
+  up: |
+    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    -- Skipped: CREATE TYPE mood AS ENUM ('ok');
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    -- Skipped: ALTER TABLE public.stats ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    -- Skipped: DROP TYPE public.mood_sqldef_old;
+  down: ""
+
+RemoveEnumValueUsedByViewOfPolicy:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE people (id bigint, mood mood);
+    CREATE TABLE notes (person bigint);
+    CREATE VIEW ok_ids AS SELECT id FROM people WHERE mood = 'ok';
+    CREATE POLICY notes_policy ON notes USING (EXISTS (SELECT 1 FROM ok_ids WHERE id = person));
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE people (id bigint, mood mood);
+    CREATE TABLE notes (person bigint);
+    CREATE VIEW ok_ids AS SELECT id FROM people WHERE mood = 'ok';
+    CREATE POLICY notes_policy ON notes USING (EXISTS (SELECT 1 FROM ok_ids WHERE id = person));
+  up: |
+    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    -- Skipped: CREATE TYPE mood AS ENUM ('ok');
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    -- Skipped: DROP TYPE public.mood_sqldef_old;
+  down: ""
+
+RemoveEnumValueWithTypeRenameAndDependentObjects:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE people (label text, CONSTRAINT label_check CHECK (label::mood = 'ok'));
+    CREATE VIEW oks AS SELECT label FROM people WHERE label::mood = 'ok';
+  desired: |
+    CREATE TYPE feeling /* @renamed from=mood */ AS ENUM ('ok');
+    CREATE TABLE people (label text, CONSTRAINT label_check CHECK (label::feeling = 'ok'));
+    CREATE VIEW oks AS SELECT label FROM people WHERE label::feeling = 'ok';
+  up: |
+    ALTER TYPE public.mood RENAME TO feeling;
+    DROP VIEW public.oks;
+    ALTER TABLE public.people DROP CONSTRAINT label_check;
+    ALTER TYPE public.feeling RENAME TO feeling_sqldef_old;
+    CREATE TYPE feeling /* @renamed from=mood */ AS ENUM ('ok');
+    DROP TYPE public.feeling_sqldef_old;
+    ALTER TABLE public.people ADD CONSTRAINT label_check CHECK (label::feeling = 'ok');
+    CREATE VIEW oks AS SELECT label FROM people WHERE label::feeling = 'ok';
   down: |
-    ALTER TYPE public."Mood" ADD VALUE 'sad' BEFORE 'ok';
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    ALTER TABLE public.people DROP CONSTRAINT label_check;
+    ALTER TABLE public.people ADD CONSTRAINT label_check CHECK (label::mood = 'ok');
+    CREATE OR REPLACE VIEW oks AS SELECT label FROM people WHERE label::mood = 'ok';
+    DROP TYPE public.feeling;
+
+RemoveEnumValueOfTypeWithSameNameInDifferentSchema:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE SCHEMA s;
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TYPE s.mood AS ENUM ('sad', 'ok');
+    CREATE FUNCTION is_ok(v mood) RETURNS boolean LANGUAGE sql AS $$ SELECT v = 'ok' $$;
+    CREATE TABLE people (a mood CONSTRAINT a_check CHECK (a <> 'sad'), b s.mood);
+  desired: |
+    CREATE SCHEMA s;
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TYPE s.mood AS ENUM ('ok');
+    CREATE FUNCTION is_ok(v mood) RETURNS boolean LANGUAGE sql AS $$ SELECT v = 'ok' $$;
+    CREATE TABLE people (a mood CONSTRAINT a_check CHECK (a <> 'sad'), b s.mood);
+  up: |
+    ALTER TYPE s.mood RENAME TO mood_sqldef_old;
+    CREATE TYPE s.mood AS ENUM ('ok');
+    ALTER TABLE public.people ALTER COLUMN b TYPE s.mood USING b::text::s.mood;
+    DROP TYPE s.mood_sqldef_old;
+  down: |
+    ALTER TYPE s.mood ADD VALUE 'sad' BEFORE 'ok';
+
+RenameEnumValuesFromEachOther:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('ok');
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok' /* @renamed from=fine */, 'fine' /* @renamed from=ok */);
+  up: |
+    ALTER TYPE public.mood RENAME VALUE 'ok' TO 'fine';
+    ALTER TYPE public.mood ADD VALUE 'ok' BEFORE 'fine';
+  down: |
+    ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    CREATE TYPE mood AS ENUM ('ok');
+    DROP TYPE public.mood_sqldef_old;
 
 RemoveEnumValueWithSchemaQualifiedMixedCaseType:
   legacy_ignore_quotes: false

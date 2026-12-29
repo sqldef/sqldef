@@ -539,11 +539,16 @@ DROP TYPE public.status_sqldef_old;
 
 - Every table with a column of the type is rewritten under an `ACCESS EXCLUSIVE` lock.
 - The migration fails and is rolled back when a row still has a removed value. Update such rows first.
-- Defaults, views, triggers, policies, functions, foreign keys, CHECK and EXCLUDE constraints, and partial or expression indexes that depend on the type are dropped and created again from the schema file.
-- The owner and the privileges of the type, and the privileges of a function that takes or returns it, are not restored.
-- The migration fails and is rolled back when something else depends on the type, such as a composite type, a partition key or an inherited column.
+- Defaults, views, policies, CHECK constraints, and partial or expression indexes that depend on the type are dropped and created again from the schema file.
+- The owner and the privileges of the type are not restored.
 
-The statements that create the type again are only shown as `-- Skipped:` without `--enable-drop`, or when the type is used by a domain, a generated column, or an object that the configuration excludes, such as a table in `skip_tables`. Values that the schema file adds are still added.
+The statements that create the type again are only shown as `-- Skipped:` in these cases. Values that the schema file adds are still added:
+
+- `--enable-drop` is not given.
+- A function, a trigger, a domain, a generated column, a foreign key or an EXCLUDE constraint depends on the type or on a column of the type, or a policy reads a view that does. Drop it first, or change the type by hand.
+- An object that the configuration excludes, such as a table in `skip_tables`, depends on the type.
+
+The migration fails and is rolled back when an object that psqldef does not see depends on the type, such as a composite type or a table outside `target_schema`.
 
 ### Enum Type Renaming
 

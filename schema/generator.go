@@ -2775,27 +2775,33 @@ func (g *Generator) appendColumnTypeChange(ddls []statement, table QualifiedName
 	return append(ddls, statements...)
 }
 
-// dropViewsReading appends the drops of the views that reads holds for, given their dependencies,
-// and of the views that depend on those. They are created again from the desired schema. changed
-// names what changes under the views, for the log.
-func (g *Generator) dropViewsReading(ddls []statement, reads func(view *View, deps []string) bool, changed ...any) []statement {
+// viewsReading returns the current views that reads holds for, given their dependencies, and the
+// views that depend on those. It returns the dependencies of all views too.
+func (g *Generator) viewsReading(reads func(view *View, deps []string) bool) ([]*View, map[string][]string) {
 	viewDeps := map[string][]string{}
-	dropped := map[string]bool{}
+	reading := map[string]bool{}
 	for _, view := range g.currentViews {
 		key := g.viewKey(view)
 		viewDeps[key] = g.viewDependencies(view)
-		dropped[key] = reads(view, viewDeps[key])
+		reading[key] = reads(view, viewDeps[key])
 	}
 	for grown := true; grown; {
 		grown = false
 		for key, deps := range util.CanonicalMapIter(viewDeps) {
-			if !dropped[key] && slices.ContainsFunc(deps, func(dep string) bool { return dropped[dep] }) {
-				dropped[key] = true
+			if !reading[key] && slices.ContainsFunc(deps, func(dep string) bool { return reading[dep] }) {
+				reading[key] = true
 				grown = true
 			}
 		}
 	}
-	dependents := slices.DeleteFunc(slices.Clone(g.currentViews), func(view *View) bool { return !dropped[g.viewKey(view)] })
+	views := slices.DeleteFunc(slices.Clone(g.currentViews), func(view *View) bool { return !reading[g.viewKey(view)] })
+	return views, viewDeps
+}
+
+// dropViewsReading appends the drops of viewsReading. They are created again from the desired
+// schema. changed names what changes under the views, for the log.
+func (g *Generator) dropViewsReading(ddls []statement, reads func(view *View, deps []string) bool, changed ...any) []statement {
+	dependents, viewDeps := g.viewsReading(reads)
 	if len(dependents) == 0 {
 		return ddls
 	}
