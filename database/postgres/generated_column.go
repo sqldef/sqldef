@@ -266,6 +266,8 @@ func (d *PostgresDatabase) generatedColumnLimits(table QualifiedName, column str
 				OR d.deptype = 'n' AND d.classid NOT IN ('pg_class'::regclass, 'pg_rewrite'::regclass, 'pg_constraint'::regclass,
 				'pg_trigger'::regclass, 'pg_policy'::regclass, 'pg_statistic_ext'::regclass, 'pg_attrdef'::regclass)
 				OR d.classid = 'pg_rewrite'::regclass AND EXISTS (SELECT 1 FROM pg_rewrite rule WHERE rule.oid = d.objid AND rule.rulename <> '_RETURN')
+		) OR EXISTS (
+			SELECT 1 FROM pg_statistic_ext WHERE stxrelid IN (SELECT oid FROM views)
 		), EXISTS (
 			SELECT 1
 			FROM columns c
@@ -320,7 +322,8 @@ func (d *PostgresDatabase) generatedColumnLimits(table QualifiedName, column str
 			WHERE NOT con.convalidated
 				OR to_jsonb(con)->>'confdelsetcols' IS NOT NULL
 				OR con.contype = 'n' AND con.coninhcount = 0 AND (
-					con.conname <> (SELECT relname FROM pg_class WHERE oid = c.oid) || '_' || $2 || '_not_null'
+					-- The name that PostgreSQL gives has those of the table and the column shortened or before a rename
+					con.conname !~ '_not_null[0-9]*$'
 					OR con.connoinherit OR obj_description(con.oid, 'pg_constraint') IS NOT NULL
 				)
 				OR con.contype = 'x' AND EXISTS (
@@ -486,6 +489,26 @@ func (d *PostgresDatabase) columnDependents(table QualifiedName, column string) 
 				WHERE col_description(c.oid, a.attnum) IS NOT NULL
 			) setting (statement)
 			UNION ALL
+			SELECT 9, 0, 0, format('ALTER MATERIALIZED VIEW %s.%s ALTER COLUMN %I SET %s', c.relnamespace::regnamespace, chr(1), a.attname, setting.action), '', setting.of_type, 'view column', c.oid, a.attname::text
+			FROM views v
+			JOIN pg_class c ON c.oid = v.oid AND c.relkind = 'm'
+			JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+			JOIN pg_type typ ON typ.oid = a.atttypid
+			CROSS JOIN LATERAL (
+				SELECT format('STATISTICS %s', to_jsonb(a)->>'attstattarget'), false
+				WHERE (to_jsonb(a)->>'attstattarget')::int >= 0
+				UNION ALL
+				SELECT format('(%s = %s)', option_name, option_value), false
+				FROM pg_options_to_table(a.attoptions)
+				WHERE option_name IN ('n_distinct', 'n_distinct_inherited')
+				UNION ALL
+				SELECT format('STORAGE %s', CASE a.attstorage WHEN 'p' THEN 'PLAIN' WHEN 'e' THEN 'EXTERNAL' WHEN 'm' THEN 'MAIN' ELSE 'EXTENDED' END), true
+				WHERE a.attstorage <> typ.typstorage
+				UNION ALL
+				SELECT format('COMPRESSION %s', CASE to_jsonb(a)->>'attcompression' WHEN 'p' THEN 'pglz' ELSE 'lz4' END), true
+				WHERE to_jsonb(a)->>'attcompression' <> ''
+			) setting (action, of_type)
+			UNION ALL
 			SELECT 9, 'pg_class'::regclass, i.indexrelid, format('COMMENT ON INDEX %s.%s IS %L', i.relnamespace::regnamespace, chr(1), obj_description(i.indexrelid, 'pg_class')), '', false, 'index', i.indrelid, i.relname::text
 			FROM indexes i
 			WHERE i.indrelid IN (SELECT oid FROM views) AND obj_description(i.indexrelid, 'pg_class') IS NOT NULL
@@ -515,9 +538,15 @@ func (d *PostgresDatabase) columnDependents(table QualifiedName, column string) 
 			JOIN dependents d ON d.classid = 'pg_trigger'::regclass AND d.objid = t.oid
 			UNION ALL
 			SELECT 10, 0, 0, format('COMMENT ON POLICY %s ON %s IS %L', chr(1), p.polrelid::regclass, obj_description(p.oid, 'pg_policy')), '', false, 'policy', p.polrelid, p.polname::text
-			FROM dependents d
-			JOIN pg_policy p ON d.classid = 'pg_policy'::regclass AND p.oid = d.objid
-			WHERE obj_description(p.oid, 'pg_policy') IS NOT NULL
+			FROM pg_policy p
+			WHERE obj_description(p.oid, 'pg_policy') IS NOT NULL AND EXISTS (
+				SELECT 1
+				FROM pg_depend d
+				LEFT JOIN tables t ON t.oid = d.refobjid
+				LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid AND a.attname = $3
+				WHERE d.classid = 'pg_policy'::regclass AND d.objid = p.oid AND d.refclassid = 'pg_class'::regclass
+					AND (a.attnum IS NOT NULL OR d.refobjid IN (SELECT oid FROM views))
+			)
 		)
 		SELECT s.statement, s.grantee, s.of_type, s.rank >= 9, s.object_type, COALESCE(n.nspname, ''), COALESCE(o.relname, ''), s.object_name, ARRAY(
 			SELECT DISTINCT a.attname::text

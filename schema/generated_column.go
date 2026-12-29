@@ -83,7 +83,7 @@ func (g *Generator) haveSameGenerationExpression(currentTable, desiredTable *Tab
 		renames := map[string]string{}
 		for _, column := range desiredTable.columns {
 			if renamed := g.renamedColumn(currentTable, column); renamed != nil {
-				renames[renamed.name.Name] = column.name.Name
+				renames[renamed.name.Name] = g.storedName(column.name)
 			}
 		}
 		var err error
@@ -346,6 +346,14 @@ type columnNameResolver struct {
 	current, desired *Table
 }
 
+// storedName returns the name that PostgreSQL gives a column that psqldef creates or renames with a name
+func (g *Generator) storedName(name Ident) string {
+	if name.Quoted || g.legacyIgnoreQuotes {
+		return name.Name
+	}
+	return parser.FoldASCII(name.Name)
+}
+
 // actualName returns the name of a column that PostgreSQL would not find, or an empty string
 func (r *columnNameResolver) actualName(name Ident) string {
 	folded := name.Name
@@ -361,7 +369,7 @@ func (r *columnNameResolver) actualName(name Ident) string {
 	if read == nil {
 		return ""
 	}
-	actual := read.name.Name
+	actual := r.g.storedName(read.name)
 	if was := r.g.findColumnByName(r.current.columns, read.name); was != nil {
 		actual = was.name.Name
 	}
@@ -537,7 +545,7 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table, desiredDD
 						reason = "a sequence is owned by it, which would be dropped along with it"
 					} else if change == generatedColumnRecreate && (limits.PartitionDependents || limits.PartitionIndexes && createsIndexOnOnly) {
 						reason = "a partition has an index, a constraint or a setting for it that would be lost"
-					} else if change == generatedColumnRecreate && currentColumn.name.Name != desiredColumn.name.Name && g.identsEqual(currentColumn.name, desiredColumn.name) {
+					} else if change == generatedColumnRecreate && currentColumn.name.Name != g.storedName(desiredColumn.name) && g.identsEqual(currentColumn.name, desiredColumn.name) {
 						reason = "the schema has its name in another case, which would rename it"
 					}
 					if reason != "" {
@@ -783,8 +791,8 @@ func (g *Generator) createdDependent(currentTable *Table, dependent database.Pos
 	isObject := func(name Ident) bool { return g.identsEqual(name, NewIdentWithQuoteDetected(dependent.ObjectName)) }
 	// createdName is the name that a statement of the schema gives, or one that psqldef writes
 	createdName := func(name Ident, isWritten bool) string {
-		if name.Quoted || isWritten && g.legacyIgnoreQuotes {
-			return name.Name
+		if isWritten || name.Quoted {
+			return g.storedName(name)
 		}
 		return parser.FoldASCII(name.Name)
 	}
@@ -807,7 +815,7 @@ func (g *Generator) createdDependent(currentTable *Table, dependent database.Pos
 		return "", false
 	case "view", "view column":
 		view := g.findViewByName(g.desiredViews, dependent.ObjectTable)
-		if view == nil || strings.Contains(dependent.Statement, " SET (") && hasViewOptions(view.statement) {
+		if view == nil || dependent.ObjectType == "view" && strings.Contains(dependent.Statement, " SET (") && hasViewOptions(view.statement) {
 			return "", false
 		}
 		if dependent.ObjectType == "view column" {

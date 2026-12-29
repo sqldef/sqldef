@@ -3854,6 +3854,69 @@ func TestPsqldefLeavesGeneratedColumnWithNamedNotNull(t *testing.T) {
 	}
 }
 
+func TestPsqldefRecreateGeneratedColumnWithStaleOrShortenedNameOfNotNull(t *testing.T) {
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	schema := "CREATE TABLE a_rather_long_table_name_for_testing_purposes (id integer, and_a_long_column_name %s GENERATED ALWAYS AS (id) STORED NOT NULL);\n"
+	for _, name := range []string{"a_rather_long_table_name_for_testing_purposes", "old_items"} {
+		resetTestDatabase()
+		mustPgExec(testDatabaseName, strings.ReplaceAll(fmt.Sprintf(schema, "integer"), "a_rather_long_table_name_for_testing_purposes", name))
+		if name == "old_items" {
+			mustPgExec(testDatabaseName, "ALTER TABLE old_items RENAME TO a_rather_long_table_name_for_testing_purposes;")
+		}
+		assert.Contains(t, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "numeric"), config), "DROP COLUMN")
+		assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "numeric"), config))
+	}
+}
+
+func TestPsqldefGeneratedColumnWithUnquotedCapitals(t *testing.T) {
+	config := database.GeneratorConfig{EnableDrop: true}
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TABLE Items (Price integer, Total integer GENERATED ALWAYS AS (Price * 2) STORED);\nCREATE INDEX totals ON items (total);\n")
+	for _, schema := range []string{
+		"CREATE TABLE Items (Price integer, Total text GENERATED ALWAYS AS ((Price * 3)::text) STORED);\nCREATE INDEX totals ON Items (Total);\n",
+		"CREATE TABLE Items (Price bigint, Total text GENERATED ALWAYS AS ((Price * 3)::text) STORED);\nCREATE INDEX totals ON Items (Total);\n",
+	} {
+		assert.Contains(t, assertApplyOutputWithConfig(t, schema, config), "ADD COLUMN total")
+		assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, schema, config))
+	}
+	output := assertApplyOutputWithConfig(t, "CREATE TABLE Items (\nAmount bigint, -- @renamed from=price\nTotal text GENERATED ALWAYS AS ((Amount * 3)::text) STORED);\nCREATE INDEX totals ON Items (Total);\n", config)
+	assert.Contains(t, output, "RENAME COLUMN")
+	assert.NotContains(t, output, "total")
+}
+
+func TestPsqldefRecreateGeneratedColumnWithSettingsOfReaders(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, `CREATE TABLE items (id integer, total integer GENERATED ALWAYS AS (id) STORED);
+CREATE VIEW totals AS SELECT total FROM items;
+CREATE TABLE orders (total integer);
+CREATE POLICY known ON orders USING (total IN (SELECT total FROM totals));
+COMMENT ON POLICY known ON orders IS 'known';
+CREATE MATERIALIZED VIEW stored_totals AS SELECT id, id::text AS name, total FROM items;
+ALTER MATERIALIZED VIEW stored_totals ALTER COLUMN id SET STATISTICS 77;
+ALTER MATERIALIZED VIEW stored_totals ALTER COLUMN total SET (n_distinct = 5);
+ALTER MATERIALIZED VIEW stored_totals ALTER COLUMN name SET STORAGE EXTERNAL;
+`)
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	schema := `CREATE TABLE items (id integer, total %s GENERATED ALWAYS AS (id + 1) STORED);
+CREATE VIEW totals AS SELECT total FROM items;
+CREATE TABLE orders (total integer);
+CREATE POLICY known ON orders USING (total IN (SELECT total FROM totals));
+CREATE MATERIALIZED VIEW stored_totals AS SELECT id, id::text AS name, total FROM items;
+`
+	mustPgExec(testDatabaseName, "CREATE STATISTICS pairs ON id, total FROM stored_totals;")
+	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "bigint"), config))
+	mustPgExec(testDatabaseName, "DROP STATISTICS pairs;")
+	output := assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "bigint"), config)
+	for _, statement := range []string{
+		"COMMENT ON POLICY known ON orders IS 'known';",
+		"ALTER MATERIALIZED VIEW public.stored_totals ALTER COLUMN id SET STATISTICS 77;",
+		"ALTER MATERIALIZED VIEW public.stored_totals ALTER COLUMN total SET (n_distinct = 5);",
+	} {
+		assert.Contains(t, output, statement)
+	}
+	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "bigint"), config))
+}
+
 func TestPsqldefLeavesGeneratedColumnThatPolicyReadsInOtherCase(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, `CREATE TABLE items ("firstName" text, "fullName" text GENERATED ALWAYS AS (upper("firstName")) STORED);
