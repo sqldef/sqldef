@@ -104,6 +104,10 @@ type GeneratorConfig struct {
 	// False in offline mode and when the server version cannot be determined.
 	PostgresSetExpression bool
 
+	// PostgreSQL-specific: returns what PostgreSQL drops along with a column and psqldef does not
+	// create again itself. Nil in offline mode.
+	PostgresColumnDependents func(schema, table, column string) ([]PostgresColumnDependent, error)
+
 	// PostgreSQL-specific: the time zone of the server, in which it reads a constant without one.
 	// Nil in offline mode and when it cannot be determined.
 	PostgresTimeZone *time.Location
@@ -111,6 +115,13 @@ type GeneratorConfig struct {
 	// PostgreSQL-specific: the generated columns, as schema.table.column, whose expression psqldef
 	// can't read. They are exported as regular columns and left as they are.
 	PostgresUnreadableGeneratedColumns map[string]bool
+}
+
+// PostgresColumnDependent is a statement that brings back an object dropped with a column
+type PostgresColumnDependent struct {
+	Statement string
+	Grantee   string // of a privilege on a column that psqldef may manage
+	Trigger   string // whose state is brought back
 }
 
 type ManageObjectRule struct {

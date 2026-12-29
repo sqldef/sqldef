@@ -3021,6 +3021,56 @@ CREATE VIEW "public"."totals" AS SELECT total FROM items_1;
 	assertApplyOutputWithEnableDrop(t, desired, nothingModified)
 }
 
+func TestPsqldefRecreateGeneratedColumnKeepsUndeclaredDependents(t *testing.T) {
+	resetTestDatabase()
+	schema := `CREATE TABLE items (
+  price integer,
+  total %s STORED
+) PARTITION BY RANGE (price);
+CREATE TABLE items_1 PARTITION OF items FOR VALUES FROM (0) TO (10);
+CREATE FUNCTION log_total() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$;
+CREATE TRIGGER items_total AFTER UPDATE ON items FOR EACH ROW WHEN (NEW.total > 1) EXECUTE FUNCTION log_total();
+`
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "integer GENERATED ALWAYS AS (price * 2)")+`
+ALTER TABLE items DISABLE TRIGGER items_total;
+CREATE INDEX items_1_total ON items_1 (total);
+ALTER TABLE items_1 ADD CONSTRAINT items_1_check CHECK (total >= 0);
+CREATE STATISTICS items_stats ON price, total FROM items;
+GRANT SELECT (total) ON items TO PUBLIC;
+COMMENT ON COLUMN items_1.total IS 'it''s the total';
+`)
+	desired := fmt.Sprintf(schema, "bigint GENERATED ALWAYS AS (price * 3)")
+	output := assertApplyOutputWithConfig(t, desired, database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true})
+	for _, statement := range []string{
+		"ALTER TABLE items_1 ADD CONSTRAINT items_1_check CHECK ((total >= 0));",
+		"CREATE INDEX items_1_total ON public.items_1 USING btree (total);",
+		"CREATE STATISTICS public.items_stats ON price, total FROM items;",
+		"GRANT SELECT (total) ON TABLE items TO PUBLIC;",
+		"COMMENT ON COLUMN items_1.total IS 'it''s the total';",
+		"ALTER TABLE items DISABLE TRIGGER items_total;",
+	} {
+		assert.Contains(t, output, statement)
+	}
+	assertApplyOutputWithEnableDrop(t, desired, nothingModified)
+}
+
+func TestPsqldefTimestampConstantsInServerTimeZone(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, fmt.Sprintf("ALTER DATABASE %s SET timezone = 'Asia/Tokyo'", testDatabaseName))
+	schema := `CREATE TABLE events (
+  at_time timestamptz,
+  a boolean GENERATED ALWAYS AS (at_time > '2020-01-01') STORED,
+  b boolean GENERATED ALWAYS AS (at_time > '2020-01-01T00:00:00Z') STORED,
+  c boolean GENERATED ALWAYS AS (at_time > '2020-01-01 00:00+05:30') STORED,
+  CONSTRAINT events_check CHECK (at_time > '%s')
+);
+`
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "2020-01-01 00:00:00+09"))
+	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, "2020-01-01"), nothingModified)
+	output := assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "2020-01-01 00:00:00Z"), database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true})
+	assert.Contains(t, output, `ADD CONSTRAINT "events_check"`)
+}
+
 func TestPsqldefSkipViewWithOwners(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, `

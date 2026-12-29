@@ -699,7 +699,7 @@ func (tc *typeContext) canonicalTimestamp(val, typ string) string {
 	location := time.UTC
 	zones := []string{""}
 	if typ == "timestamptz" {
-		zones = []string{"", "-07", "-07:00", "Z"}
+		zones = []string{"", "-07", "-07:00", "Z07:00"}
 		if tc.g.config.PostgresTimeZone != nil {
 			location = tc.g.config.PostgresTimeZone
 		}

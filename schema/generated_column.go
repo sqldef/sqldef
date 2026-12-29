@@ -255,6 +255,9 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table) ([]statem
 			regular.generated = nil
 			current.columns[r.current.name.Name] = &regular
 		case generatedColumnRecreate:
+			if r.desired != nil {
+				*r.desired = g.withKeptCollation(*r.current, *r.desired)
+			}
 			drop := g.alterTable(current.name, dropColumnAction{column: r.current.name})
 			if heldBack(g.config, drop) {
 				// A CHECK is compared on its own
@@ -268,6 +271,11 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table) ([]statem
 				g.heldBackColumns[r.desired] = r.current
 				continue
 			}
+			if r.desired != nil {
+				if err := g.releaseUnreadDependents(current, desired, r.current, r.desired); err != nil {
+					return nil, err
+				}
+			}
 			ddls = append(ddls, g.releaseColumnDependents(current, r.current.name)...)
 			ddls = g.appendColumnChange(ddls, current.name, r.current.name, drop)
 			for _, foreignKey := range current.foreignKeys {
@@ -277,13 +285,37 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table) ([]statem
 				}
 			}
 			g.forgetColumn(current, r.current)
-			if r.desired != nil {
-				slog.Warn("A column is dropped and created again to change its generation expression. Privileges on it of roles that sqldef does not manage are not restored.",
-					"table", current.name.RawString(), "column", r.current.name.Name)
-			}
 		}
 	}
 	return ddls, nil
+}
+
+// releaseUnreadDependents keeps the statements that bring back what PostgreSQL drops with a column and
+// the current schema does not have
+func (g *Generator) releaseUnreadDependents(currentTable, desiredTable *Table, current, desired *Column) error {
+	if g.config.PostgresColumnDependents == nil {
+		return nil
+	}
+	dependents, err := g.config.PostgresColumnDependents(currentTable.name.Schema.Name, currentTable.name.Name.Name, current.name.Name)
+	if err != nil {
+		return err
+	}
+	renamed := !g.qualifiedNamesEqual(currentTable.name, desiredTable.name) || !g.identsEqual(current.name, desired.name)
+	for _, dependent := range dependents {
+		if dependent.Grantee != "" && isManagedGrantee(g.config, dependent.Grantee) {
+			continue
+		}
+		if dependent.Trigger != "" && !slices.ContainsFunc(g.desiredTriggers, func(trigger *Trigger) bool { return trigger.name.Name.Name == dependent.Trigger }) {
+			continue
+		}
+		if renamed {
+			// The statement has the old names
+			slog.Warn("A column is renamed, dropped and created again, which loses what this statement created", "statement", dependent.Statement)
+			continue
+		}
+		g.releasedDependents = append(g.releasedDependents, rawStatement(dependent.Statement))
+	}
+	return nil
 }
 
 // appendGeneratedColumnExpression appends the statement that changes the expression of a generated
@@ -393,21 +425,25 @@ func (g *Generator) releaseConstraintsForSetExpression(current, desired *Table, 
 func (g *Generator) releaseColumnDependents(table *Table, column Ident) []statement {
 	var ddls []statement
 	views := g.viewsReadingColumn(table.name, column)
+	tables := g.withPartitions(table.name)
+	isTable := func(name QualifiedName) bool {
+		return slices.ContainsFunc(tables, func(t QualifiedName) bool { return g.qualifiedNamesEqual(t, name) })
+	}
 	for _, other := range g.currentTables {
 		reads := func(expr parser.Expr) bool {
-			return expr != nil && (other == table && g.exprReadsColumn(expr, column) || g.queryReadsColumn(expr, table.name, column) || g.readsAnyView(expr, views))
+			return expr != nil && (other == table && g.exprReadsColumn(expr, column) || slices.ContainsFunc(tables, func(t QualifiedName) bool { return g.queryReadsColumn(expr, t, column) }) || g.readsAnyView(expr, views))
 		}
 		other.policies = without(other.policies, func(policy Policy) bool { return reads(policy.using) || reads(policy.withCheck) }, func(policy Policy) {
 			ddls = append(ddls, dropPolicyStatement{d: g.dialect, name: policy.name, table: other.name})
 		})
 	}
 	g.currentTriggers = without(g.currentTriggers, func(trigger *Trigger) bool {
-		return g.qualifiedNamesEqual(trigger.tableName, table.name) && (g.exprReadsColumn(trigger.when, column) || slices.ContainsFunc(trigger.event, func(event TriggerEvent) bool {
+		return isTable(trigger.tableName) && (g.exprReadsColumn(trigger.when, column) || slices.ContainsFunc(trigger.event, func(event TriggerEvent) bool {
 			return slices.ContainsFunc(event.columns, func(name Ident) bool { return g.identsEqual(name, column) })
 		}))
 	}, func(trigger *Trigger) {
 		ddls = append(ddls, dropTriggerStatement{d: g.dialect, name: trigger.name, table: trigger.tableName})
-		g.forgetComments("OBJECT_TRIGGER", table.name, trigger.name.Name)
+		g.forgetComments("OBJECT_TRIGGER", trigger.tableName, trigger.name.Name)
 	})
 	return append(ddls, g.releaseForeignKeysTo(table, column)...)
 }
@@ -434,9 +470,10 @@ func (g *Generator) readsAnyView(expr parser.Expr, views []*View) bool {
 // releaseForeignKeysTo drops the foreign keys that reference a column of a table
 func (g *Generator) releaseForeignKeysTo(table *Table, column Ident) []statement {
 	var ddls []statement
+	tables := g.withPartitions(table.name)
 	// A foreign key depends on the unique index of the columns it references, which the column may be in
 	referencesColumn := func(foreignKey ForeignKey) bool {
-		if foreignKey.constraintName.IsEmpty() || !g.qualifiedNamesEqual(foreignKey.referenceTableName, table.name) {
+		if foreignKey.constraintName.IsEmpty() || !slices.ContainsFunc(tables, func(t QualifiedName) bool { return g.qualifiedNamesEqual(t, foreignKey.referenceTableName) }) {
 			return false
 		}
 		return slices.ContainsFunc(foreignKey.referenceColumns, func(name Ident) bool { return g.identsEqual(name, column) }) ||

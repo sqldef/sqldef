@@ -117,6 +117,10 @@ type Generator struct {
 	// releasedForeignKeys add back the foreign keys dropped to recreate a column that they reference,
 	// where the desired schema has them in a form that is not compared
 	releasedForeignKeys []statement
+
+	// releasedDependents bring back what the schema does not have and PostgreSQL drops with a column to
+	// recreate, from generateDDLs on
+	releasedDependents []statement
 	// heldBackColumns are the current columns, by the desired ones, that keep their generation
 	// expression, or the lack of one, as enable_drop holds the change back
 	heldBackColumns map[*Column]*Column
@@ -322,7 +326,8 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	createSchemaDDLs := []statement{}
 	interDDLs := []statement{}
 	indexDDLs := []statement{}
-	indexCommentDDLs := []statement{} // Comments on indexes must come after CREATE INDEX
+	indexCommentDDLs := []statement{}      // Comments on indexes must come after CREATE INDEX
+	constraintCommentDDLs := []statement{} // Nor may comments on constraints come before any constraint
 	foreignKeyDDLs := []statement{}
 	exclusionDDLs := []statement{}
 	viewDDLs := []statement{}
@@ -534,10 +539,13 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
-			// Index comments must come after CREATE INDEX statements
-			if desired.comment.ObjectType == "OBJECT_INDEX" {
+			switch desired.comment.ObjectType {
+			case "OBJECT_INDEX":
+				// Index comments must come after CREATE INDEX statements
 				indexCommentDDLs = append(indexCommentDDLs, rawStatements(commentDDLs)...)
-			} else {
+			case "OBJECT_CONSTRAINT":
+				constraintCommentDDLs = append(constraintCommentDDLs, rawStatements(commentDDLs)...)
+			default:
 				metadataDDLs = append(metadataDDLs, rawStatements(commentDDLs)...)
 			}
 		case *Extension:
@@ -592,6 +600,8 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	ddls = append(ddls, foreignKeyDDLs...)
 	ddls = append(ddls, g.releasedForeignKeys...)
 	ddls = append(ddls, exclusionDDLs...)
+	ddls = append(ddls, constraintCommentDDLs...)
+	ddls = append(ddls, g.releasedDependents...)
 
 	// Clean up obsoleted triggers BEFORE dropping tables
 	// Triggers must be dropped before their associated tables to avoid "relation does not exist" errors
@@ -2821,20 +2831,24 @@ func (g *Generator) appendColumnChange(ddls []statement, table QualifiedName, co
 	return append(ddls, statements...)
 }
 
+// withPartitions returns the name of a current table and those of its partitions, which its columns are
+// of too
+func (g *Generator) withPartitions(table QualifiedName) []QualifiedName {
+	tables := []QualifiedName{table}
+	for _, partition := range g.currentPartitionOfs {
+		if g.qualifiedNamesEqual(partition.parentTable, table) {
+			tables = append(tables, g.withPartitions(partition.tableName)...)
+		}
+	}
+	return tables
+}
+
 // viewsReadingColumn returns the current views that read a column of a table, and those that read them
 func (g *Generator) viewsReadingColumn(table QualifiedName, column Ident) []*View {
+	tables := g.withPartitions(table)
 	// The current views still name a table renamed in this run by its old name
-	tables := []QualifiedName{table}
 	if desired := g.findTableByName(g.desiredTables, table); desired != nil && !desired.renamedFrom.IsEmpty() {
-		tables = append(tables, g.normalizeOldObjectName(desired.renamedFrom, table))
-	}
-	// A change of a partitioned table changes its partitions, which views may read on their own
-	for i := 0; i < len(tables); i++ {
-		for _, partition := range g.currentPartitionOfs {
-			if g.qualifiedNamesEqual(partition.parentTable, tables[i]) {
-				tables = append(tables, partition.tableName)
-			}
-		}
+		tables = append(tables, g.withPartitions(g.normalizeOldObjectName(desired.renamedFrom, table))...)
 	}
 	viewDeps := map[string][]string{}
 	dropped := map[string]bool{}
