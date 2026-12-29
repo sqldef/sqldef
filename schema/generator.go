@@ -2086,14 +2086,15 @@ func (g *Generator) generateDDLsForCreateIndex(tableName QualifiedName, desiredI
 	switch input := input.(type) {
 	case *CreateIndex:
 		concurrently := g.config.CreateIndexConcurrently
-		declared := desiredIndex
 		desiredIndex.name = g.keptIndexName(tableName, desiredIndex)
-		if g.recreatesIndexForEnum(tableName, desiredIndex) {
+		recreated := g.recreatesIndexForEnum(tableName, desiredIndex)
+		if recreated {
 			concurrently, desiredIndex.concurrently = false, false
 		}
 		// For CREATE INDEX, handle statement regeneration based on mode
-		if g.mode == GeneratorModePostgres && (!g.legacyIgnoreQuotes || desiredIndex.concurrently != declared.concurrently || desiredIndex.name != declared.name) {
-			// Quote-aware mode: always regenerate to ensure proper schema qualification and quoting
+		if g.mode == GeneratorModePostgres && (!g.legacyIgnoreQuotes || recreated) {
+			// Quote-aware mode: always regenerate to ensure proper schema qualification and quoting.
+			// The names of a recreated index are only known to be those of the database when quoted.
 			if concurrently {
 				desiredIndex.concurrently = true
 			}

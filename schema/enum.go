@@ -211,12 +211,18 @@ func (r *enumRecreation) prepare(values []string) string {
 	if _, builtin := pgcatalog.BuiltinTypeName(r.current.name.Name.Name); builtin {
 		return "The type has the name of a built-in one, which the parser does not tell apart."
 	}
+	if parser.IsPostgresColumnNameKeyword(r.current.name.Schema.Name) {
+		return "The schema of the type has the name of a SQL keyword, which PostgreSQL does not accept in the name of a type without quotes."
+	}
 	if len(r.leaving) > 0 {
 		return r.leaving[0] + " still has the type before this run. Run again after it."
 	}
 	for _, dependent := range r.dependents {
 		if dependent.name.IsEmpty() {
 			return "A constraint or an index without a name in " + dependent.table.name.RawString() + " depends on the type."
+		}
+		if name := r.nameInOtherCase(dependent.table); r.legacyIgnoreQuotes && name != "" {
+			return "The schema file has " + name + " in another case than the database, which legacy_ignore_quotes cannot refer to."
 		}
 		if r.takesName(dependent) {
 			return "PostgreSQL could give the name of " + dependent.name.Name + " to another constraint or index that this run creates. Run again after it, or rename " + dependent.name.Name + "."
@@ -272,6 +278,27 @@ func (r *enumRecreation) prepare(values []string) string {
 	r.access = access
 	r.chooseOldName()
 	return obstacle
+}
+
+// nameInOtherCase returns the name of a table or of a column of it that the schema file has in
+// another case, or ""
+func (r *enumRecreation) nameInOtherCase(table *Table) string {
+	differs := func(name, desired Ident) bool {
+		return name.Name != desired.Name && strings.EqualFold(name.Name, desired.Name)
+	}
+	desiredTable := r.findDesiredTable(table.name)
+	if desiredTable == nil {
+		return ""
+	}
+	if differs(table.name.Name, desiredTable.name.Name) {
+		return table.name.RawString()
+	}
+	for _, column := range getSortedColumns(table.columns) {
+		if desired := r.findDesiredColumn(table.name, column.name); desired != nil && differs(column.name, desired.name) {
+			return table.name.RawString() + "." + column.name.Name
+		}
+	}
+	return ""
 }
 
 // desiredIndex finds what a dependent index is in the desired schema
@@ -708,10 +735,6 @@ func (r *enumRecreation) withoutImpliedCast(table *Table, expr, other parser.Exp
 	}
 	if !implied {
 		return expr
-	}
-	if !isText {
-		// legacy_ignore_quotes creates the index with the statement of the schema file
-		r.writtenNames = append(r.writtenNames, literal.DroppedCast.Type)
 	}
 	plain := *literal
 	plain.DroppedCast = nil

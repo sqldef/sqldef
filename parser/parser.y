@@ -5281,10 +5281,13 @@ character_cast_opt:
 | TYPECAST ID '.' keyword_convert_type array_opt character_cast_opt
   {
     t, err := qualifiedKeywordType(yylex, $2, $4)
-    if err != nil {
+    if err == nil {
+      $$ = LastCast(arrayCastType(t, $5), $6)
+    } else if $6 != nil {
+      $$ = LastCast($4, $6)
+    } else {
       return abortParse(yylex, err.Error())
     }
-    $$ = LastCast(arrayCastType(t, $5), $6)
   }
 | TYPECAST column_type array_opt character_cast_opt
   {

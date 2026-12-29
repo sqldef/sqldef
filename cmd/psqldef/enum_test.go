@@ -166,8 +166,8 @@ func TestPsqldefEnumRecreationWithSearchPath(t *testing.T) {
 	const index = "CREATE TABLE t (id bigint, m public.mood); CREATE INDEX i ON t (id) WHERE m = 'ok'::"
 	mustPgExec(testDatabaseName, "CREATE SCHEMA s; CREATE TYPE s.mood AS ENUM ('ok', 'z'); CREATE TYPE mood AS ENUM ('sad', 'ok');"+index+"public.mood;")
 	config.LegacyIgnoreQuotes = true
-	_, warnings = applyEnumSchema(t, "CREATE TYPE mood AS ENUM ('ok');"+index+"mood;", config)
-	assert.Contains(t, warnings, "does not name the type with the search_path")
+	out, _ := applyEnumSchema(t, "CREATE TYPE mood AS ENUM ('ok');"+index+"mood;", config)
+	assert.Contains(t, out, "\nCREATE TYPE")
 }
 
 // What the first run does lets the second one create the type again.

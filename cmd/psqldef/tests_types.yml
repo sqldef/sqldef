@@ -2030,3 +2030,68 @@ RemoveEnumValueWithUnnamedIndexesOfSameDefinition:
     ANALYZE public.people;
   down: |
     ALTER TYPE public.mood ADD VALUE 'sad' BEFORE 'ok';
+
+RemoveEnumValueUsedByIndexOfQuotedTableInLegacyMode:
+  legacy_ignore_quotes: true
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE "People" ("id" bigint, mood mood);
+    CREATE INDEX people_ok ON "People" ("id") WHERE mood = 'ok';
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE People (id bigint, mood mood);
+    CREATE INDEX people_ok ON People (id) WHERE mood = 'ok';
+  up: |
+    DROP INDEX "public"."people_ok";
+    ALTER TYPE "public"."mood" RENAME TO "mood_sqldef_old";
+    CREATE TYPE "public"."mood" AS ENUM ('ok');
+    ALTER TABLE "public"."People" ALTER COLUMN "mood" TYPE "public"."mood" USING "mood"::text::"public"."mood";
+    DROP TYPE "public"."mood_sqldef_old";
+    CREATE INDEX "people_ok" ON "public"."People" ("id") WHERE mood = 'ok';
+    ANALYZE "public"."People";
+  down: |
+    ALTER TYPE "public"."mood" ADD VALUE 'sad' BEFORE 'ok';
+
+KeepEnumValueUsedByIndexOfTableInOtherCaseInLegacyMode:
+  legacy_ignore_quotes: true
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE people (id bigint, mood mood);
+    CREATE INDEX people_ok ON people (id) WHERE mood = 'ok';
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE People (id bigint, mood mood);
+    CREATE INDEX people_ok ON People (id) WHERE mood = 'ok';
+  up: |
+    -- Skipped: ALTER TYPE "public"."mood" RENAME TO "mood_sqldef_old";
+    -- Skipped: CREATE TYPE "public"."mood" AS ENUM ('ok');
+    -- Skipped: ALTER TABLE "public"."people" ALTER COLUMN "mood" TYPE "public"."mood" USING "mood"::text::"public"."mood";
+    -- Skipped: DROP TYPE "public"."mood_sqldef_old";
+  down: ""
+
+KeepEnumTypeInSchemaNamedLikeKeyword:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE SCHEMA "position";
+    CREATE TYPE "position".mood AS ENUM ('sad', 'ok');
+  desired: |
+    CREATE SCHEMA "position";
+    CREATE TYPE "position".mood AS ENUM ('ok');
+  up: |
+    -- Skipped: ALTER TYPE position.mood RENAME TO mood_sqldef_old;
+    -- Skipped: CREATE TYPE position.mood AS ENUM ('ok');
+    -- Skipped: DROP TYPE position.mood_sqldef_old;
+  down: ""
+
+ChainedCastToTypeNamedLikeKeyword:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE SCHEMA s;
+    CREATE TYPE s."real" AS ENUM ('a');
+    CREATE TABLE t (x text DEFAULT 'a'::s."real"::text);
+  desired: |
+    CREATE SCHEMA s;
+    CREATE TYPE s."real" AS ENUM ('a');
+    CREATE TABLE t (x text DEFAULT 'a'::s.real::text);
+  up: ""
+  down: ""
