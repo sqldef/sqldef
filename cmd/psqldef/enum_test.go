@@ -130,6 +130,17 @@ func TestPsqldefEnumRecreationWithObjectsThatPostgresRebuilds(t *testing.T) {
 	assert.Equal(t, nothingModified, out)
 }
 
+func TestPsqldefEnumRecreationWithSearchPath(t *testing.T) {
+	resetTestDatabase()
+	const table = "CREATE TABLE t (label text DEFAULT ('ok'::public.mood)::text); "
+	const unqualified = "CREATE TABLE t (label text DEFAULT ('ok'::mood)::text); "
+	mustPgExec(testDatabaseName, "CREATE SCHEMA s; CREATE TYPE s.mood AS ENUM ('ok', 'z'); CREATE TYPE mood AS ENUM ('sad', 'ok');"+table)
+
+	config := database.GeneratorConfig{TargetSchema: []string{"public"}, PostgresSettings: []string{"SET search_path = s, public"}}
+	_, warnings := applyEnumSchema(t, "CREATE TYPE mood AS ENUM ('ok');"+unqualified, config)
+	assert.Contains(t, warnings, "does not name the type with the search_path")
+}
+
 // What the first run does lets the second one create the type again.
 func TestPsqldefEnumRecreationInSecondRun(t *testing.T) {
 	const before = "CREATE TYPE mood AS ENUM ('sad', 'ok');"

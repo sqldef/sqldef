@@ -147,6 +147,14 @@ SELECT reason FROM (
 	FROM def JOIN def parent ON parent.relid = def.root AND parent.attnum = def.rootnum
 	WHERE def.expr IS DISTINCT FROM parent.expr
 	UNION ALL
+	SELECT 7, 'The name ' || name || ' in a dependent expression does not name the type with the search_path of the connection.'
+	FROM enum, unnest($8::text[]) AS name, parse_ident(name) AS ident
+	WHERE cardinality(ident) = 1 AND typnamespace IS DISTINCT FROM (
+		-- The type may only get the name in this run
+		SELECT n.oid FROM unnest(current_schemas(true)) WITH ORDINALITY AS path(name, position) JOIN pg_namespace n ON n.nspname = path.name
+		WHERE n.oid = typnamespace OR EXISTS (SELECT 1 FROM pg_type t WHERE t.typnamespace = n.oid AND t.typname = ident[1])
+		ORDER BY position LIMIT 1)
+	UNION ALL
 	SELECT 7, pg_describe_object('pg_constraint'::regclass, oid, 0) || ' is not validated, which creating it again would do.'
 	FROM con WHERE NOT convalidated
 	UNION ALL
@@ -195,7 +203,7 @@ LIMIT 1`
 
 	var obstacle string
 	err := tx.QueryRow(query, recreation.Type.Schema.Name, recreation.Type.Name.Name,
-		pq.Array(kinds), pq.Array(schemas), pq.Array(relations), pq.Array(names), recreation.Reordered).Scan(&obstacle)
+		pq.Array(kinds), pq.Array(schemas), pq.Array(relations), pq.Array(names), recreation.Reordered, pq.Array(recreation.WrittenNames)).Scan(&obstacle)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}

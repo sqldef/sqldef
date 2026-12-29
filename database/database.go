@@ -114,6 +114,7 @@ type GeneratorConfig struct {
 type PostgresTypeRecreation struct {
 	Type          QualifiedName
 	RemovedValues []string
+	WrittenNames  []string            // of the type in the expressions that it writes
 	Reordered     bool                // whether values that stay change their order
 	Columns       []PostgresTablePart // which it gives the new type
 	// The other objects that it drops and creates again

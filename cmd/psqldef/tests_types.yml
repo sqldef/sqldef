@@ -1872,7 +1872,7 @@ RemoveEnumValueWithColumnNamedLikeValueKeyword:
     -- Skipped: DROP TYPE public.mood_sqldef_old;
   down: ""
 
-RemoveEnumValueWithUnstatedNameOfCheck:
+RemoveEnumValueWithUndeclaredNameOfCheck:
   legacy_ignore_quotes: false
   current: |
     CREATE TYPE mood AS ENUM ('sad', 'ok');
@@ -1881,13 +1881,17 @@ RemoveEnumValueWithUnstatedNameOfCheck:
     CREATE TYPE mood AS ENUM ('ok');
     CREATE TABLE people (mood mood CHECK (mood = 'ok'));
   up: |
-    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
-    -- Skipped: CREATE TYPE public.mood AS ENUM ('ok');
-    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
-    -- Skipped: DROP TYPE public.mood_sqldef_old;
-  down: ""
+    ALTER TABLE public.people DROP CONSTRAINT old_mood_check;
+    ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    CREATE TYPE public.mood AS ENUM ('ok');
+    ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    DROP TYPE public.mood_sqldef_old;
+    ALTER TABLE public.people ADD CONSTRAINT old_mood_check CHECK (mood = 'ok');
+    ANALYZE public.people;
+  down: |
+    ALTER TYPE public.mood ADD VALUE 'sad' BEFORE 'ok';
 
-RemoveEnumValueWithUnstatedNameOfIndex:
+RemoveEnumValueWithUndeclaredNameOfIndex:
   legacy_ignore_quotes: false
   current: |
     CREATE TYPE mood AS ENUM ('sad', 'ok');
@@ -1898,11 +1902,15 @@ RemoveEnumValueWithUnstatedNameOfIndex:
     CREATE TABLE people (id bigint, mood mood);
     CREATE INDEX ON people (id) WHERE mood = 'ok';
   up: |
-    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
-    -- Skipped: CREATE TYPE public.mood AS ENUM ('ok');
-    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
-    -- Skipped: DROP TYPE public.mood_sqldef_old;
-  down: ""
+    DROP INDEX public.q;
+    ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    CREATE TYPE public.mood AS ENUM ('ok');
+    ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    DROP TYPE public.mood_sqldef_old;
+    CREATE INDEX q ON public.people (id) WHERE mood = 'ok';
+    ANALYZE public.people;
+  down: |
+    ALTER TYPE public.mood ADD VALUE 'sad' BEFORE 'ok';
 
 RemoveEnumValueWithObsoleteColumnRenameAnnotation:
   legacy_ignore_quotes: false
@@ -1958,3 +1966,9 @@ RemoveEnumValueOfTypeNamedLikeKeyword:
     -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.position USING mood::text::public.position;
     -- Skipped: DROP TYPE public.position_sqldef_old;
   down: ""
+
+CheckWithCastToTypeNamedLikeKeyword:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TYPE public.position AS ENUM ('a', 'b');
+    CREATE TABLE people (label text, CONSTRAINT c CHECK (label::public.position IS NOT NULL));

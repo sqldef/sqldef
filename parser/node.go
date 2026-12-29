@@ -2698,7 +2698,14 @@ func PostgresTypeNameNeedsQuotes(name string) bool {
 	switch name {
 	case "bit", "char", "character", "current_schema":
 		return true
-	// The keywords that PostgreSQL takes for the name of a column, but not of a type or a function
+	}
+	return !needsNoQuotes(name) || IsPostgresReservedKeyword(name) || IsPostgresValueKeyword(name)
+}
+
+// IsPostgresColumnNameKeyword reports whether a name is a keyword that PostgreSQL takes unquoted for
+// the name of a column, but not of a type or a function
+func IsPostgresColumnNameKeyword(name string) bool {
+	switch name {
 	case "between", "coalesce", "dec", "exists", "extract", "float", "greatest", "grouping", "inout", "int", "interval",
 		"json_array", "json_arrayagg", "json_exists", "json_object", "json_objectagg", "json_query", "json_scalar",
 		"json_serialize", "json_table", "json_value", "least", "merge_action", "national", "nchar", "none", "normalize",
@@ -2707,7 +2714,7 @@ func PostgresTypeNameNeedsQuotes(name string) bool {
 		"xmlroot", "xmlserialize", "xmltable":
 		return true
 	}
-	return !needsNoQuotes(name) || IsPostgresReservedKeyword(name) || IsPostgresValueKeyword(name)
+	return false
 }
 
 // QuotePostgresIdent quotes a PostgreSQL identifier
