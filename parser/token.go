@@ -1839,6 +1839,98 @@ func EndsWithLineComment(sql string, mode ParserMode) bool {
 	return lastType == COMMENT && !strings.HasPrefix(lastValue, "/*") && !strings.HasSuffix(lastValue, "\n")
 }
 
+// MaterializedViewQuery returns the query of a CREATE MATERIALIZED VIEW statement, without WITH [NO] DATA
+func MaterializedViewQuery(sql string, mode ParserMode) string {
+	tkn := NewTokenizer(sql, mode)
+	for typ := 0; typ != AS; {
+		if typ, _ = tkn.scanSkippingComments(); typ == 0 {
+			panic(fmt.Sprintf("not a CREATE MATERIALIZED VIEW statement: %s", sql))
+		}
+	}
+	start := tkn.offset()
+	end := start
+	for {
+		typ, _ := tkn.scanSkippingComments()
+		if typ == 0 || typ == ';' || typ == WITH_DATA_OPTION {
+			return strings.TrimSpace(sql[start:end])
+		}
+		end = tkn.offset()
+	}
+}
+
+// RenameIdentifiers replaces the identifiers of a statement that are keys of the map, which are folded
+// as PostgreSQL folds them, with its values
+func RenameIdentifiers(sql string, mode ParserMode, names map[string]string) string {
+	var renamed strings.Builder
+	tkn := NewTokenizer(sql, mode)
+	end := 0
+	for {
+		typ, val := tkn.Scan()
+		if typ == 0 || typ == LEX_ERROR {
+			renamed.WriteString(sql[end:])
+			return renamed.String()
+		}
+		start := end + len(sql[end:]) - len(strings.TrimLeftFunc(sql[end:], unicode.IsSpace))
+		renamed.WriteString(sql[end:start])
+		end = tkn.offset()
+		quoted := typ == ID && tkn.lastIdentifierQuoted
+		if !quoted {
+			val = strings.ToLower(val)
+		}
+		if name, ok := names[val]; ok && typ != STRING && typ != COMMENT && (quoted || !IsPostgresReservedKeyword(val)) {
+			renamed.WriteString(QuotePostgresIdent(name))
+		} else {
+			renamed.WriteString(sql[start:end])
+		}
+	}
+}
+
+// DifferInQuotes reports whether an identifier of one statement is in the other with other quotes, so
+// that PostgreSQL, which folds an unquoted identifier to lower case, takes it for another name
+func DifferInQuotes(a, b string, mode ParserMode) bool {
+	identifiers := func(sql string) (names, folded map[string]bool) {
+		names, folded = map[string]bool{}, map[string]bool{}
+		tkn := NewTokenizer(sql, mode)
+		prev := 0
+		for {
+			typ, val := tkn.scanSkippingComments()
+			if typ == 0 || typ == LEX_ERROR {
+				return names, folded
+			}
+			quoted := typ == ID && tkn.lastIdentifierQuoted
+			// A function or a type, such as count and date, may have the name of a column
+			kind := "column "
+			if next, _ := tkn.peekToken(); next == '(' {
+				kind = "function "
+			}
+			if prev == TYPECAST {
+				kind = "type "
+			}
+			prev = typ
+			lowered := strings.ToLower(val)
+			if typ == STRING || !quoted && IsPostgresReservedKeyword(lowered) {
+				continue
+			}
+			if !quoted {
+				val = lowered
+			}
+			names[kind+val] = true
+			folded[kind+lowered] = true
+		}
+	}
+	namesA, foldedA := identifiers(a)
+	namesB, foldedB := identifiers(b)
+	missing := func(names, otherNames, otherFolded map[string]bool) bool {
+		for name := range names {
+			if lowered := strings.ToLower(name); name != lowered && !otherNames[name] && otherFolded[lowered] {
+				return true
+			}
+		}
+		return false
+	}
+	return missing(namesA, namesB, foldedB) || missing(namesB, namesA, foldedA)
+}
+
 // ReplaceViewName returns a CREATE VIEW statement with its view named by name
 func ReplaceViewName(sql string, mode ParserMode, name string) string {
 	tkn := NewTokenizer(sql, mode)

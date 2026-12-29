@@ -171,6 +171,9 @@ type Generator struct {
 	desiredComments []*Comment
 	currentComments []*Comment
 	recreatedViews  map[string]recreatedView
+	// changedMaterializedViews are the names of the current materialized views whose definitions differ
+	// from the desired ones
+	changedMaterializedViews map[string]bool
 
 	desiredExtensions []*Extension
 	currentExtensions []*Extension
@@ -279,6 +282,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	if mode == GeneratorModePostgres {
 		generator.desiredSizedVarcharColumns = sizedVarcharColumns(desiredAggregated.Tables, mode)
 		generator.resolveExpressionTypes()
+		generator.findChangedMaterializedViews()
 	}
 	// Build index-to-table mapping before any tables are dropped
 	generator.buildIndexToTableMap()
@@ -2488,6 +2492,11 @@ func (g *Generator) shouldDropAndCreateView(currentView *View, desiredView *View
 	// > (that is, the same column names in the same order and with the same data types), but it may add additional
 	// > columns to the end of the list. The calculations giving rise to the output columns may be completely different.
 	if g.mode == GeneratorModePostgres {
+		// PostgreSQL has no CREATE OR REPLACE MATERIALIZED VIEW
+		if currentView.viewType == "MATERIALIZED VIEW" || desiredView.viewType == "MATERIALIZED VIEW" {
+			return true
+		}
+
 		// A quoted output column renamed only in case is a renamed column
 		if !g.legacyIgnoreQuotes {
 			tableLookup := g.createTableLookup()
@@ -2650,37 +2659,15 @@ func (g *Generator) generateDDLsForCreateView(desiredView *View) ([]statement, e
 			view.indexes = nil
 		}
 		g.currentViews = append(g.currentViews, &view)
-	} else if desiredView.viewType == "VIEW" { // TODO: Fix the definition comparison for materialized views and enable this
+	} else if desiredView.viewType == "VIEW" || desiredView.viewType == "MATERIALIZED VIEW" {
 		// View found. If it's different, create or replace view.
-		// Use AST-based comparison with table lookup for SELECT * expansion
-		tableLookup := g.createTableLookup()
-		currentTyped, desiredTyped := g.typedViews(currentView.definition, desiredView.definition)
-		currentNormalizedAST := normalizeViewDefinition(currentTyped, g.mode, tableLookup)
-		desiredNormalizedAST := normalizeViewDefinition(desiredTyped, g.mode, tableLookup)
-		if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
-			slog.Debug("Comparing view definitions",
-				"current_before_norm", parser.String(currentView.definition),
-				"desired_before_norm", parser.String(desiredView.definition),
-				"current_after_norm", parser.String(currentNormalizedAST),
-				"desired_after_norm", parser.String(desiredNormalizedAST),
-			)
-		}
-		// Only PostgreSQL keeps the case of quoted identifiers; the other databases' exports quote
-		// every identifier
-		var sameDefinitions bool
-		if g.mode == GeneratorModePostgres {
-			// Normalization drops parentheses, which canonicalParens puts back where the tree needs them
-			sameDefinitions = parser.SameForComparison(treeWithCanonicalParens(currentNormalizedAST), treeWithCanonicalParens(desiredNormalizedAST), g.viewComparisonOptions())
-		} else {
-			sameDefinitions = strings.EqualFold(parser.String(currentNormalizedAST), parser.String(desiredNormalizedAST))
-		}
-
-		currentAliases, desiredAliases := g.quoteAwareOutputAliases(currentNormalizedAST), g.quoteAwareOutputAliases(desiredNormalizedAST)
-		if !sameDefinitions || !slices.Equal(currentAliases, desiredAliases) {
+		if !g.areSameViews(currentView, desiredView) {
 			if g.shouldDropAndCreateView(currentView, desiredView) {
 				var recreateDDLs []statement
 				var dependents []*View
-				if g.mode == GeneratorModePostgres {
+				// The dependents of a materialized view that is held back can still be replaced
+				heldBack := !g.config.EnableDrop && currentView.viewType == "MATERIALIZED VIEW"
+				if g.mode == GeneratorModePostgres && !heldBack {
 					// Drop current dependents first. The main loop recreates them in desired
 					// dependency order, which may differ from the current graph.
 					for _, depView := range slices.Backward(g.findDependentViews(desiredView.name)) {
@@ -2695,7 +2682,13 @@ func (g *Generator) generateDDLsForCreateView(desiredView *View) ([]statement, e
 					g.createView(*desiredView, false),
 				)
 				g.forgetViewMetadata(currentView)
-				if owner, ok := g.restoreViewOwner(currentView); ok {
+				if g.config.EnableDrop && currentView.viewType == "MATERIALIZED VIEW" {
+					slog.Warn("A materialized view is dropped and created again to change it. Its comment, and the owner and the privileges of roles that sqldef does not manage, are not restored.",
+						"view", currentView.name.RawString())
+				}
+				view := *desiredView
+				view.owner = currentView.owner
+				if owner, ok := g.restoreViewOwner(&view); ok {
 					recreateDDLs = append(recreateDDLs, owner)
 				}
 
@@ -2716,7 +2709,11 @@ func (g *Generator) generateDDLsForCreateView(desiredView *View) ([]statement, e
 	}
 
 	if currentView != nil && (g.config.EnableDrop || !g.shouldDropAndCreateView(currentView, desiredView)) {
-		currentView.definition = desiredView.definition
+		// A materialized view left as it is keeps the dependencies of its definition
+		if desiredView.viewType != "MATERIALIZED VIEW" || !g.areSameViews(currentView, desiredView) {
+			currentView.definition = desiredView.definition
+		}
+		currentView.viewType = desiredView.viewType
 	}
 
 	// Examine policies in desiredTable to delete obsoleted policies later
@@ -2726,6 +2723,45 @@ func (g *Generator) generateDDLsForCreateView(desiredView *View) ([]statement, e
 	}
 
 	return ddls, nil
+}
+
+func (g *Generator) areSameViews(currentView *View, desiredView *View) bool {
+	if g.mode == GeneratorModePostgres {
+		// MySQL's views have other types, with SQL SECURITY or without
+		if currentView.viewType != desiredView.viewType {
+			return false
+		}
+		if desiredView.viewType == "MATERIALIZED VIEW" {
+			return !g.changedMaterializedViews[g.viewKey(currentView)]
+		}
+	}
+	return g.areSameViewDefinitions(currentView, desiredView)
+}
+
+// areSameViewDefinitions compares the ASTs of the definitions, with table lookup for SELECT * expansion
+func (g *Generator) areSameViewDefinitions(currentView *View, desiredView *View) bool {
+	tableLookup := g.createTableLookup()
+	currentTyped, desiredTyped := g.typedViews(currentView.definition, desiredView.definition)
+	currentNormalizedAST := normalizeViewDefinition(currentTyped, g.mode, tableLookup)
+	desiredNormalizedAST := normalizeViewDefinition(desiredTyped, g.mode, tableLookup)
+	if slog.Default().Enabled(context.Background(), slog.LevelDebug) {
+		slog.Debug("Comparing view definitions",
+			"current_before_norm", parser.String(currentView.definition),
+			"desired_before_norm", parser.String(desiredView.definition),
+			"current_after_norm", parser.String(currentNormalizedAST),
+			"desired_after_norm", parser.String(desiredNormalizedAST),
+		)
+	}
+	// Only PostgreSQL keeps the case of quoted identifiers; the other databases' exports quote
+	// every identifier
+	var sameDefinitions bool
+	if g.mode == GeneratorModePostgres {
+		// Normalization drops parentheses, which canonicalParens puts back where the tree needs them
+		sameDefinitions = parser.SameForComparison(treeWithCanonicalParens(currentNormalizedAST), treeWithCanonicalParens(desiredNormalizedAST), g.viewComparisonOptions())
+	} else {
+		sameDefinitions = strings.EqualFold(parser.String(currentNormalizedAST), parser.String(desiredNormalizedAST))
+	}
+	return sameDefinitions && slices.Equal(g.quoteAwareOutputAliases(currentNormalizedAST), g.quoteAwareOutputAliases(desiredNormalizedAST))
 }
 
 // createView creates a desired view. PostgreSQL's view is created as written, as sqldef cannot

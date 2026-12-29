@@ -2784,6 +2784,53 @@ func TestReplaceViewName(t *testing.T) {
 	}
 }
 
+func TestMaterializedViewQuery(t *testing.T) {
+	for _, tc := range []struct{ sql, expected string }{
+		{`CREATE MATERIALIZED VIEW v AS SELECT 1 AS "with no data"`, `SELECT 1 AS "with no data"`},
+		{`CREATE MATERIALIZED VIEW s."as" AS WITH a AS (SELECT 'x  y') SELECT * FROM a WITH NO DATA`, `WITH a AS (SELECT 'x  y') SELECT * FROM a`},
+		{"CREATE /* AS */ MATERIALIZED VIEW IF NOT EXISTS v AS\n-- c\nSELECT 1 -- d\nWITH DATA", "-- c\nSELECT 1"},
+	} {
+		if got := MaterializedViewQuery(tc.sql, ParserModePostgres); got != tc.expected {
+			t.Errorf("MaterializedViewQuery(%q) = %q, want %q", tc.sql, got, tc.expected)
+		}
+	}
+}
+
+func TestRenameIdentifiers(t *testing.T) {
+	sql := `SELECT t2.B, "B", 'b' AS x, "b"::NewE -- b
+	FROM t2 WHERE b>1 ORDER BY "order"`
+	expected := `SELECT "t"."a", "B", 'b' AS x, "a"::"Old" -- b
+	FROM "t" WHERE "a">1 ORDER BY "o"`
+	if got := RenameIdentifiers(sql, ParserModePostgres, map[string]string{"t2": "t", "b": "a", "newe": "Old", "order": "o"}); got != expected {
+		t.Errorf("got %s, want %s", got, expected)
+	}
+}
+
+func TestDifferInQuotes(t *testing.T) {
+	for _, tc := range []struct {
+		a, b     string
+		expected bool
+	}{
+		{`SELECT "Id" FROM t`, `select "Id" from T`, false},
+		{`SELECT "Id" FROM t`, `SELECT Id FROM t`, true},
+		{`SELECT id AS Total FROM t`, `SELECT id AS "Total" FROM t`, true},
+		{`SELECT "id" FROM t`, `SELECT ID FROM t`, false},
+		{`SELECT "Id" FROM t`, `SELECT a FROM t`, false},
+		{`SELECT 'Id' FROM t`, `SELECT id FROM t`, false},
+		{`SELECT count(*) AS "Count" FROM t`, `SELECT count(*) FROM t`, false},
+		{`SELECT "Date"::date AS d FROM t`, `SELECT id::text::date AS d FROM t`, false},
+		{`SELECT "myFunc"(1)`, `SELECT myFunc(1)`, true},
+		{`SELECT 'a'::"Tier"`, `SELECT 'a'::Tier`, true},
+		{`SELECT "Group", count(*) FROM t GROUP BY "Group"`, `SELECT "Kind", count(*) FROM t GROUP BY "Kind"`, false},
+		{`SELECT status = 'a'::"Status" FROM t`, `SELECT status = 'b' FROM t`, false},
+		{`SELECT "Date"::date AS d FROM t`, `SELECT Date::date AS d FROM t`, true},
+	} {
+		if got := DifferInQuotes(tc.a, tc.b, ParserModePostgres); got != tc.expected {
+			t.Errorf("DifferInQuotes(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.expected)
+		}
+	}
+}
+
 func TestQuoteStringEscapes(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
 		{"'a'\nb\\c\x00", `'''a''\nb\\c\0'`},

@@ -54,6 +54,8 @@ type Config struct {
 	TrustServerCert   bool   // Trust server certificate
 }
 
+var ErrInvalidQuery = errors.New("the query is not valid in the current schema")
+
 type GeneratorConfig struct {
 	TargetTables            []string
 	SkipTables              []string
@@ -97,6 +99,12 @@ type GeneratorConfig struct {
 	// PostgreSQL's version numbering and semantics.
 	// False in offline mode and when the server version cannot be determined.
 	PostgresDatePartIsExtractAlias bool
+
+	// PostgreSQL-specific: whether the materialized view in the database has the definition that
+	// PostgreSQL would store for the query, as far as the current schema tells.
+	// The error is ErrInvalidQuery if the current schema has no objects that the query reads.
+	// Nil in offline mode.
+	PostgresIsSameMaterializedView func(view QualifiedName, query string) (bool, error)
 }
 
 type ManageObjectRule struct {

@@ -2,15 +2,18 @@ package sqldef
 
 import (
 	_ "embed"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"log/slog"
 	"os"
 	"runtime/debug"
+	"slices"
 	"strings"
 
 	"github.com/sqldef/sqldef/v3/database"
+	"github.com/sqldef/sqldef/v3/parser"
 	"github.com/sqldef/sqldef/v3/schema"
 	"github.com/sqldef/sqldef/v3/util"
 )
@@ -61,6 +64,34 @@ type Options struct {
 // been applied). Matches the convention of diff(1) and `terraform plan -detailed-exitcode`.
 const CheckExitCode = 2
 
+// changesViewDefinitions reports whether --before-apply sets what changes what the names and the
+// literals of a query stand for. The role may be the "$user" of the search_path.
+func changesViewDefinitions(beforeApply string) bool {
+	settings := []string{"search_path", "schema", "role", "authorization", "time", "timezone", "datestyle", "intervalstyle"}
+	tkn := parser.NewTokenizer(beforeApply, parser.ParserModePostgres)
+	afterSet := false
+	for scanned := -1; tkn.Position > scanned; {
+		scanned = tkn.Position
+		typ, val := tkn.Scan()
+		val = strings.ToLower(val)
+		switch {
+		case typ == 0:
+			return false
+		case typ == parser.COMMENT, typ == parser.LEX_ERROR:
+			continue
+		case typ == parser.STRING:
+			// The name that set_config takes, or statements such as the body of a DO
+			if slices.Contains(settings, val) || changesViewDefinitions(val) {
+				return true
+			}
+		case afterSet && slices.Contains(settings, val):
+			return true
+		}
+		afterSet = val == "set" || val == "reset" || afterSet && (val == "session" || val == "local")
+	}
+	return false
+}
+
 // Main function shared by all commands
 func Run(generatorMode schema.GeneratorMode, db database.Database, sqlParser database.Parser, options *Options) {
 	if generatorMode == schema.GeneratorModePostgres {
@@ -79,6 +110,11 @@ func Run(generatorMode schema.GeneratorMode, db database.Database, sqlParser dat
 	// Note: MySQL will populate MysqlLowerCaseTableNames from the server
 	db.SetGeneratorConfig(options.Config)
 	options.Config = db.GetGeneratorConfig()
+	if options.Config.PostgresIsSameMaterializedView != nil && changesViewDefinitions(options.BeforeApply) {
+		options.Config.PostgresIsSameMaterializedView = func(database.QualifiedName, string) (bool, error) {
+			return false, errors.New("--before-apply, which the comparison does not run, may change the definitions that PostgreSQL stores")
+		}
+	}
 
 	currentDDLs, err := db.ExportDDLs()
 	if err != nil {
