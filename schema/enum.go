@@ -291,10 +291,14 @@ func (r *enumRecreation) desiredObstacle(table *Table) string {
 	}
 	for _, index := range table.indexes {
 		exprs := append(indexExpressions(index), index.where)
-		if slices.ContainsFunc(exprs, unwritable) {
+		if !slices.ContainsFunc(exprs, concerns) {
+			continue
+		}
+		// All of the index is written again, not only the part that depends on the type
+		if slices.ContainsFunc(exprs, func(expr parser.Expr) bool { return !r.writable(table, expr) }) {
 			return "The index " + index.name.Name + lost
 		}
-		if index.unique && (r.config.CreateIndexConcurrently || index.concurrently) && slices.ContainsFunc(exprs, concerns) {
+		if index.unique && (r.config.CreateIndexConcurrently || index.concurrently) {
 			return "Nothing would enforce the unique index " + index.name.Name + " while it is created again concurrently."
 		}
 	}

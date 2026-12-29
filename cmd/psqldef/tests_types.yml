@@ -1425,6 +1425,23 @@ RemoveEnumValueUsedByCheckWithFunctionCall:
     -- Skipped: DROP TYPE public.mood_sqldef_old;
   down: ""
 
+RemoveEnumValueUsedByIndexWithOtherExpression:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE people (id bigint, mood mood, code char(4));
+    CREATE INDEX people_code ON people ((code = 'ab'::text)) WHERE mood = 'ok';
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE people (id bigint, mood mood, code char(4));
+    CREATE INDEX people_code ON people ((code = 'ab'::text)) WHERE mood = 'ok';
+  up: |
+    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    -- Skipped: CREATE TYPE public.mood AS ENUM ('ok');
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    -- Skipped: DROP TYPE public.mood_sqldef_old;
+  down: ""
+
 RemoveEnumValueUsedByPartitionKey:
   legacy_ignore_quotes: false
   current: |
