@@ -442,7 +442,7 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 
 		// For simple REFERENCES (without column names), store the table name in references
 		// This is separate from the ForeignKey logic which handles REFERENCES with explicit columns
-		if !parsedCol.Type.References.Name.IsEmpty() && len(parsedCol.Type.ReferenceNames) == 0 {
+		if hasReferencesWithoutForeignKey(mode, parsedCol) {
 			references = parsedCol.Type.References.Name
 		}
 
@@ -534,8 +534,8 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 	// for the database-specific parser to handle (it will infer the primary key).
 	for _, parsedCol := range stmt.TableSpec.Columns {
 		// Skip if no inline foreign key reference or if it's missing column names
-		// (empty ReferenceNames means it will use the primary key, which is database-specific)
-		if parsedCol.Type.References.Name.IsEmpty() || len(parsedCol.Type.ReferenceNames) == 0 {
+		// (it will use the primary key, which only the comparison for PostgreSQL looks up)
+		if parsedCol.Type.References.Name.IsEmpty() || hasReferencesWithoutForeignKey(mode, parsedCol) {
 			continue
 		}
 
@@ -583,6 +583,7 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 			indexColumns:       indexColumns,
 			referenceTableName: normalizeQualifiedName(mode, parsedCol.Type.References, defaultSchema),
 			referenceColumns:   referenceColumns,
+			matchFull:          parsedCol.Type.ReferenceMatch.Name == "MATCH FULL",
 			onDelete:           parsedCol.Type.ReferenceOnDelete.Name,
 			onUpdate:           parsedCol.Type.ReferenceOnUpdate.Name,
 			constraintOptions:  constraintOptions,
@@ -728,6 +729,7 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 			indexColumns:       indexColumns,
 			referenceTableName: normalizeQualifiedName(mode, foreignKeyDef.ReferenceName, defaultSchema),
 			referenceColumns:   referenceColumns,
+			matchFull:          foreignKeyDef.Match.Name == "MATCH FULL",
 			onDelete:           foreignKeyDef.OnDelete.Name,
 			onUpdate:           foreignKeyDef.OnUpdate.Name,
 			notForReplication:  foreignKeyDef.NotForReplication,
@@ -1108,6 +1110,10 @@ func parseExclusion(exclusion *parser.ExclusionDefinition) Exclusion {
 		indexType:      indexType,
 		exclusions:     exs,
 		where:          where,
+		options: ConstraintOptions{
+			deferrable:        exclusion.ConstraintOptions.Deferrable,
+			initiallyDeferred: exclusion.ConstraintOptions.InitiallyDeferred,
+		},
 	}
 }
 
@@ -1821,4 +1827,11 @@ func storedStatisticsTarget(target int) *int {
 	}
 	target = min(target, maxStatisticsTarget)
 	return &target
+}
+
+// hasReferencesWithoutForeignKey reports whether a column has REFERENCES without columns that is not
+// compared as a foreign key. The pgquery parser has the schema of a type there, with a dot after it.
+func hasReferencesWithoutForeignKey(mode GeneratorMode, column *parser.ColumnDefinition) bool {
+	return !column.Type.References.Name.IsEmpty() && len(column.Type.ReferenceNames) == 0 &&
+		(mode != GeneratorModePostgres || strings.HasSuffix(column.Type.References.Name.Name, "."))
 }

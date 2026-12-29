@@ -5,7 +5,6 @@ import (
 	"log/slog"
 	"reflect"
 	"slices"
-	"strings"
 
 	"github.com/sqldef/sqldef/v3/database"
 	"github.com/sqldef/sqldef/v3/parser"
@@ -94,6 +93,16 @@ func (g *Generator) haveSameGenerationExpression(currentTable, desiredTable *Tab
 	}
 	g.sameGenerationExpressions[desired.generated] = same
 	return same
+}
+
+// readsGenerationExpression reports whether the expression of a column in the database means the same
+// after parsing and formatting it, as the parsers misread some instead of refusing them
+func (g *Generator) readsGenerationExpression(table *Table, column *Column) bool {
+	if g.config.PostgresIsSameGenerationExpression == nil {
+		return true
+	}
+	same, err := g.config.PostgresIsSameGenerationExpression(table.name, column.name.Name, g.formatGenerationExpression(column.generated.exprAST), nil)
+	return same || err != nil
 }
 
 // withoutColumnQualifiers returns an expression without the names of the table before its columns,
@@ -264,6 +273,12 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table) ([]statem
 				continue
 			}
 			change := g.postgresGeneratedColumnChange(current, desired, currentColumn, desiredColumn)
+			if change != generatedColumnUnchanged && currentColumn.generated != nil && desiredColumn.generated != nil && !g.readsGenerationExpression(current, currentColumn) {
+				slog.Warn("psqldef can't read the expression of a generated column, so it leaves the column as it is",
+					"table", current.name.RawString(), "column", currentColumn.name.Name)
+				g.heldBackColumns[desiredColumn] = currentColumn
+				continue
+			}
 			if change != generatedColumnUnchanged && g.config.PostgresGeneratedColumnLimits != nil {
 				limits, err := g.config.PostgresGeneratedColumnLimits(current.name, currentColumn.name.Name)
 				if err != nil {
@@ -336,12 +351,6 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table) ([]statem
 			}
 			ddls = append(ddls, g.releaseColumnDependents(current, r.current.name)...)
 			ddls = g.appendColumnChange(ddls, current.name, r.current.name, drop)
-			for _, foreignKey := range current.foreignKeys {
-				referenced := g.findTableByName(g.currentTables, foreignKey.referenceTableName)
-				if referenced != nil && slices.ContainsFunc(foreignKey.indexColumns, func(name Ident) bool { return g.identsEqual(name, r.current.name) }) {
-					g.restoreForeignKeyWithoutColumns(current, referenced, foreignKey)
-				}
-			}
 			g.forgetColumn(current, r.current)
 		}
 	}
@@ -452,13 +461,18 @@ func asWritten(expr parser.Expr) parser.Expr {
 	}
 	expr = mapChildExprs(expr, asWritten)
 	if substr, ok := expr.(*parser.SubstrExpr); ok && substr.IsSubstring {
-		call := &parser.FuncExpr{Name: parser.NewIdent("substring", false), Exprs: parser.SelectExprs{substr.Name, &parser.AliasedExpr{Expr: substr.From}}}
-		if substr.To != nil {
-			call.Exprs = append(call.Exprs, &parser.AliasedExpr{Expr: substr.To})
-		}
-		return call
+		return substringCall(substr)
 	}
 	return expr
+}
+
+// substringCall returns SUBSTRING as a call, as the parser would format it as SUBSTR, which takes no pattern
+func substringCall(substr *parser.SubstrExpr) *parser.FuncExpr {
+	call := &parser.FuncExpr{Name: parser.NewIdent("substring", false), Exprs: parser.SelectExprs{substr.Name, &parser.AliasedExpr{Expr: substr.From}}}
+	if substr.To != nil {
+		call.Exprs = append(call.Exprs, &parser.AliasedExpr{Expr: substr.To})
+	}
+	return call
 }
 
 // without returns a copy of the items that leaves out those to drop, and calls dropped with each
@@ -510,7 +524,7 @@ func (g *Generator) releaseConstraintsForSetExpression(current, desired *Table, 
 			return (named(other.name, index.name) || g.identsEqual(other.renamedFrom, index.name)) && g.areSameIndexes(current.columns, index, other)
 		})
 	}, func(index Index) {
-		ddls = append(ddls, g.releaseForeignKeysTo(current, column)...)
+		ddls = append(ddls, g.releaseForeignKeysTo(current, column, func(*Table, ForeignKey) bool { return false })...)
 		ddls = append(ddls, g.generateDropIndex(current.name, index.name, index.constraint || index.primary))
 		forget(index.name)
 	})
@@ -522,16 +536,19 @@ func (g *Generator) releaseConstraintsForSetExpression(current, desired *Table, 
 		ddls = append(ddls, g.alterTable(current.name, dropConstraintAction{name: exclusion.constraintName}))
 		forget(exclusion.constraintName)
 	})
+	keepsForeignKey := func(referencing *Table, foreignKey ForeignKey) bool {
+		table := g.desiredTableOf(referencing)
+		return foreignKey.constraintName.IsEmpty() || table != nil && slices.ContainsFunc(table.foreignKeys, func(other ForeignKey) bool {
+			return named(other.constraintName, foreignKey.constraintName) && g.areSameForeignKeys(foreignKey, other)
+		})
+	}
 	current.foreignKeys = without(current.foreignKeys, func(foreignKey ForeignKey) bool {
-		return !foreignKey.constraintName.IsEmpty() && slices.ContainsFunc(foreignKey.indexColumns, isColumn) &&
-			!inline(foreignKey.indexColumns, func(other *Column) bool { return !other.references.IsEmpty() }) &&
-			!slices.ContainsFunc(desired.foreignKeys, func(other ForeignKey) bool {
-				return named(other.constraintName, foreignKey.constraintName) && g.areSameForeignKeys(foreignKey, other)
-			})
+		return slices.ContainsFunc(foreignKey.indexColumns, isColumn) && !keepsForeignKey(current, foreignKey)
 	}, func(foreignKey ForeignKey) {
 		ddls = append(ddls, g.alterTable(current.name, dropConstraintAction{name: foreignKey.constraintName}))
 		forget(foreignKey.constraintName)
 	})
+	ddls = append(ddls, g.releaseForeignKeysTo(current, column, keepsForeignKey)...)
 	return ddls
 }
 
@@ -560,7 +577,7 @@ func (g *Generator) releaseColumnDependents(table *Table, column Ident) []statem
 		ddls = append(ddls, dropTriggerStatement{d: g.dialect, name: trigger.name, table: trigger.tableName})
 		g.forgetComments("OBJECT_TRIGGER", trigger.tableName, trigger.name.Name)
 	})
-	return append(ddls, g.releaseForeignKeysTo(table, column)...)
+	return append(ddls, g.releaseForeignKeysTo(table, column, func(*Table, ForeignKey) bool { return false })...)
 }
 
 // readsAnyView reports whether an expression has a query of one of the views
@@ -582,8 +599,8 @@ func (g *Generator) readsAnyView(expr parser.Expr, views []*View) bool {
 	return reads
 }
 
-// releaseForeignKeysTo drops the foreign keys that reference a column of a table
-func (g *Generator) releaseForeignKeysTo(table *Table, column Ident) []statement {
+// releaseForeignKeysTo drops the foreign keys that reference a column of a table, but those to keep
+func (g *Generator) releaseForeignKeysTo(table *Table, column Ident, keep func(*Table, ForeignKey) bool) []statement {
 	var ddls []statement
 	tables := g.withPartitions(table.name)
 	// A foreign key depends on the unique index of the columns it references, which the column may be in
@@ -600,42 +617,14 @@ func (g *Generator) releaseForeignKeysTo(table *Table, column Ident) []statement
 			})
 	}
 	for _, referencing := range g.currentTables {
-		referencing.foreignKeys = without(referencing.foreignKeys, referencesColumn, func(foreignKey ForeignKey) {
+		referencing.foreignKeys = without(referencing.foreignKeys, func(foreignKey ForeignKey) bool {
+			return referencesColumn(foreignKey) && !keep(referencing, foreignKey)
+		}, func(foreignKey ForeignKey) {
 			ddls = append(ddls, g.alterTable(referencing.name, dropConstraintAction{name: foreignKey.constraintName}))
 			g.forgetComments("OBJECT_CONSTRAINT", referencing.name, foreignKey.constraintName)
-			g.restoreForeignKeyWithoutColumns(referencing, table, foreignKey)
 		})
 	}
 	return ddls
-}
-
-// restoreForeignKeyWithoutColumns adds a dropped foreign key back where the desired column has it as
-// REFERENCES without the columns, which is not among the foreign keys to compare
-func (g *Generator) restoreForeignKeyWithoutColumns(referencing, referenced *Table, foreignKey ForeignKey) {
-	desired := g.desiredTableOf(referencing)
-	desiredReferenced := g.desiredTableOf(referenced)
-	if desired == nil || desiredReferenced == nil || len(foreignKey.indexColumns) != 1 {
-		return
-	}
-	for _, column := range desired.columns {
-		current := g.currentColumn(referencing, column)
-		// The pgquery parser keeps the schema of a type in references, with a dot after it
-		if column.references.IsEmpty() || strings.HasSuffix(column.references.Name, ".") || current == nil || !g.identsEqual(current.name, foreignKey.indexColumns[0]) {
-			continue
-		}
-		restored := foreignKey
-		restored.indexColumns = []Ident{column.name}
-		restored.referenceTableName = desiredReferenced.name
-		restored.referenceColumns = util.TransformSlice(foreignKey.referenceColumns, func(name Ident) Ident {
-			for _, referencedColumn := range desiredReferenced.columns {
-				if current := g.currentColumn(referenced, referencedColumn); current != nil && g.identsEqual(current.name, name) {
-					return referencedColumn.name
-				}
-			}
-			return name
-		})
-		g.releasedForeignKeys = append(g.releasedForeignKeys, g.alterTable(desired.name, addForeignKeyAction{foreignKey: restored}))
-	}
 }
 
 // desiredTableOf returns the desired table that a current one becomes, or nil

@@ -4122,38 +4122,42 @@ table_column_list:
   }
 
 exclude_definition:
-  CONSTRAINT sql_id EXCLUDE '(' exclude_element_list ')' exclude_where_opt
+  CONSTRAINT sql_id EXCLUDE '(' exclude_element_list ')' exclude_where_opt trigger_deferrable_opt
   {
     $$ = &ExclusionDefinition{
       ConstraintName: $2,
       IndexType: NewIdent("", false), // Default index type
       Exclusions: $5,
       Where: NewWhere(WhereStr, $7),
+      ConstraintOptions: $8,
     }
   }
-| CONSTRAINT sql_id EXCLUDE USING reserved_sql_id '(' exclude_element_list ')' exclude_where_opt
+| CONSTRAINT sql_id EXCLUDE USING reserved_sql_id '(' exclude_element_list ')' exclude_where_opt trigger_deferrable_opt
   {
     $$ = &ExclusionDefinition{
       ConstraintName: $2,
       IndexType: $5, // GIST, btree, hash, etc.
       Exclusions: $7,
       Where: NewWhere(WhereStr, $9),
+      ConstraintOptions: $10,
     }
   }
-| EXCLUDE '(' exclude_element_list ')' exclude_where_opt
+| EXCLUDE '(' exclude_element_list ')' exclude_where_opt trigger_deferrable_opt
   {
     $$ = &ExclusionDefinition{
       IndexType: NewIdent("", false), // Default index type
       Exclusions: $3,
       Where: NewWhere(WhereStr, $5),
+      ConstraintOptions: $6,
     }
   }
-| EXCLUDE USING reserved_sql_id '(' exclude_element_list ')' exclude_where_opt
+| EXCLUDE USING reserved_sql_id '(' exclude_element_list ')' exclude_where_opt trigger_deferrable_opt
   {
     $$ = &ExclusionDefinition{
       IndexType: $3, // GIST, btree, hash, etc.
       Exclusions: $5,
       Where: NewWhere(WhereStr, $7),
+      ConstraintOptions: $8,
     }
   }
 

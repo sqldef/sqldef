@@ -114,10 +114,6 @@ type Generator struct {
 	desiredTriggers []*Trigger
 	currentTriggers []*Trigger
 
-	// releasedForeignKeys add back the foreign keys dropped to recreate a column that they reference,
-	// where the desired schema has them in a form that is not compared
-	releasedForeignKeys []statement
-
 	// releasedDependents bring back what the schema does not have and PostgreSQL drops with a column to
 	// recreate. The late ones need the indexes, the constraints, the triggers or the policies.
 	releasedDependents     []statement
@@ -606,7 +602,6 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	ddls = append(ddls, indexDDLs...)
 	ddls = append(ddls, indexCommentDDLs...) // Index comments must come after CREATE INDEX
 	ddls = append(ddls, foreignKeyDDLs...)
-	ddls = append(ddls, g.releasedForeignKeys...)
 	ddls = append(ddls, exclusionDDLs...)
 	ddls = append(ddls, constraintCommentDDLs...)
 	ddls = append(ddls, g.releasedLateDependents...)
@@ -4517,6 +4512,9 @@ func (d dialect) generateForeignKeyDefinition(foreignKey ForeignKey) string {
 		definition += fmt.Sprintf("(%s) ", strings.Join(referenceColumns, ", "))
 	}
 
+	if foreignKey.matchFull {
+		definition += "MATCH FULL "
+	}
 	if len(foreignKey.onDelete) > 0 {
 		definition += fmt.Sprintf("ON DELETE %s ", foreignKey.onDelete)
 	}
@@ -4545,6 +4543,12 @@ func (d dialect) generateExclusionDefinition(exclusion Exclusion) string {
 	}
 	if exclusion.where != nil {
 		definition += fmt.Sprintf(" WHERE (%s)", parser.String(exclusion.where))
+	}
+	if exclusion.options.deferrable {
+		definition += " DEFERRABLE"
+	}
+	if exclusion.options.initiallyDeferred {
+		definition += " INITIALLY DEFERRED"
 	}
 	return definition
 }
@@ -5980,7 +5984,7 @@ func (g *Generator) foreignKeysMatchByColumns(fk1, fk2 ForeignKey) bool {
 	}
 
 	// Match by reference columns
-	return slices.EqualFunc(g.referencedColumns(fk1), g.referencedColumns(fk2), g.identsEqual)
+	return g.haveSameReferencedColumns(fk1, fk2)
 }
 
 // indexSupportsUnnamedForeignKey checks if an index supports an unnamed foreign key.
@@ -7867,6 +7871,15 @@ func (g *Generator) referencedColumns(foreignKey ForeignKey) []Ident {
 	return util.TransformSlice(primaryKey.columns, func(column IndexColumn) Ident { return column.columnExpr.(*parser.ColName).Name })
 }
 
+func (g *Generator) haveSameReferencedColumns(a, b ForeignKey) bool {
+	columnsA, columnsB := g.referencedColumns(a), g.referencedColumns(b)
+	if g.mode == GeneratorModePostgres && (len(columnsA) == 0 || len(columnsB) == 0) {
+		// The schema does not have the primary key that the one without columns references
+		return len(a.indexColumns) == len(b.indexColumns)
+	}
+	return slices.EqualFunc(columnsA, columnsB, g.identsEqual)
+}
+
 func (g *Generator) areSameForeignKeys(foreignKeyA ForeignKey, foreignKeyB ForeignKey) bool {
 	// Compare index columns (source columns of the FK)
 	if len(foreignKeyA.indexColumns) != len(foreignKeyB.indexColumns) {
@@ -7882,7 +7895,7 @@ func (g *Generator) areSameForeignKeys(foreignKeyA ForeignKey, foreignKeyB Forei
 		return false
 	}
 
-	if !slices.EqualFunc(g.referencedColumns(foreignKeyA), g.referencedColumns(foreignKeyB), g.identsEqual) {
+	if !g.haveSameReferencedColumns(foreignKeyA, foreignKeyB) {
 		return false
 	}
 

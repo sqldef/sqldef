@@ -552,7 +552,7 @@ func normalizeCheckExprWith(expr parser.Expr, mode GeneratorMode, forComparison 
 			return atz
 		}
 		// PostgreSQL 13 and earlier write SUBSTRING(x FROM f FOR t) as "substring"(x, f, t)
-		if mode == GeneratorModePostgres && e.Qualifier.Name == "" && strings.EqualFold(e.Name.Name, "substring") && e.Over == nil &&
+		if mode == GeneratorModePostgres && e.Qualifier.Name == "" && strings.EqualFold(e.Name.Name, "substring") && e.Over == nil && forComparison &&
 			(len(normalizedExprs) == 2 || len(normalizedExprs) == 3) {
 			if args, ok := aliasedExprs(normalizedExprs); ok {
 				substr := &parser.SubstrExpr{Name: &parser.AliasedExpr{Expr: args[0]}, From: args[1]}
@@ -588,16 +588,16 @@ func normalizeCheckExprWith(expr parser.Expr, mode GeneratorMode, forComparison 
 		if aliased, ok := name.(*parser.AliasedExpr); ok {
 			name = &parser.AliasedExpr{Expr: recur(aliased.Expr, mode), As: aliased.As}
 		}
-		return &parser.SubstrExpr{
-			Name: name,
-			From: recur(e.From, mode),
-			To:   recur(e.To, mode),
+		normalized := &parser.SubstrExpr{Name: name, From: recur(e.From, mode), To: recur(e.To, mode)}
+		if mode == GeneratorModePostgres && e.IsSubstring && !forComparison {
+			return substringCall(normalized)
 		}
+		return normalized
 	case *parser.ArrayConstructor:
 		normalizedElements := util.TransformSlice(e.Elements, func(elem parser.Expr) parser.Expr {
 			return recur(elem, mode)
 		})
-		return &parser.ArrayConstructor{Elements: normalizedElements}
+		return &parser.ArrayConstructor{Elements: normalizedElements, Variadic: e.Variadic}
 	case *parser.IsExpr:
 		return &parser.IsExpr{
 			Operator: e.Operator,

@@ -1352,10 +1352,11 @@ type ExclusionPair struct {
 }
 
 type ExclusionDefinition struct {
-	ConstraintName Ident
-	IndexType      Ident
-	Exclusions     []ExclusionPair
-	Where          *Where
+	ConstraintName    Ident
+	IndexType         Ident
+	Exclusions        []ExclusionPair
+	Where             *Where
+	ConstraintOptions ConstraintOptions
 }
 
 // Format formats the node.
@@ -1377,6 +1378,12 @@ func (ed *ExclusionDefinition) Format(buf *nodeBuffer) {
 	buf.Printf(")")
 	if ed.Where != nil && ed.Where.Expr != nil {
 		buf.Printf(" where (%v)", ed.Where.Expr)
+	}
+	if ed.ConstraintOptions.Deferrable {
+		buf.Printf(" deferrable")
+	}
+	if ed.ConstraintOptions.InitiallyDeferred {
+		buf.Printf(" initially deferred")
 	}
 }
 

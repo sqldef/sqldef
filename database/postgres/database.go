@@ -1335,15 +1335,12 @@ func (d *PostgresDatabase) omitUnreadableExpressions(tableNames []string, cache 
 // canParse reports whether a statement can be read in the current parser mode
 func canParse(ddl string) bool {
 	p := NewParser()
-	if p.mode != PsqldefParserModePgquery {
-		if _, err := p.parser.Parse(ddl); err == nil {
+	if p.mode == PsqldefParserModeAuto {
+		if _, ok := p.parseEachStatement(ddl); ok {
 			return true
 		}
 	}
-	if p.mode == PsqldefParserModeGeneric {
-		return false
-	}
-	_, err := p.parsePgquery(ddl)
+	_, err := p.Parse(ddl)
 	return err == nil
 }
 
@@ -2127,7 +2124,8 @@ func (d *PostgresDatabase) getForeignDefsForTables(tableNames []string) (map[str
 		END AS foreign_delete_rule,
 		c.condeferrable AS deferrable,
 		c.condeferred AS initially_deferred,
-		%s AS period
+		%s AS period,
+		c.confmatchtype = 'f' AS match_full
 	FROM pg_constraint      AS c
 	INNER JOIN pg_namespace AS nc ON nc.oid = c.connamespace
 	INNER JOIN pg_class     AS r1 ON r1.oid = c.conrelid
@@ -2160,15 +2158,15 @@ func (d *PostgresDatabase) getForeignDefsForTables(tableNames []string) (map[str
 	type constraint struct {
 		tableSchema, constraintName, tableName, foreignTableSchema, foreignTableName, foreignUpdateRule, foreignDeleteRule string
 		columns, foreignColumns                                                                                            []string
-		deferrable, initiallyDeferred, period                                                                              bool
+		deferrable, initiallyDeferred, period, matchFull                                                                   bool
 	}
 
 	constraints := make(map[identifier]constraint)
 
 	for rows.Next() {
 		var constraintSchema, tableSchema, constraintName, tableName, columnName, foreignTableSchema, foreignTableName, foreignColumnName, foreignUpdateRule, foreignDeleteRule string
-		var deferrable, initiallyDeferred, period bool
-		err = rows.Scan(&constraintSchema, &tableSchema, &constraintName, &tableName, &columnName, &foreignTableSchema, &foreignTableName, &foreignColumnName, &foreignUpdateRule, &foreignDeleteRule, &deferrable, &initiallyDeferred, &period)
+		var deferrable, initiallyDeferred, period, matchFull bool
+		err = rows.Scan(&constraintSchema, &tableSchema, &constraintName, &tableName, &columnName, &foreignTableSchema, &foreignTableName, &foreignColumnName, &foreignUpdateRule, &foreignDeleteRule, &deferrable, &initiallyDeferred, &period, &matchFull)
 		if err != nil {
 			return nil, err
 		}
@@ -2182,7 +2180,7 @@ func (d *PostgresDatabase) getForeignDefsForTables(tableNames []string) (map[str
 			constraints[key] = constraint{
 				tableSchema, constraintName, tableName, foreignTableSchema, foreignTableName, foreignUpdateRule, foreignDeleteRule,
 				[]string{}, []string{},
-				deferrable, initiallyDeferred, period,
+				deferrable, initiallyDeferred, period, matchFull,
 			}
 		}
 		c := constraints[key]
@@ -2234,10 +2232,14 @@ func (d *PostgresDatabase) getForeignDefsForTables(tableNames []string) (map[str
 				constraintOptions = " DEFERRABLE INITIALLY IMMEDIATE"
 			}
 		}
+		var match string
+		if c.matchFull {
+			match = " MATCH FULL"
+		}
 		def := fmt.Sprintf(
-			"ALTER TABLE ONLY %s.%s ADD CONSTRAINT %s FOREIGN KEY (%s) REFERENCES %s.%s (%s) ON UPDATE %s ON DELETE %s%s",
+			"ALTER TABLE ONLY %s.%s ADD CONSTRAINT %s FOREIGN KEY (%s) REFERENCES %s.%s (%s)%s ON UPDATE %s ON DELETE %s%s",
 			d.quoteIdentifierIfNeeded(c.tableSchema), d.quoteIdentifierIfNeeded(c.tableName), d.quoteIdentifierIfNeeded(c.constraintName), strings.Join(escapedColumns, ", "),
-			d.quoteIdentifierIfNeeded(c.foreignTableSchema), d.quoteIdentifierIfNeeded(c.foreignTableName), strings.Join(escapedForeignColumns, ", "), c.foreignUpdateRule, c.foreignDeleteRule,
+			d.quoteIdentifierIfNeeded(c.foreignTableSchema), d.quoteIdentifierIfNeeded(c.foreignTableName), strings.Join(escapedForeignColumns, ", "), match, c.foreignUpdateRule, c.foreignDeleteRule,
 			constraintOptions,
 		)
 		tableName := c.tableSchema + "." + c.tableName

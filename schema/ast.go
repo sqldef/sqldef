@@ -395,6 +395,7 @@ type ForeignKey struct {
 	indexColumns       []Ident
 	referenceTableName QualifiedName
 	referenceColumns   []Ident
+	matchFull          bool
 	onDelete           string
 	onUpdate           string
 	notForReplication  bool
@@ -407,6 +408,7 @@ type Exclusion struct {
 	indexType      string
 	where          parser.Expr
 	exclusions     []ExclusionPair
+	options        ConstraintOptions
 }
 
 type ExclusionPair struct {

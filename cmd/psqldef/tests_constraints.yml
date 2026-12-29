@@ -1667,6 +1667,7 @@ DropReferences:
     ALTER TABLE "public"."b" DROP CONSTRAINT "b_a_id_fkey";
     ALTER TABLE "public"."b" DROP CONSTRAINT "b_a_my_text_fkey";
   down: |
+    ALTER TABLE "public"."b" ADD FOREIGN KEY ("a_id") REFERENCES "public"."a";
     ALTER TABLE "public"."b" ADD FOREIGN KEY ("a_my_text") REFERENCES "public"."a" ("my_text");
 ReferencesWithOnDeleteCascade:
   desired: |

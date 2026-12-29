@@ -181,6 +181,9 @@ func (p PostgresParser) parseEachStatement(sql string) ([]database.DDLStatement,
 	parse := func(statement string) bool {
 		parsed, err := p.parser.Parse(statement)
 		if err != nil {
+			parsed, err = p.parseGenerationExpressionsApart(statement)
+		}
+		if err != nil {
 			if _, err := go_pgquery.Parse(statement); err != nil {
 				return false
 			}
@@ -207,6 +210,88 @@ func (p PostgresParser) parseEachStatement(sql string) ([]database.DDLStatement,
 		}
 	}
 	return statements, parse(sql[start:])
+}
+
+// parseGenerationExpressionsApart parses a CREATE TABLE with the generic parser but for the generation
+// expressions that it does not take, so that pgquery does not read the rest of the table
+func (p PostgresParser) parseGenerationExpressionsApart(statement string) ([]database.DDLStatement, error) {
+	scanned, err := go_pgquery.Scan(statement)
+	if err != nil {
+		return nil, err
+	}
+	tokens := scanned.Tokens
+	var expressions []parser.Expr
+	var rest strings.Builder
+	copied := 0
+	for i := 3; i < len(tokens); i++ {
+		if tokens[i-3].Token != pgquery.Token_GENERATED || tokens[i-2].Token != pgquery.Token_ALWAYS || tokens[i-1].Token != pgquery.Token_AS || tokens[i].Token != pgquery.Token_ASCII_40 {
+			continue
+		}
+		start := int(tokens[i].End)
+		for depth := 1; depth > 0; {
+			i++
+			if i == len(tokens) {
+				return nil, errors.New("unclosed generation expression")
+			}
+			switch tokens[i].Token {
+			case pgquery.Token_ASCII_40:
+				depth++
+			case pgquery.Token_ASCII_41:
+				depth--
+			}
+		}
+		end := int(tokens[i].Start)
+		expr, err := p.parseGenerationExpression(statement[start:end])
+		if err != nil {
+			return nil, err
+		}
+		expressions = append(expressions, expr)
+		rest.WriteString(statement[copied:start])
+		rest.WriteString("NULL")
+		copied = end
+	}
+	if len(expressions) == 0 {
+		return nil, errors.New("no generation expression")
+	}
+	rest.WriteString(statement[copied:])
+	statements, err := p.parser.Parse(rest.String())
+	if err != nil {
+		return nil, err
+	}
+	if len(statements) != 1 {
+		return nil, errors.New("not a single statement")
+	}
+	ddl, ok := statements[0].Statement.(*parser.DDL)
+	if !ok || ddl.TableSpec == nil {
+		return nil, errors.New("not a CREATE TABLE")
+	}
+	for _, column := range ddl.TableSpec.Columns {
+		if column.Type.Generated != nil {
+			if len(expressions) == 0 {
+				return nil, errors.New("a generation expression is missing")
+			}
+			column.Type.Generated.Expr = expressions[0]
+			expressions = expressions[1:]
+		}
+	}
+	if len(expressions) > 0 {
+		return nil, errors.New("a generation expression has no column")
+	}
+	statements[0].DDL = strings.TrimSpace(statement)
+	return statements, nil
+}
+
+func (p PostgresParser) parseGenerationExpression(expression string) (parser.Expr, error) {
+	statements, err := p.parser.Parse("CREATE TABLE t (c text GENERATED ALWAYS AS (" + expression + ") STORED)")
+	if err == nil {
+		return statements[0].Statement.(*parser.DDL).TableSpec.Columns[0].Type.Generated.Expr, nil
+	}
+	result, err := go_pgquery.Parse("SELECT (" + expression + "\n)")
+	if err != nil {
+		return nil, err
+	}
+	p.keepsCasts = true
+	return p.parseExpr(result.Stmts[0].Stmt.GetSelectStmt().TargetList[0].GetResTarget().Val)
 }
 
 // precedence returns how tightly the operator of an expression binds in PostgreSQL
@@ -355,13 +440,9 @@ func (p PostgresParser) parseCreateStmt(stmt *pgquery.CreateStmt) (parser.Statem
 				}
 				foreignKeys = append(foreignKeys, fk)
 			case pgquery.ConstrType_CONSTR_CHECK:
-				expr, err := p.parseExpr(node.Constraint.RawExpr)
+				check, err := p.parseCheckConstraint(node.Constraint)
 				if err != nil {
 					return nil, err
-				}
-				check := &parser.CheckDefinition{
-					Where:          *parser.NewWhere(parser.WhereStr, expr),
-					ConstraintName: database.NewIdentWithQuoteDetected(node.Constraint.Conname),
 				}
 				checks = append(checks, check)
 			case pgquery.ConstrType_CONSTR_EXCLUSION:
@@ -1401,6 +1482,10 @@ func (p PostgresParser) parseExclusion(constraint *pgquery.Constraint) (*parser.
 		IndexType:      database.NewIdentWithQuoteDetected(constraint.GetAccessMethod()),
 		Exclusions:     exs,
 		Where:          parser.NewWhere(parser.WhereStr, whereExpr),
+		ConstraintOptions: parser.ConstraintOptions{
+			Deferrable:        constraint.Deferrable,
+			InitiallyDeferred: constraint.Initdeferred,
+		},
 	}, nil
 }
 
@@ -1418,7 +1503,12 @@ func (p PostgresParser) parseForeignKey(constraint *pgquery.Constraint) (*parser
 	if err != nil {
 		return nil, err
 	}
+	var match parser.Ident
+	if constraint.FkMatchtype == "f" {
+		match = parser.NewIdent("MATCH FULL", false)
+	}
 	return &parser.ForeignKeyDefinition{
+		Match:            match,
 		ConstraintName:   database.NewIdentWithQuoteDetected(constraint.Conname),
 		IndexColumns:     idxCols,
 		ReferenceColumns: refCols,

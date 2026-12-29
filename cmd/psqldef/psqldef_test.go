@@ -3154,6 +3154,52 @@ CREATE TABLE old_items (price integer, total bigint GENERATED ALWAYS AS (price *
 	assertApplyOutputWithEnableDrop(t, schema, nothingModified)
 }
 
+func TestPsqldefPgqueryReadsOnlyExpressionThatNeedsIt(t *testing.T) {
+	resetTestDatabase()
+	t.Setenv("PSQLDEF_PARSER", "")
+	schema := `CREATE TYPE mood AS ENUM ('a', 'b');
+CREATE SEQUENCE sq;
+CREATE TABLE t (
+  j jsonb,
+  s integer DEFAULT nextval('sq'),
+  v mood CHECK (v = 'a'),
+  vs mood[] DEFAULT ARRAY['a']::mood[],
+  b integer,
+  g boolean GENERATED ALWAYS AS (j ? '%s') STORED, -- a comment
+  h text GENERATED ALWAYS AS (upper(j ->> ')')) STORED,
+  CONSTRAINT c CHECK (g OR b > 0) NO INHERIT,
+  EXCLUDE USING btree (g WITH =) DEFERRABLE
+);
+`
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "x"))
+	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, "x"), nothingModified)
+	assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "y"), database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true})
+	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, "y"), nothingModified)
+}
+
+func TestPsqldefChangeGeneratedExpressionReferencedByRemovedForeignKey(t *testing.T) {
+	resetTestDatabase()
+	createItems := "CREATE TABLE items (a integer, g integer GENERATED ALWAYS AS (%s) STORED UNIQUE);\n"
+	mustPgExec(testDatabaseName, fmt.Sprintf(createItems, "a")+`
+		CREATE TABLE refs (g integer, CONSTRAINT refs_fkey FOREIGN KEY (g) REFERENCES items (g));
+		CREATE TABLE old_refs (g integer, CONSTRAINT old_refs_fkey FOREIGN KEY (g) REFERENCES items (g));
+		INSERT INTO items (a) VALUES (5);
+		INSERT INTO refs (g) VALUES (5);
+		INSERT INTO old_refs (g) VALUES (5);
+	`)
+	schema := fmt.Sprintf(createItems, "a + 1") + "CREATE TABLE refs (g integer);\n"
+	assertApplyOutputWithConfig(t, schema, database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true})
+	assertApplyOutputWithEnableDrop(t, schema, nothingModified)
+}
+
+func TestPsqldefLeavesGeneratedColumnItMisreads(t *testing.T) {
+	resetTestDatabase()
+	// The generic parser takes ^@ for ^
+	schema := "CREATE TABLE t (s text, g boolean GENERATED ALWAYS AS (s ^@ 'x') STORED);\n"
+	mustPgExec(testDatabaseName, schema)
+	assertApplyOutputWithEnableDrop(t, schema, nothingModified)
+}
+
 func TestPsqldefTimestampConstantsInServerTimeZone(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, fmt.Sprintf("ALTER DATABASE %s SET timezone = 'Asia/Tokyo'", testDatabaseName))
