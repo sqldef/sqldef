@@ -213,6 +213,10 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table) ([]statem
 	var releases []release
 	for _, desiredColumn := range getSortedColumns(desired.columns) {
 		if currentColumn := g.currentColumn(current, desiredColumn); currentColumn != nil {
+			if desiredColumn.generated != nil && g.config.PostgresUnreadableGeneratedColumns[current.name.Schema.Name+"."+current.name.Name.Name+"."+currentColumn.name.Name] {
+				g.heldBackColumns[desiredColumn] = currentColumn
+				continue
+			}
 			change := g.postgresGeneratedColumnChange(current, desired, currentColumn, desiredColumn)
 			releases = append(releases, release{change, currentColumn, desiredColumn})
 		}
@@ -233,6 +237,8 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table) ([]statem
 	var ddls []statement
 	for _, r := range releases {
 		switch r.change {
+		case generatedColumnSetExpression:
+			ddls = append(ddls, g.releaseConstraintsForSetExpression(current, desired, r.current.name)...)
 		case generatedColumnDropExpression:
 			drop := g.alterTable(current.name, dropExpressionAction{column: r.current.name})
 			ddls = append(ddls, drop)
@@ -301,13 +307,72 @@ func without[T any](items []T, drop func(T) bool, dropped func(T)) []T {
 	return kept
 }
 
+// releaseConstraintsForSetExpression drops the unique indexes, the exclusions and the foreign keys that
+// change or go away and read a generated column whose expression changes in place, as PostgreSQL checks
+// the new values against them
+func (g *Generator) releaseConstraintsForSetExpression(current, desired *Table, column Ident) []statement {
+	if !g.config.EnableDrop {
+		return nil
+	}
+	isColumn := func(name Ident) bool { return g.identsEqual(name, column) }
+	// UNIQUE and REFERENCES of a column are not among the indexes and the foreign keys to compare
+	inline := func(names []Ident, declares func(*Column) bool) bool {
+		return len(names) == 1 && slices.ContainsFunc(getSortedColumns(desired.columns), func(other *Column) bool {
+			was := g.currentColumn(current, other)
+			return was != nil && g.identsEqual(was.name, names[0]) && declares(other)
+		})
+	}
+	named := func(desired, current Ident) bool { return desired.IsEmpty() || g.identsEqual(desired, current) }
+	var ddls []statement
+	forget := func(name Ident) {
+		g.forgetComments("OBJECT_CONSTRAINT", current.name, name)
+		g.forgetComments("OBJECT_INDEX", current.name, name)
+	}
+	current.indexes = without(current.indexes, func(index Index) bool {
+		names := util.TransformSlice(index.columns, func(key IndexColumn) Ident {
+			if name, ok := key.columnExpr.(*parser.ColName); ok {
+				return name.Name
+			}
+			return Ident{}
+		})
+		return index.unique && !index.primary && g.indexReadsColumn(index, column) &&
+			!inline(names, func(other *Column) bool { return other.keyOption.isUnique() }) && !slices.ContainsFunc(desired.indexes, func(other Index) bool {
+			return (named(other.name, index.name) || g.identsEqual(other.renamedFrom, index.name)) && g.areSameIndexes(current.columns, index, other)
+		})
+	}, func(index Index) {
+		ddls = append(ddls, g.releaseForeignKeysTo(current, column)...)
+		ddls = append(ddls, g.generateDropIndex(current.name, index.name, index.constraint))
+		forget(index.name)
+	})
+	current.exclusions = without(current.exclusions, func(exclusion Exclusion) bool {
+		return g.exclusionReadsColumn(exclusion, column) && !slices.ContainsFunc(desired.exclusions, func(other Exclusion) bool {
+			return named(other.constraintName, exclusion.constraintName) && g.areSameExclusions(exclusion, other)
+		})
+	}, func(exclusion Exclusion) {
+		ddls = append(ddls, g.alterTable(current.name, dropConstraintAction{name: exclusion.constraintName}))
+		forget(exclusion.constraintName)
+	})
+	current.foreignKeys = without(current.foreignKeys, func(foreignKey ForeignKey) bool {
+		return !foreignKey.constraintName.IsEmpty() && slices.ContainsFunc(foreignKey.indexColumns, isColumn) &&
+			!inline(foreignKey.indexColumns, func(other *Column) bool { return !other.references.IsEmpty() }) &&
+			!slices.ContainsFunc(desired.foreignKeys, func(other ForeignKey) bool {
+				return named(other.constraintName, foreignKey.constraintName) && g.areSameForeignKeys(foreignKey, other)
+			})
+	}, func(foreignKey ForeignKey) {
+		ddls = append(ddls, g.alterTable(current.name, dropConstraintAction{name: foreignKey.constraintName}))
+		forget(foreignKey.constraintName)
+	})
+	return ddls
+}
+
 // releaseColumnDependents drops the policies and the triggers that read a column of a table and the
 // foreign keys that reference it, which PostgreSQL does not drop along with the column
 func (g *Generator) releaseColumnDependents(table *Table, column Ident) []statement {
 	var ddls []statement
+	views := g.viewsReadingColumn(table.name, column)
 	for _, other := range g.currentTables {
 		reads := func(expr parser.Expr) bool {
-			return expr != nil && (other == table && g.exprReadsColumn(expr, column) || g.queryReadsColumn(expr, table.name, column))
+			return expr != nil && (other == table && g.exprReadsColumn(expr, column) || g.queryReadsColumn(expr, table.name, column) || g.readsAnyView(expr, views))
 		}
 		other.policies = without(other.policies, func(policy Policy) bool { return reads(policy.using) || reads(policy.withCheck) }, func(policy Policy) {
 			ddls = append(ddls, dropPolicyStatement{d: g.dialect, name: policy.name, table: other.name})
@@ -321,6 +386,31 @@ func (g *Generator) releaseColumnDependents(table *Table, column Ident) []statem
 		ddls = append(ddls, dropTriggerStatement{d: g.dialect, name: trigger.name, table: trigger.tableName})
 		g.forgetComments("OBJECT_TRIGGER", table.name, trigger.name.Name)
 	})
+	return append(ddls, g.releaseForeignKeysTo(table, column)...)
+}
+
+// readsAnyView reports whether an expression has a query of one of the views
+func (g *Generator) readsAnyView(expr parser.Expr, views []*View) bool {
+	reads := false
+	var visit func(v reflect.Value)
+	visit = func(v reflect.Value) {
+		v = unwrapInterface(v)
+		if reads || !v.IsValid() || v.Kind() == reflect.Pointer && v.IsNil() {
+			return
+		}
+		if name, ok := v.Interface().(parser.TableName); ok {
+			reads = slices.ContainsFunc(views, func(view *View) bool { return g.namesTable(name, view.name) })
+			return
+		}
+		visitChildren(v, visit)
+	}
+	visit(reflect.ValueOf(expr))
+	return reads
+}
+
+// releaseForeignKeysTo drops the foreign keys that reference a column of a table
+func (g *Generator) releaseForeignKeysTo(table *Table, column Ident) []statement {
+	var ddls []statement
 	// A foreign key depends on the unique index of the columns it references, which the column may be in
 	referencesColumn := func(foreignKey ForeignKey) bool {
 		if foreignKey.constraintName.IsEmpty() || !g.qualifiedNamesEqual(foreignKey.referenceTableName, table.name) {
@@ -432,9 +522,7 @@ func (g *Generator) forgetColumn(table *Table, column *Column) {
 		g.forgetComments("OBJECT_CONSTRAINT", table.name, foreignKey.constraintName)
 	})
 	table.exclusions = without(table.exclusions, func(exclusion Exclusion) bool {
-		return g.exprReadsColumn(exclusion.where, column.name) || slices.ContainsFunc(exclusion.exclusions, func(pair ExclusionPair) bool {
-			return g.exprReadsColumn(pair.expression, column.name)
-		})
+		return g.exclusionReadsColumn(exclusion, column.name)
 	}, func(exclusion Exclusion) {
 		g.forgetComments("OBJECT_CONSTRAINT", table.name, exclusion.constraintName)
 	})
@@ -483,6 +571,12 @@ func (g *Generator) indexReadsColumn(index Index, column Ident) bool {
 	return slices.ContainsFunc(index.columns, func(key IndexColumn) bool { return g.exprReadsColumn(key.columnExpr, column) }) ||
 		slices.ContainsFunc(index.included, func(name Ident) bool { return g.identsEqual(name, column) }) ||
 		g.exprReadsColumn(index.where, column)
+}
+
+func (g *Generator) exclusionReadsColumn(exclusion Exclusion, column Ident) bool {
+	return g.exprReadsColumn(exclusion.where, column) || slices.ContainsFunc(exclusion.exclusions, func(pair ExclusionPair) bool {
+		return g.exprReadsColumn(pair.expression, column)
+	})
 }
 
 // exprReadsColumn reports whether an expression of a table names one of its columns

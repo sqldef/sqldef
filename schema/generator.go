@@ -455,7 +455,11 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
-			interDDLs = append(interDDLs, policyDDLs...)
+			if g.readsAnyView(desired.policy.using, g.desiredViews) || g.readsAnyView(desired.policy.withCheck, g.desiredViews) {
+				viewDDLs = append(viewDDLs, policyDDLs...)
+			} else {
+				interDDLs = append(interDDLs, policyDDLs...)
+			}
 		case *SetTableOwner:
 			ddls, err := g.generateDDLsForSetTableOwner(desired)
 			if err != nil {
@@ -2781,35 +2785,16 @@ func (g *Generator) appendColumnChange(ddls []statement, table QualifiedName, co
 	if g.mode != GeneratorModePostgres || !g.config.EnableDrop {
 		return append(ddls, statements...)
 	}
-	// The current views still name a table renamed in this run by its old name
-	tables := []QualifiedName{table}
-	if desired := g.findTableByName(g.desiredTables, table); desired != nil && !desired.renamedFrom.IsEmpty() {
-		tables = append(tables, g.normalizeOldObjectName(desired.renamedFrom, table))
-	}
-	viewDeps := map[string][]string{}
-	dropped := map[string]bool{}
-	for _, view := range g.currentViews {
-		key := g.viewKey(view)
-		viewDeps[key] = extractViewDependencies(view.definition, g.defaultSchema, g.mode, g.legacyIgnoreQuotes, g.config.MysqlLowerCaseTableNames)
-		dropped[key] = slices.ContainsFunc(tables, func(t QualifiedName) bool {
-			return slices.Contains(viewDeps[key], normalizeNameKey(t, g.defaultSchema, g.mode, g.legacyIgnoreQuotes, g.config.MysqlLowerCaseTableNames)) && g.viewReadsColumn(view, t, column)
-		})
-	}
-	for changed := true; changed; {
-		changed = false
-		for key, deps := range util.CanonicalMapIter(viewDeps) {
-			if !dropped[key] && slices.ContainsFunc(deps, func(dep string) bool { return dropped[dep] }) {
-				dropped[key] = true
-				changed = true
-			}
-		}
-	}
-	dependents := slices.DeleteFunc(slices.Clone(g.currentViews), func(view *View) bool { return !dropped[g.viewKey(view)] })
+	dependents := g.viewsReadingColumn(table, column)
 	if len(dependents) == 0 {
 		return append(ddls, statements...)
 	}
 	// Sorted in reverse, so that dropping it backward keeps the order of independent views
 	slices.Reverse(dependents)
+	viewDeps := map[string][]string{}
+	for _, view := range dependents {
+		viewDeps[g.viewKey(view)] = g.viewDependencies(view)
+	}
 	sorted := topologicalSort(dependents, viewDeps, g.viewKey)
 	if len(sorted) != len(dependents) {
 		// Views whose names compare equal in legacy mode collapse in the sort; drop them in the
@@ -2827,6 +2812,38 @@ func (g *Generator) appendColumnChange(ddls []statement, table QualifiedName, co
 			"view", view.name.RawString(), "column", column.Name)
 	}
 	return append(ddls, statements...)
+}
+
+// viewsReadingColumn returns the current views that read a column of a table, and those that read them
+func (g *Generator) viewsReadingColumn(table QualifiedName, column Ident) []*View {
+	// The current views still name a table renamed in this run by its old name
+	tables := []QualifiedName{table}
+	if desired := g.findTableByName(g.desiredTables, table); desired != nil && !desired.renamedFrom.IsEmpty() {
+		tables = append(tables, g.normalizeOldObjectName(desired.renamedFrom, table))
+	}
+	viewDeps := map[string][]string{}
+	dropped := map[string]bool{}
+	for _, view := range g.currentViews {
+		key := g.viewKey(view)
+		viewDeps[key] = g.viewDependencies(view)
+		dropped[key] = slices.ContainsFunc(tables, func(t QualifiedName) bool {
+			return slices.Contains(viewDeps[key], normalizeNameKey(t, g.defaultSchema, g.mode, g.legacyIgnoreQuotes, g.config.MysqlLowerCaseTableNames)) && g.viewReadsColumn(view, t, column)
+		})
+	}
+	for changed := true; changed; {
+		changed = false
+		for key, deps := range util.CanonicalMapIter(viewDeps) {
+			if !dropped[key] && slices.ContainsFunc(deps, func(dep string) bool { return dropped[dep] }) {
+				dropped[key] = true
+				changed = true
+			}
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(g.currentViews), func(view *View) bool { return !dropped[g.viewKey(view)] })
+}
+
+func (g *Generator) viewDependencies(view *View) []string {
+	return extractViewDependencies(view.definition, g.defaultSchema, g.mode, g.legacyIgnoreQuotes, g.config.MysqlLowerCaseTableNames)
 }
 
 func (g *Generator) viewKey(view *View) string {

@@ -2969,6 +2969,28 @@ func TestPsqldefOwnerWithTargetSchema(t *testing.T) {
 	})
 }
 
+func TestPsqldefLeavesGeneratedColumnItCannotRead(t *testing.T) {
+	resetTestDatabase()
+	t.Setenv("PSQLDEF_PARSER", "generic")
+	mustPgExec(testDatabaseName, `
+		CREATE TABLE users (
+			name text,
+			tags jsonb,
+			vip boolean GENERATED ALWAYS AS (tags @> '{"vip": true}') STORED,
+			upper_name text GENERATED ALWAYS AS (upper(name)) STORED
+		);
+	`)
+	schema := `
+		CREATE TABLE users (
+			name text,
+			tags jsonb,
+			vip boolean GENERATED ALWAYS AS (tags IS NOT NULL) STORED,
+			upper_name text GENERATED ALWAYS AS (upper(name)) STORED
+		);
+	`
+	assertApplyOutput(t, schema, nothingModified)
+}
+
 func TestPsqldefSkipViewWithOwners(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, `

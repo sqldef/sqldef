@@ -798,3 +798,92 @@ RecreateGeneratedColumnReadByCheckOfQuotedColumnInLegacyMode:
     ALTER TABLE "public"."Items" DROP COLUMN "Total";
     ALTER TABLE "public"."Items" ADD COLUMN "Total" integer GENERATED ALWAYS AS ("Price" * 2) STORED;
     ALTER TABLE "public"."Items" ADD CONSTRAINT "TotalCheck" CHECK ("Total" > 0);
+
+GeneratedColumnsWithLiterals:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE events (
+      ts timestamp,
+      n numeric,
+      i integer,
+      f double precision,
+      tags integer[],
+      name text,
+      next_day timestamp GENERATED ALWAYS AS (ts + '1 day') STORED,
+      later timestamp GENERATED ALWAYS AS (date_trunc('hour', ts + '90 minutes')) STORED,
+      recent boolean GENERATED ALWAYS AS (ts > '2020-1-5') STORED,
+      age interval GENERATED ALWAYS AS (age(ts, '2020-01-01 10:00')) STORED,
+      one boolean GENERATED ALWAYS AS (i = '1' AND (n > 1.5e3) = 't' AND f > '1.0') STORED,
+      twice numeric GENERATED ALWAYS AS (n * '2') STORED,
+      tagged boolean GENERATED ALWAYS AS (i = 1 AND tags && ARRAY[1, 2] AND i < 5) STORED,
+      upper_name text GENERATED ALWAYS AS (CASE WHEN name = '' THEN NULL ELSE upper(name) END) STORED
+    );
+
+SetGeneratedExpressionWithChangedConstraints:
+  min_version: "17"
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE refs (id integer PRIMARY KEY);
+    CREATE TABLE items (
+      price integer,
+      total integer GENERATED ALWAYS AS (price) STORED UNIQUE,
+      rank integer GENERATED ALWAYS AS (price) STORED,
+      CONSTRAINT items_rank_key UNIQUE (rank),
+      CONSTRAINT items_rank_price_key UNIQUE (rank, price),
+      CONSTRAINT items_rank_fkey FOREIGN KEY (rank) REFERENCES refs (id)
+    );
+  desired: |
+    CREATE TABLE refs (id integer PRIMARY KEY);
+    CREATE TABLE items (
+      price integer,
+      total integer GENERATED ALWAYS AS (price + 1) STORED UNIQUE,
+      rank integer GENERATED ALWAYS AS (price / 10) STORED,
+      CONSTRAINT items_rank_price_key UNIQUE (price, rank)
+    );
+  up: |
+    ALTER TABLE public.items DROP CONSTRAINT items_rank_key;
+    ALTER TABLE public.items DROP CONSTRAINT items_rank_price_key;
+    ALTER TABLE public.items DROP CONSTRAINT items_rank_fkey;
+    ALTER TABLE public.items ALTER COLUMN total SET EXPRESSION AS (price + 1);
+    ALTER TABLE public.items ALTER COLUMN rank SET EXPRESSION AS (price / 10);
+    ALTER TABLE public.items ADD CONSTRAINT items_rank_price_key UNIQUE (price, rank);
+  down: |
+    ALTER TABLE public.items DROP CONSTRAINT items_rank_price_key;
+    ALTER TABLE public.items ALTER COLUMN total SET EXPRESSION AS (price);
+    ALTER TABLE public.items ALTER COLUMN rank SET EXPRESSION AS (price);
+    ALTER TABLE public.items ADD CONSTRAINT items_rank_key UNIQUE (rank);
+    ALTER TABLE public.items ADD CONSTRAINT items_rank_price_key UNIQUE (rank, price);
+    ALTER TABLE public.items ADD CONSTRAINT items_rank_fkey FOREIGN KEY (rank) REFERENCES public.refs (id);
+
+RecreateGeneratedColumnReadByPolicyThroughView:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (
+      price integer,
+      total integer GENERATED ALWAYS AS (price * 2) STORED
+    );
+    CREATE TABLE refs (total integer);
+    CREATE VIEW totals AS SELECT total FROM items;
+    CREATE POLICY refs_policy ON refs USING (total IN (SELECT total FROM totals));
+  desired: |
+    CREATE TABLE items (
+      price integer,
+      total bigint GENERATED ALWAYS AS (price * 3) STORED
+    );
+    CREATE TABLE refs (total integer);
+    CREATE VIEW totals AS SELECT total FROM items;
+    CREATE POLICY refs_policy ON refs USING (total IN (SELECT total FROM totals));
+  up: |
+    DROP POLICY refs_policy ON public.refs;
+    DROP VIEW public.totals;
+    ALTER TABLE public.items DROP COLUMN total;
+    ALTER TABLE public.items ADD COLUMN total bigint GENERATED ALWAYS AS (price * 3) STORED;
+    CREATE VIEW totals AS SELECT total FROM items;
+    CREATE POLICY refs_policy ON refs USING (total IN (SELECT total FROM totals));
+  down: |
+    DROP POLICY refs_policy ON public.refs;
+    DROP VIEW public.totals;
+    ALTER TABLE public.items DROP COLUMN total;
+    ALTER TABLE public.items ADD COLUMN total integer GENERATED ALWAYS AS (price * 2) STORED;
+    CREATE VIEW totals AS SELECT total FROM items;
+    CREATE POLICY refs_policy ON refs USING (total IN (SELECT total FROM totals));

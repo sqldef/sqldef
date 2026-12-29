@@ -821,6 +821,9 @@ func (tkn *Tokenizer) Scan() (int, string) {
 		case '&':
 			if tkn.lastChar == '&' {
 				tkn.next()
+				if tkn.mode == ParserModePostgres {
+					return OVERLAP_OP, ""
+				}
 				return AND, ""
 			}
 			return int(ch), ""

@@ -2520,6 +2520,7 @@ const (
 	JSONExtractOp        = "->"
 	JSONUnquoteExtractOp = "->>"
 	PosixRegexStr        = "~"
+	OverlapStr           = "&&"
 	PosixRegexCiStr      = "~*"
 	PosixNotRegexStr     = "!~"
 	PosixNotRegexCiStr   = "!~*"

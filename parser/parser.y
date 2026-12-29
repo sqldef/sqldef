@@ -371,7 +371,7 @@ func canonicalStorageParamInteger(s string) string {
 %left UPDATE REPLACE
 /* ---------------- End of Optional Expression Resolution ---------------------- */
 %left <str> '=' '<' '>' LE GE NE NULL_SAFE_EQUAL IS LIKE REGEXP IN
-%left <str> POSIX_REGEX POSIX_REGEX_CI POSIX_NOT_REGEX POSIX_NOT_REGEX_CI
+%left <str> POSIX_REGEX POSIX_REGEX_CI POSIX_NOT_REGEX POSIX_NOT_REGEX_CI OVERLAP_OP
 %left <str> PATTERN_LIKE PATTERN_ILIKE PATTERN_NOT_LIKE PATTERN_NOT_ILIKE
 %left <str> '|'
 %left <str> '&'
@@ -4187,9 +4187,8 @@ exclude_element:
       Operator: "=",
     }
   }
-| expression WITH AND
+| expression WITH OVERLAP_OP
   {
-    // AND token represents && in the lexer
     $$ = ExclusionPair{
       Expression: $1,
       Operator: "&&",
@@ -7633,6 +7632,10 @@ compare:
 | POSIX_NOT_REGEX_CI
   {
     $$ = PosixNotRegexCiStr
+  }
+| OVERLAP_OP
+  {
+    $$ = OverlapStr
   }
 | PATTERN_LIKE
   {

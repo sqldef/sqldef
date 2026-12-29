@@ -102,6 +102,10 @@ type GeneratorConfig struct {
 	// Without it, a generated column is dropped and added again to change its expression.
 	// False in offline mode and when the server version cannot be determined.
 	PostgresSetExpression bool
+
+	// PostgreSQL-specific: the generated columns, as schema.table.column, whose expression psqldef
+	// can't read. They are exported as regular columns and left as they are.
+	PostgresUnreadableGeneratedColumns map[string]bool
 }
 
 type ManageObjectRule struct {

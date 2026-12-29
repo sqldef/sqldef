@@ -173,25 +173,40 @@ func (p PostgresParser) parsePgquery(sql string) ([]database.DDLStatement, error
 // parseEachStatement parses statements where neither parser takes all of them, such as one with a
 // VIRTUAL generated column, which pgquery does not know, next to one that only pgquery does
 func (p PostgresParser) parseEachStatement(sql string) ([]database.DDLStatement, bool) {
+	scanned, err := go_pgquery.Scan(sql)
+	if err != nil {
+		return nil, false
+	}
 	var statements []database.DDLStatement
-	chunks := strings.Split(sql, ";")
-	start := 0
-	// A semicolon may be inside a statement, so a chunk that does not parse goes on to the next one
-	for end := 1; end <= len(chunks); end++ {
-		chunk := strings.Join(chunks[start:end], ";")
-		parsed, err := p.parser.Parse(chunk)
+	parse := func(statement string) bool {
+		parsed, err := p.parser.Parse(statement)
 		if err != nil {
-			if _, pgqueryErr := go_pgquery.Parse(chunk); pgqueryErr != nil {
-				continue
+			if _, err := go_pgquery.Parse(statement); err != nil {
+				return false
 			}
-			if parsed, err = p.parsePgquery(chunk); err != nil {
-				return nil, false
+			if parsed, err = p.parsePgquery(statement); err != nil {
+				return false
 			}
 		}
 		statements = append(statements, parsed...)
-		start = end
+		return true
 	}
-	return statements, start == len(chunks)
+	start, atomic := 0, false
+	for _, token := range scanned.Tokens {
+		if token.Token == pgquery.Token_ATOMIC {
+			atomic = true
+		}
+		if token.Token != pgquery.Token_ASCII_59 {
+			continue
+		}
+		if parse(sql[start:token.Start]) {
+			start, atomic = int(token.End), false
+		} else if !atomic {
+			// Only the body of a function with BEGIN ATOMIC has semicolons of its own
+			return nil, false
+		}
+	}
+	return statements, parse(sql[start:])
 }
 
 // precedence returns how tightly the operator of an expression binds in PostgreSQL
@@ -200,7 +215,8 @@ func precedence(expr parser.Expr) int {
 		switch op {
 		case "<", ">", "=", "<=", ">=", "<>", "!=":
 			return 5
-		case "~~", "!~~", "~~*", "!~~*", "in", "not in":
+		// ~~, which LIKE is parsed as, is written as the operator, which binds like any other one
+		case "in", "not in":
 			return 6
 		case "+", "-":
 			return 8

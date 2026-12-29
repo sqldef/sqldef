@@ -39,6 +39,8 @@ type PostgresDatabase struct {
 	hasConperiod     *bool           // cached: whether pg_constraint has conperiod column (PG18+)
 	hasIndnkeyatts   *bool           // cached: whether pg_index has indnkeyatts column (PG11+)
 	defaultOpclasses map[string]bool // cached: see defaultOperatorClasses()
+	// unreadableGeneratedColumns is what the last export set, shared with the generator config
+	unreadableGeneratedColumns map[string]bool
 }
 
 func NewDatabase(config database.Config) (database.Database, error) {
@@ -49,8 +51,9 @@ func NewDatabase(config database.Config) (database.Database, error) {
 	}
 
 	return &PostgresDatabase{
-		db:     db,
-		config: config,
+		db:                         db,
+		config:                     config,
+		unreadableGeneratedColumns: map[string]bool{},
 	}, nil
 }
 
@@ -59,6 +62,7 @@ func (d *PostgresDatabase) SetGeneratorConfig(config database.GeneratorConfig) {
 		d.defaultOpclasses = map[string]bool{}
 	}
 	config.PostgresDefaultOperatorClasses = d.defaultOpclasses
+	config.PostgresUnreadableGeneratedColumns = d.unreadableGeneratedColumns
 	config.PostgresDatePartIsExtractAlias = false
 	config.PostgresSetExpression = false
 	var serverVersionNum int
@@ -253,6 +257,7 @@ func (d *PostgresDatabase) ExportDDLs() (string, error) {
 	if err != nil {
 		return "", err
 	}
+	d.omitUnreadableExpressions(tableNames, cache)
 	tableDDLs, err := database.ConcurrentMapFuncWithError(
 		tableNames,
 		d.config.DumpConcurrency,
@@ -1279,11 +1284,52 @@ func (d *PostgresDatabase) exportTableDDL(table string, cache *TableDDLComponent
 	return d.buildExportTableDDL(components), nil
 }
 
-// canParseGeneratedColumn reports whether an exported generated column can be read back. One that
-// can't would keep psqldef from handling the rest of the schema.
-func canParseGeneratedColumn(expr, generatedType string) bool {
+// omitUnreadableExpressions leaves the generation expressions out of the export that can't be read
+// back, on their own or next to the rest of the table, which would keep psqldef from handling the
+// rest of the schema
+func (d *PostgresDatabase) omitUnreadableExpressions(tableNames []string, cache *TableDDLComponentsCache) {
+	clear(d.unreadableGeneratedColumns)
+	for _, table := range tableNames {
+		columns := cache.columns[table]
+		if !slices.ContainsFunc(columns, func(col column) bool { return col.GeneratedExpr != "" }) {
+			continue
+		}
+		readable := func(columns []column) bool {
+			ddl, _, _ := strings.Cut(d.buildExportTableDDL(TableDDLComponents{
+				TableName:        table,
+				DefaultSchema:    d.GetDefaultSchema(),
+				Columns:          columns,
+				CheckConstraints: cache.checkConstraints[table],
+			}), "\n);")
+			return canParse(ddl + "\n)")
+		}
+		if readable(columns) {
+			continue
+		}
+		exported := slices.Clone(columns)
+		for i := range exported {
+			exported[i].GeneratedExpr = ""
+		}
+		for i, col := range columns {
+			if col.GeneratedExpr == "" {
+				continue
+			}
+			exported[i].GeneratedExpr = col.GeneratedExpr
+			if readable(exported) {
+				continue
+			}
+			exported[i].GeneratedExpr = ""
+			d.unreadableGeneratedColumns[table+"."+col.Name] = true
+			slog.Warn("psqldef can't read the expression of a generated column, so it leaves the column as it is",
+				"table", table, "column", col.Name, "expression", col.GeneratedExpr)
+		}
+		cache.columns[table] = exported
+	}
+}
+
+// canParse reports whether a statement can be read in the current parser mode
+func canParse(ddl string) bool {
 	p := NewParser()
-	ddl := fmt.Sprintf("CREATE TABLE t (c integer GENERATED ALWAYS AS (%s) %s)", expr, generatedType)
 	if p.mode != PsqldefParserModePgquery {
 		if _, err := p.parser.Parse(ddl); err == nil {
 			return true
@@ -1910,11 +1956,6 @@ func (d *PostgresDatabase) getColumnsForTables(tableNames []string) (map[string]
 		if generatedExpr != nil {
 			col.GeneratedExpr = *generatedExpr
 			col.GeneratedType = *generatedType
-			if !canParseGeneratedColumn(col.GeneratedExpr, col.GeneratedType) {
-				slog.Warn("psqldef can't read the expression of a generated column, so it handles the column as a regular one",
-					"table", tableName, "column", colName, "expression", col.GeneratedExpr)
-				col.GeneratedExpr = ""
-			}
 		}
 		if idGen != nil {
 			col.IdentityGeneration = *idGen

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/sqldef/sqldef/v3/parser"
 	"github.com/sqldef/sqldef/v3/schema/pgcatalog"
@@ -570,8 +571,8 @@ func (tc *typeContext) withoutLiteralCasts(args []parser.Expr, types []exprType,
 		}
 		literal, isCast := arg, false
 		if cast, ok := unwrapParenExpr(arg).(*parser.CastExpr); ok {
-			// A comparison folds the constants of these types itself
-			if parser.IsFoldableValueCastTypeName(strings.ToLower(cast.Type.Type)) {
+			// The comparison folds the constants of these types itself
+			if isFoldableType(cast.Type.Type) {
 				continue
 			}
 			literal, isCast = cast.Expr, true
@@ -588,9 +589,21 @@ func (tc *typeContext) withoutLiteralCasts(args []parser.Expr, types []exprType,
 			}
 			types[i] = exprType{name: pgcatalog.Unknown}
 		}
+		if t := tc.resolver.Type(params[i]); t != nil && isFoldableType(t.CastName()) {
+			if number, err := strconv.ParseFloat(val.Val, 64); err == nil && (params[i] == "float4" || params[i] == "float8") {
+				val = parser.NewStrVal(strconv.FormatFloat(number, 'f', -1, 64))
+			}
+			args[i] = &parser.CastExpr{Expr: val, Type: &parser.ConvertType{Type: t.CastName()}}
+			types[i] = exprType{name: params[i]}
+			continue
+		}
 		args[i] = canonicalLiteral(val, params[i])
 	}
 	return args, types
+}
+
+func isFoldableType(name string) bool {
+	return parser.IsFoldableValueCastTypeName(strings.ToLower(name))
 }
 
 // canonicalLiteral returns a string constant in one of the forms that PostgreSQL rewrites to the same
@@ -609,6 +622,8 @@ func canonicalLiteral(val *parser.SQLVal, typ string) *parser.SQLVal {
 			panic(err)
 		}
 		canonical.Val = string(encoded)
+	case "date", "timestamp", "timestamptz":
+		canonical.Val = canonicalTimestamp(val.Val, typ)
 	case "jsonpath":
 		// PostgreSQL writes $.a [*] as $."a"[*]
 		canonical.Val = jsonPathToken.ReplaceAllStringFunc(val.Val, func(token string) string {
@@ -619,6 +634,24 @@ func canonicalLiteral(val *parser.SQLVal, typ string) *parser.SQLVal {
 		})
 	}
 	return &canonical
+}
+
+// canonicalTimestamp returns a date or a timestamp in ISO format as PostgreSQL writes it
+func canonicalTimestamp(val, typ string) string {
+	if typ == "timestamptz" {
+		val = strings.TrimSuffix(val, "+00")
+	}
+	for _, layout := range []string{"2006-1-2", "2006-1-2 15:4", "2006-1-2 15:4:5", "2006-1-2T15:4:5"} {
+		parsed, err := time.Parse(layout, strings.TrimSpace(val))
+		if err != nil {
+			continue
+		}
+		if typ == "date" {
+			return parsed.Format("2006-01-02")
+		}
+		return parsed.Format("2006-01-02 15:04:05.999999")
+	}
+	return val
 }
 
 // withPlainNumbers returns a JSON value with its numbers without exponents, as numeric writes them
@@ -633,17 +666,22 @@ func withPlainNumbers(value any) any {
 			v[i] = withPlainNumbers(element)
 		}
 	case json.Number:
-		mantissa, exponent, ok := strings.Cut(strings.ToLower(v.String()), "e")
-		exp, err := strconv.Atoi(exponent)
-		// numeric has no larger ones
-		if !ok || err != nil || exp > 131072 || exp < -16383 {
-			return v
-		}
-		number, _ := new(big.Rat).SetString(v.String())
-		_, fraction, _ := strings.Cut(mantissa, ".")
-		return json.Number(number.FloatString(max(0, len(fraction)-exp)))
+		return json.Number(plainNumber(v.String()))
 	}
 	return value
+}
+
+// plainNumber returns a number without its exponent, as numeric writes it
+func plainNumber(val string) string {
+	mantissa, exponent, ok := strings.Cut(strings.ToLower(val), "e")
+	exp, err := strconv.Atoi(exponent)
+	// numeric has no larger ones
+	if !ok || err != nil || exp > 131072 || exp < -16383 {
+		return val
+	}
+	number, _ := new(big.Rat).SetString(val)
+	_, fraction, _ := strings.Cut(mantissa, ".")
+	return number.FloatString(max(0, len(fraction)-exp))
 }
 
 // jsonPathToken matches a quoted member name that needs no quotes, a string or a run of spaces
@@ -1034,6 +1072,10 @@ func (tc *typeContext) asStored(expr parser.Expr) parser.Expr {
 	rewrite = func(expr parser.Expr) parser.Expr {
 		expr = mapChildExprs(expr, rewrite)
 		switch e := expr.(type) {
+		case *parser.SQLVal:
+			if e.Type == parser.FloatVal {
+				return parser.NewFloatVal(plainNumber(e.Val))
+			}
 		case *parser.ComparisonExpr:
 			if e.Escape == nil {
 				return expr
@@ -1086,6 +1128,10 @@ func variadicElements(arg parser.Expr) ([]parser.Expr, bool) {
 
 func (tc *typeContext) callAsStored(e *parser.FuncExpr) parser.Expr {
 	call := *e
+	// The pgquery parser reads SUBSTRING(x FROM y) as pg_catalog.substring(x, y)
+	if parser.IsPgCatalog(call.Qualifier) && !tc.userFunctions[tc.functionKey(call.Name)] {
+		call.Qualifier = Ident{}
+	}
 	// A function of the default schema goes without its schema, unless a built-in one has its name
 	if !call.Qualifier.IsEmpty() && tc.functionKey(call.Qualifier) == tc.g.defaultSchema && !pgcatalog.IsBuiltinFunction(tc.functionKey(call.Name)) {
 		call.Qualifier = Ident{}

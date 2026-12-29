@@ -584,9 +584,16 @@ func normalizeCheckExprWith(expr parser.Expr, mode GeneratorMode, forComparison 
 			}),
 			Else: recurUnwrapped(e.Else),
 		}
-		// PostgreSQL writes a CASE without ELSE with ELSE NULL::type
-		if mode == GeneratorModePostgres && forComparison && isNullConstant(normalized.Else) {
-			normalized.Else = nil
+		// PostgreSQL writes a CASE without ELSE with ELSE NULL::type, and THEN NULL with THEN NULL::type
+		if mode == GeneratorModePostgres && forComparison {
+			if isNullConstant(normalized.Else) {
+				normalized.Else = nil
+			}
+			for _, when := range normalized.Whens {
+				if isNullConstant(when.Val) {
+					when.Val = &parser.NullVal{}
+				}
+			}
 		}
 		return normalized
 	case *parser.SubstrExpr:
