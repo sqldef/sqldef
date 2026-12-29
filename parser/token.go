@@ -83,7 +83,8 @@ type Tokenizer struct {
 
 	// generationSources are the generation expressions of the columns not parsed yet, as written
 	generationSources []string
-	// generationStart is where the generation expression being read starts, if generationDepth is not 0
+	// generationStart is where the generation expression being read starts, if generationDepth is not 0,
+	// or -1 if its source is of no use
 	generationStart int
 	generationDepth int
 	// lastTokens are the tokens before the one being read
@@ -690,18 +691,34 @@ func (tkn *Tokenizer) Lex(lval *yySymType) int {
 
 // recordGenerationSource keeps the text of a generation expression, which the parser may misread
 func (tkn *Tokenizer) recordGenerationSource(typ int) {
+	defer func() { tkn.lastTokens = [3]int{tkn.lastTokens[1], tkn.lastTokens[2], typ} }()
+	if tkn.specialComment != nil {
+		tkn.forgetGenerationStart()
+	}
 	switch {
 	case tkn.generationDepth > 0 && typ == '(':
 		tkn.generationDepth++
 	case tkn.generationDepth > 0 && typ == ')':
 		tkn.generationDepth--
 		if tkn.generationDepth == 0 {
-			tkn.generationSources = append(tkn.generationSources, strings.TrimSpace(tkn.buf[tkn.generationStart:tkn.offset()-1]))
+			source := ""
+			if tkn.generationStart >= 0 {
+				source = strings.TrimSpace(tkn.buf[tkn.generationStart:tkn.offset()-1])
+			}
+			tkn.generationSources = append(tkn.generationSources, source)
 		}
 	case typ == '(' && tkn.lastTokens == [3]int{GENERATED, ALWAYS, AS}:
 		tkn.generationDepth, tkn.generationStart = 1, tkn.offset()
+		if tkn.specialComment != nil {
+			tkn.forgetGenerationStart()
+		}
 	}
-	tkn.lastTokens = [3]int{tkn.lastTokens[1], tkn.lastTokens[2], typ}
+}
+
+// forgetGenerationStart leaves the source of the generation expression being read empty, as PostgreSQL
+// would not read it as psqldef does
+func (tkn *Tokenizer) forgetGenerationStart() {
+	tkn.generationStart = -1
 }
 
 // ReplaceIdentifiers replaces the identifiers of an expression, but for the names of functions, and leaves
@@ -945,6 +962,7 @@ func (tkn *Tokenizer) scan() (int, string) {
 			if tkn.mode == ParserModePostgres && !slices.Contains([]int{0, ';', ',', '('}, tkn.previousToken) {
 				return tkn.scanCustomOp('#')
 			}
+			tkn.forgetGenerationStart()
 			return tkn.scanCommentType1("#")
 		case '-':
 			switch tkn.lastChar {

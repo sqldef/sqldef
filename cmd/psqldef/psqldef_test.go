@@ -3739,6 +3739,48 @@ CREATE TABLE items ( # the table
 `, nothingModified)
 }
 
+func TestPsqldefGenerationExpressionWithOtherComments(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TABLE items (id integer);")
+	schema := `CREATE TABLE items (
+  id integer,
+  a integer /*!50706 GENERATED ALWAYS AS (id * 2) STORED */,
+  b integer GENERATED ALWAYS AS (id /*! + 1 */) STORED,
+  c integer GENERATED ALWAYS AS ( # doubled
+    coalesce(id, # or
+      0)) STORED,
+  d integer GENERATED ALWAYS AS (id + 4) STORED
+);
+`
+	output := assertApplyOutputWithConfig(t, schema, database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true})
+	for _, expression := range []string{"(id * 2)", "(id + 1)", "(coalesce(id, 0))", "(id + 4)"} {
+		assert.Contains(t, output, expression)
+	}
+	assertApplyOutputWithEnableDrop(t, schema, nothingModified)
+}
+
+func TestPsqldefRecreateGeneratedColumnsReadByOneView(t *testing.T) {
+	resetTestDatabase()
+	schema := `CREATE TABLE a (price %[1]s, total %[1]s GENERATED ALWAYS AS (price) STORED);
+CREATE TABLE b (price %[1]s, total %[1]s GENERATED ALWAYS AS (price) STORED);
+CREATE VIEW totals AS SELECT a.total, b.total AS other FROM a, b;
+`
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "integer"))
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "bigint"), config)
+	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "bigint"), config))
+}
+
+func TestPsqldefLeavesGeneratedColumnInheritedFromOtherSchema(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, `CREATE SCHEMA other;
+CREATE TABLE other.items (price integer, total integer GENERATED ALWAYS AS (price + 1) STORED);
+CREATE TABLE items () INHERITS (other.items);
+`)
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true, TargetSchema: []string{"public"}}
+	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, "CREATE TABLE items (price integer, total bigint GENERATED ALWAYS AS (price + 2) STORED);\n", config))
+}
+
 func TestPsqldefLeavesInheritedGeneratedColumn(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, `

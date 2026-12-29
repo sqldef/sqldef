@@ -510,7 +510,9 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table, createsIn
 						continue
 					}
 					// PostgreSQL changes the column of both tables at once, while the schema has two of them
-					if slices.ContainsFunc(limits.Relatives, func(relative QualifiedName) bool { return g.findTableByName(g.currentTables, relative) != nil }) {
+					if slices.ContainsFunc(limits.Relatives, func(relative QualifiedName) bool {
+					return change == generatedColumnRecreate || g.findTableByName(g.currentTables, relative) != nil
+				}) {
 						slog.Warn("psqldef leaves a generated column as it is, as another table inherits it or has it inherited",
 							"table", current.name.RawString(), "column", currentColumn.name.Name)
 						left = append(left, currentColumn)
@@ -998,6 +1000,11 @@ func (g *Generator) releaseForeignKeysTo(table *Table, column Ident, keep func(*
 }
 
 func (g *Generator) managesRelation(name QualifiedName) bool {
+	for _, recreated := range g.recreatedViews {
+		if g.qualifiedNamesEqual(recreated.view.name, name) {
+			return true
+		}
+	}
 	return g.findTableByName(g.currentTables, name) != nil || g.findPartitionOfByName(g.currentPartitionOfs, name) != nil || g.findViewByName(g.currentViews, name) != nil
 }
 
