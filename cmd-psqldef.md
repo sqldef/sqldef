@@ -206,7 +206,7 @@ Some can also be used in the input schema.sql file.
 - Views: CREATE VIEW, CREATE OR REPLACE VIEW, DROP VIEW, CREATE MATERIALIZED VIEW, DROP MATERIALIZED VIEW
 - Schemas: CREATE SCHEMA, COMMENT ON SCHEMA. A comment that the schema file does not mention is left alone; write `COMMENT ON SCHEMA name IS NULL` to remove it. `--export` leaves out the comment `standard public schema`, which every new database has
 - Extensions: CREATE EXTENSION, CREATE EXTENSION IF NOT EXISTS, DROP EXTENSION
-- Types: CREATE TYPE, ENUM, ALTER TYPE ADD VALUE
+- Types: CREATE TYPE, ENUM, ALTER TYPE ADD VALUE, removing and reordering enum values
 - Privileges: GRANT, REVOKE (with managed_roles configuration)
 
 ## Example
@@ -525,6 +525,25 @@ CREATE TYPE level AS ENUM (
   'critical' /* @renamed from=high */
 );
 ```
+
+### Removing and Reordering Enum Values
+
+PostgreSQL can add an enum value at any position, but it can neither remove nor move one. With `--enable-drop`, psqldef creates the type again and moves the columns to it:
+
+```sql
+ALTER TYPE public.status RENAME TO status_sqldef_old;
+CREATE TYPE status AS ENUM ('active', 'inactive');
+ALTER TABLE public.users ALTER COLUMN status TYPE status USING status::text::status;
+DROP TYPE public.status_sqldef_old;
+```
+
+- Every table with a column of the type is rewritten under an `ACCESS EXCLUSIVE` lock.
+- The migration fails and is rolled back when a row still has a removed value. Update such rows first.
+- Defaults, views, triggers, policies, functions, foreign keys, CHECK and EXCLUDE constraints, and partial or expression indexes that depend on the type are dropped and created again from the schema file.
+- The owner and the privileges of the type, and the privileges of a function that takes or returns it, are not restored.
+- The migration fails and is rolled back when something else depends on the type, such as a domain, a generated column or a partition key.
+
+Without `--enable-drop`, these statements are only shown as `-- Skipped:`. Values that the schema file adds are still added.
 
 ### Enum Type Renaming
 

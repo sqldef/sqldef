@@ -2758,27 +2758,37 @@ func (g *Generator) appendColumnTypeChange(ddls []statement, table QualifiedName
 	if desired := g.findTableByName(g.desiredTables, table); desired != nil && !desired.renamedFrom.IsEmpty() {
 		tables = append(tables, g.normalizeOldObjectName(desired.renamedFrom, table))
 	}
+	ddls = g.dropViewsReading(ddls, func(view *View, deps []string) bool {
+		return slices.ContainsFunc(tables, func(t QualifiedName) bool {
+			return slices.Contains(deps, normalizeNameKey(t, g.defaultSchema, g.mode, g.legacyIgnoreQuotes, g.config.MysqlLowerCaseTableNames)) && g.viewReadsColumn(view, t, column)
+		})
+	}, "column", column.Name)
+	return append(ddls, statements...)
+}
+
+// dropViewsReading appends the drops of the views that reads holds for, given their dependencies,
+// and of the views that depend on those. They are created again from the desired schema. changed
+// is what is changed, for the log.
+func (g *Generator) dropViewsReading(ddls []statement, reads func(view *View, deps []string) bool, changed ...any) []statement {
 	viewDeps := map[string][]string{}
 	dropped := map[string]bool{}
 	for _, view := range g.currentViews {
 		key := g.viewKey(view)
 		viewDeps[key] = extractViewDependencies(view.definition, g.defaultSchema, g.mode, g.legacyIgnoreQuotes, g.config.MysqlLowerCaseTableNames)
-		dropped[key] = slices.ContainsFunc(tables, func(t QualifiedName) bool {
-			return slices.Contains(viewDeps[key], normalizeNameKey(t, g.defaultSchema, g.mode, g.legacyIgnoreQuotes, g.config.MysqlLowerCaseTableNames)) && g.viewReadsColumn(view, t, column)
-		})
+		dropped[key] = reads(view, viewDeps[key])
 	}
-	for changed := true; changed; {
-		changed = false
+	for grown := true; grown; {
+		grown = false
 		for key, deps := range util.CanonicalMapIter(viewDeps) {
 			if !dropped[key] && slices.ContainsFunc(deps, func(dep string) bool { return dropped[dep] }) {
 				dropped[key] = true
-				changed = true
+				grown = true
 			}
 		}
 	}
 	dependents := slices.DeleteFunc(slices.Clone(g.currentViews), func(view *View) bool { return !dropped[g.viewKey(view)] })
 	if len(dependents) == 0 {
-		return append(ddls, statements...)
+		return ddls
 	}
 	// Sorted in reverse, so that dropping it backward keeps the order of independent views
 	slices.Reverse(dependents)
@@ -2796,9 +2806,9 @@ func (g *Generator) appendColumnTypeChange(ddls []statement, table QualifiedName
 		g.currentViews = slices.DeleteFunc(g.currentViews, func(v *View) bool { return v == view })
 		g.recreatedViews[g.viewKey(view)] = recreatedView{view: view}
 		slog.Warn("A view is dropped and created again to change the type of a column it reads. Privileges of roles that sqldef does not manage are not restored.",
-			"view", view.name.RawString(), "column", column.Name)
+			append([]any{"view", view.name.RawString()}, changed...)...)
 	}
-	return append(ddls, statements...)
+	return ddls
 }
 
 func (g *Generator) viewKey(view *View) string {
@@ -3552,21 +3562,7 @@ func (g *Generator) generateDDLsForCreateType(desired *Type) ([]statement, error
 	}
 
 	if currentType != nil {
-		// Handle RENAME VALUE for values with @renamed annotation in desired
-		for _, enumValue := range desired.enumValues {
-			if !enumValue.renamedFrom.IsEmpty() {
-				if containsEnumValue(currentType.enumValues, enumValue.renamedFrom.Name) {
-					ddls = append(ddls, renameEnumValueStatement{d: g.dialect, typeName: currentType.name, from: enumValue.renamedFrom.Name, to: enumValue.value})
-				}
-			}
-		}
-
-		// Handle ADD VALUE for new values (not renamed)
-		for _, enumValue := range desired.enumValues {
-			if enumValue.renamedFrom.IsEmpty() && !containsEnumValue(currentType.enumValues, enumValue.value) {
-				ddls = append(ddls, addEnumValueStatement{d: g.dialect, typeName: currentType.name, value: enumValue.value})
-			}
-		}
+		ddls = append(ddls, g.generateDDLsForEnumValues(currentType, desired)...)
 	} else {
 		// Type not found, add type.
 		ddls = append(ddls, inputStatement{statement: desired.statement})
@@ -3577,16 +3573,6 @@ func (g *Generator) generateDDLsForCreateType(desired *Type) ([]statement, error
 	}
 
 	return ddls, nil
-}
-
-// containsEnumValue checks if the given value exists in the enum values.
-func containsEnumValue(enumValues []EnumValue, value string) bool {
-	for _, ev := range enumValues {
-		if ev.value == value {
-			return true
-		}
-	}
-	return false
 }
 
 func (g *Generator) generateDDLsForCreateDomain(desired *Domain) ([]statement, error) {
