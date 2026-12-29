@@ -2063,16 +2063,21 @@ func (g *Generator) generateDDLsForCreateIndex(tableName QualifiedName, desiredI
 	var indexDDL statement
 	switch input := input.(type) {
 	case *CreateIndex:
+		concurrently := g.config.CreateIndexConcurrently
+		explicit := desiredIndex.concurrently
+		if g.recreatesIndexForEnum(tableName) {
+			concurrently, desiredIndex.concurrently = false, false
+		}
 		// For CREATE INDEX, handle statement regeneration based on mode
-		if g.mode == GeneratorModePostgres && !g.legacyIgnoreQuotes {
+		if g.mode == GeneratorModePostgres && (!g.legacyIgnoreQuotes || desiredIndex.concurrently != explicit) {
 			// Quote-aware mode: always regenerate to ensure proper schema qualification and quoting
-			if g.config.CreateIndexConcurrently {
+			if concurrently {
 				desiredIndex.concurrently = true
 			}
 			indexDDL = createIndexStatement{d: g.dialect, table: tableName, index: desiredIndex}
 		} else {
 			createIndex := input.statement
-			if g.mode == GeneratorModePostgres && g.config.CreateIndexConcurrently && !desiredIndex.concurrently {
+			if g.mode == GeneratorModePostgres && concurrently && !desiredIndex.concurrently {
 				// Legacy mode with CONCURRENTLY config: insert CONCURRENTLY into original statement
 				// This preserves the original formatting while adding the keyword
 				createIndex = insertConcurrentlyIntoCreateIndex(createIndex)
