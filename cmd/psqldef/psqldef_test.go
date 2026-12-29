@@ -3449,7 +3449,7 @@ INSERT INTO items VALUES (1);
 
 func TestPsqldefCheckWithHashAndAdditiveOperators(t *testing.T) {
 	resetTestDatabase()
-	schema := "CREATE TABLE items (x integer, y integer, CONSTRAINT items_check CHECK (x + y # x - 1 > 0));\n"
+	schema := "CREATE TABLE items (x integer, y integer, CONSTRAINT items_check CHECK (x + y # x - 1 > 0 AND x & 1 # y | 2 << 1 + 1 > 0));\n"
 	assertApplyOutputWithConfig(t, schema, database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true})
 	assertApplyOutputWithEnableDrop(t, schema, nothingModified)
 }
@@ -3695,6 +3695,27 @@ COMMENT ON POLICY myPolicy ON items IS 'mine';
 			assert.Contains(t, output, statement)
 		}
 	}
+}
+
+func TestPsqldefSetExpressionThatReferencesPartitionedTable(t *testing.T) {
+	resetTestDatabase()
+	schema := `CREATE TABLE items (id integer PRIMARY KEY) PARTITION BY LIST (id);
+CREATE TABLE items_1 PARTITION OF items FOR VALUES IN (1);
+CREATE TABLE refs (price integer, id integer GENERATED ALWAYS AS (price%s) STORED, CONSTRAINT refs_items FOREIGN KEY (id) REFERENCES items (id));
+`
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, ""))
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	assertApplyOutputWithConfig(t, fmt.Sprintf(schema, " + 1"), config)
+	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, " + 1"), config))
+}
+
+func TestPsqldefAddColumnWithReferencesToOtherSchema(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE SCHEMA other;\nCREATE TABLE other.items (id integer PRIMARY KEY);\nCREATE TABLE refs (x integer);\n")
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true, TargetSchema: []string{"public"}}
+	schema := "CREATE TABLE refs (x integer, z integer REFERENCES other.items);\n"
+	assert.Contains(t, assertApplyOutputWithConfig(t, schema, config), `REFERENCES "other"."items"`)
+	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, schema, config))
 }
 
 func TestPsqldefLeavesInheritedGeneratedColumn(t *testing.T) {

@@ -248,7 +248,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	if mode == GeneratorModePostgres {
 		folder := &Generator{dialect: newDialect(mode, config, defaultSchema), config: config}
 		desiredDDLs, currentDDLs = folder.foldPrimaryKeys(desiredDDLs), folder.foldPrimaryKeys(currentDDLs)
-		folder.leaveUnknownReferences(desiredDDLs)
+		folder.leaveUnknownReferences(desiredDDLs, currentDDLs)
 		folder.alignPartitions(desiredDDLs, currentDDLs)
 		folder.foldPostgresCreateTableIndexes(desiredDDLs)
 		folder.foldPostgresCreateTableIndexes(currentDDLs)
@@ -6194,24 +6194,30 @@ func (g *Generator) keepMatchFull(desiredDDLs []DDL, currentTables []*Table, for
 	}
 }
 
-// leaveUnknownReferences takes REFERENCES without columns to a table that the schema does not have out
-// of the foreign keys to compare, as psqldef drops the foreign keys to it
-func (g *Generator) leaveUnknownReferences(desiredDDLs []DDL) {
+// leaveUnknownReferences takes REFERENCES without columns to a table that is skipped or that the schema
+// lacks out of the foreign keys to compare, as psqldef does not see the foreign keys to the one and drops
+// those to the other
+func (g *Generator) leaveUnknownReferences(desiredDDLs, currentDDLs []DDL) {
+	hasTable := func(ddls []DDL, name QualifiedName) bool {
+		return slices.ContainsFunc(ddls, func(ddl DDL) bool {
+			switch ddl := ddl.(type) {
+			case *CreateTable:
+				return g.qualifiedNamesEqual(ddl.table.name, name)
+			case *CreatePartitionOf:
+				return g.qualifiedNamesEqual(ddl.tableName, name)
+			}
+			return false
+		})
+	}
 	for _, ddl := range desiredDDLs {
 		create, ok := ddl.(*CreateTable)
 		if !ok {
 			continue
 		}
 		create.table.foreignKeys = slices.DeleteFunc(create.table.foreignKeys, func(foreignKey ForeignKey) bool {
-			if !foreignKey.inline || len(foreignKey.referenceColumns) > 0 || slices.ContainsFunc(desiredDDLs, func(ddl DDL) bool {
-				switch ddl := ddl.(type) {
-				case *CreateTable:
-					return g.qualifiedNamesEqual(ddl.table.name, foreignKey.referenceTableName)
-				case *CreatePartitionOf:
-					return g.qualifiedNamesEqual(ddl.tableName, foreignKey.referenceTableName)
-				}
-				return false
-			}) {
+			name := foreignKey.referenceTableName
+			if !foreignKey.inline || len(foreignKey.referenceColumns) > 0 ||
+				!skipTables([]string{name.RawString()}, g.config) && (hasTable(desiredDDLs, name) || !hasTable(currentDDLs, name)) {
 				return false
 			}
 			column := g.findColumnByName(create.table.columns, foreignKey.indexColumns[0])

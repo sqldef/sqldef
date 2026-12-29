@@ -891,7 +891,7 @@ func (g *Generator) releaseConstraintsForSetExpression(current, desired *Table, 
 		})
 	}
 	current.foreignKeys = without(current.foreignKeys, func(foreignKey ForeignKey) bool {
-		return slices.ContainsFunc(foreignKey.indexColumns, isColumn) && !keepsForeignKey(current, foreignKey)
+		return slices.ContainsFunc(foreignKey.indexColumns, isColumn) && !g.isForeignKeyCopy(current, foreignKey) && !keepsForeignKey(current, foreignKey)
 	}, func(foreignKey ForeignKey) {
 		ddls = append(ddls, g.alterTable(current.name, dropConstraintAction{name: foreignKey.constraintName}))
 		forget(foreignKey.constraintName)
@@ -960,13 +960,19 @@ func (g *Generator) readsAnyView(expr parser.Expr, views []*View) bool {
 	return reads
 }
 
+// isForeignKeyCopy reports whether PostgreSQL made a current foreign key for a partition, along with whose
+// original it drops it
+func (g *Generator) isForeignKeyCopy(table *Table, foreignKey ForeignKey) bool {
+	return g.config.PostgresForeignKeyCopies[table.name.Schema.Name+"."+table.name.Name.Name+"."+foreignKey.constraintName.Name]
+}
+
 // releaseForeignKeysTo drops the foreign keys that reference a column of a table, but those to keep
 func (g *Generator) releaseForeignKeysTo(table *Table, column Ident, keep func(*Table, ForeignKey) bool) []statement {
 	var ddls []statement
 	tables := g.withPartitions(table.name)
 	// A foreign key depends on the unique index of the columns it references, which the column may be in
 	referencesColumn := func(referencing *Table, foreignKey ForeignKey) bool {
-		if g.config.PostgresForeignKeyCopies[referencing.name.Schema.Name+"."+referencing.name.Name.Name+"."+foreignKey.constraintName.Name] {
+		if g.isForeignKeyCopy(referencing, foreignKey) {
 			return false
 		}
 		if foreignKey.constraintName.IsEmpty() || !slices.ContainsFunc(tables, func(t QualifiedName) bool { return g.qualifiedNamesEqual(t, foreignKey.referenceTableName) }) {

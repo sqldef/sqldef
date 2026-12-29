@@ -895,7 +895,7 @@ func (tkn *Tokenizer) Scan() (int, string) {
 				}
 				return AND, ""
 			}
-			return int(ch), ""
+			return tkn.bitOperator(int(ch), string(ch))
 		case '|':
 			if tkn.lastChar == '|' {
 				tkn.next()
@@ -904,7 +904,7 @@ func (tkn *Tokenizer) Scan() (int, string) {
 				}
 				return OR, ""
 			}
-			return int(ch), ""
+			return tkn.bitOperator(int(ch), string(ch))
 		case '?':
 			tkn.posVarIndex++
 			return VALUE_ARG, fmt.Sprintf(":v%d", tkn.posVarIndex)
@@ -955,7 +955,7 @@ func (tkn *Tokenizer) Scan() (int, string) {
 				return NE, ""
 			case '<':
 				tkn.next()
-				return SHIFT_LEFT, ""
+				return tkn.bitOperator(SHIFT_LEFT, "<<")
 			case '=':
 				tkn.next()
 				switch tkn.lastChar {
@@ -985,7 +985,7 @@ func (tkn *Tokenizer) Scan() (int, string) {
 				return GE, ""
 			case '>':
 				tkn.next()
-				return SHIFT_RIGHT, ""
+				return tkn.bitOperator(SHIFT_RIGHT, ">>")
 			default:
 				return int(ch), ""
 			}
@@ -1883,6 +1883,15 @@ func (tkn *Tokenizer) scanCustomOp(firstChar rune) (int, string) {
 	}
 
 	return CUSTOM_OP, op
+}
+
+// bitOperator returns the token of a bitwise operator, which PostgreSQL has on the same level as the
+// operators without a precedence of their own
+func (tkn *Tokenizer) bitOperator(token int, operator string) (int, string) {
+	if tkn.mode == ParserModePostgres {
+		return CUSTOM_OP, operator
+	}
+	return token, ""
 }
 
 // CreateOrReplace returns a CREATE statement as CREATE OR REPLACE
