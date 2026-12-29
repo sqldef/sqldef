@@ -284,7 +284,7 @@ WITH enum AS (
 	SELECT 'grant', grantee, grantable FROM old CROSS JOIN creators
 	WHERE (grantee, grantable) NOT IN (SELECT grantee, grantable FROM new WHERE creator = creators.role)
 )
-SELECT kind, CASE WHEN role = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(role) END AS role, grantable
+SELECT kind, CASE WHEN role = 0 THEN '' ELSE pg_get_userbyid(role) END AS role, grantable
 FROM change ORDER BY kind, role`, name.Schema.Name, name.Name.Name, byAnyRole)
 	if err != nil {
 		return access, err

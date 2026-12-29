@@ -197,7 +197,12 @@ func RunDDLs(generatorMode schema.GeneratorMode, db database.Database, sqlParser
 	}
 	if slices.ContainsFunc(others, func(ddl string) bool { return !database.IsCommentedOut(ddl) }) {
 		// Also tells whether the types are to blame, before their tables are written again
-		if err := run(others); err != nil || options.Config.PostgresUpdatesBefore { // which a run commits once
+		err := run(others)
+		if err == nil && options.Config.PostgresUpdatesBefore { // which a run commits once
+			return nil
+		}
+		// A type that is created again can have its new values used at once, unlike one that is kept
+		if err != nil && !database.IsUseOfNewEnumValue(err) {
 			return err
 		}
 	}

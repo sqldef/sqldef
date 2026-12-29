@@ -289,6 +289,16 @@ func TestPsqldefEnumRecreationNextToIndexThatWouldLoseCast(t *testing.T) {
 	assert.Contains(t, out, index)
 }
 
+func TestPsqldefEnumRecreationWithNewValueNextToRejectedOne(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TYPE a AS ENUM ('x', 'y'); CREATE TYPE b AS ENUM ('p', 'q'); CREATE TABLE t (a a DEFAULT 'y', b b DEFAULT 'p');")
+
+	applyEnumSchema(t, "CREATE TYPE a AS ENUM ('y', 'new'); CREATE TYPE b AS ENUM ('q'); CREATE TABLE t (a a DEFAULT 'new', b b DEFAULT 'p');", database.GeneratorConfig{})
+	values, err := pgQuery(testDatabaseName, "SELECT enum_range(NULL::a)::text || enum_range(NULL::b)::text")
+	assert.NoError(t, err)
+	assert.Equal(t, "{y,new}{p,q}", strings.TrimSpace(values))
+}
+
 func TestPsqldefEnumRecreationNextToOtherFailure(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, "CREATE TYPE kind AS ENUM ('a', 'b'); CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE TABLE t (k kind, m mood, n int); INSERT INTO t VALUES ('b', 'ok', NULL);")
@@ -325,7 +335,7 @@ func TestPsqldefEnumRecreationOfTypesInOneCheck(t *testing.T) {
 	assert.Equal(t, nothingModified, out)
 }
 
-const enumTestAccess = `SELECT pg_get_userbyid(typowner), (SELECT string_agg(coalesce(r.rolname, 'PUBLIC') || a.is_grantable, ',' ORDER BY r.rolname)
+const enumTestAccess = `SELECT pg_get_userbyid(typowner), (SELECT string_agg(coalesce(r.rolname, 'everyone') || a.is_grantable, ',' ORDER BY r.rolname)
 	FROM aclexplode(coalesce(typacl, acldefault('T', typowner))) a LEFT JOIN pg_roles r ON r.oid = a.grantee WHERE a.grantee <> typowner)
 	FROM pg_type WHERE typname = 'mood'`
 
@@ -334,12 +344,13 @@ func TestPsqldefEnumRecreationKeepsAccessAndStatistics(t *testing.T) {
 		"Default":           "",
 		"Owner":             `ALTER TYPE mood OWNER TO "user-with-dash";`,
 		"Grants":            `REVOKE USAGE ON TYPE mood FROM PUBLIC; GRANT USAGE ON TYPE mood TO app_user; GRANT USAGE ON TYPE mood TO "user-with-dash" WITH GRANT OPTION;`,
+		"RoleNamedPublic":   `REVOKE USAGE ON TYPE mood FROM PUBLIC; GRANT USAGE ON TYPE mood TO "PUBLIC";`,
 		"OwnerAndGrants":    `ALTER TYPE mood OWNER TO app_user; GRANT USAGE ON TYPE mood TO readonly_user;`,
 		"DefaultPrivileges": `ALTER DEFAULT PRIVILEGES REVOKE USAGE ON TYPES FROM PUBLIC; ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT USAGE ON TYPES TO app_user;`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			resetTestDatabase()
-			for _, role := range []string{"app_user", "readonly_user", "user-with-dash"} {
+			for _, role := range []string{"app_user", "readonly_user", "user-with-dash", "PUBLIC"} {
 				mustPgExec(testDatabaseName, fmt.Sprintf(`DO $$ BEGIN CREATE ROLE %q; EXCEPTION WHEN duplicate_object THEN NULL; END $$; GRANT CREATE ON SCHEMA public TO %q;`, role, role))
 			}
 			mustPgExec(testDatabaseName, enumTestSchema+setup+"INSERT INTO people SELECT 1, 'ok' FROM generate_series(1, 100);")

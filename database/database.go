@@ -132,15 +132,15 @@ type PostgresTablePart struct {
 
 // PostgresTypeAccess is how the access to a type differs from that to a type created anew.
 type PostgresTypeAccess struct {
-	Owner   string // empty if it is the connecting role
-	Revoked []string
+	Owner   string   // empty if it is the connecting role
+	Revoked []string // grantees
 	Granted []PostgresTypeGrant
 	// The names in its schema that the old type cannot take
 	TakenNames []string
 }
 
 type PostgresTypeGrant struct {
-	Grantee         string
+	Grantee         string // empty for PUBLIC, as a role can have that name
 	WithGrantOption bool
 }
 
@@ -550,19 +550,32 @@ func TransactionSupported(ddl string) bool {
 // IsRejection reports whether PostgreSQL rejected a statement for what it does, rather than for the
 // state of the server or of other transactions, which the caller may want to wait for
 func IsRejection(err error) bool {
-	var state interface{ SQLState() string }
-	if !errors.As(err, &state) {
+	code := sqlState(err)
+	if code == "" {
 		return false
 	}
-	code := state.SQLState()
 	switch code {
-	case "57014": // query_canceled, by a user or by a statement_timeout, which every run would exceed
+	case "57014": // query_canceled, by a user or by a statement_timeout, which every run would exceed.
+		// Only the message tells them apart. One in another language counts as by a user, who wants psqldef to stop.
 		return strings.Contains(err.Error(), "statement timeout")
 	case "55P03", "25P03", "25P04": // the timeouts of a lock, an idle transaction and a transaction
 		return false
 	}
 	transient := []string{"08", "40", "53", "57", "58", "XX"}
 	return !slices.ContainsFunc(transient, func(class string) bool { return strings.HasPrefix(code, class) })
+}
+
+// IsUseOfNewEnumValue reports whether a transaction used a value that it added to an existing enum type
+func IsUseOfNewEnumValue(err error) bool {
+	return sqlState(err) == "55P04"
+}
+
+func sqlState(err error) string {
+	var state interface{ SQLState() string }
+	if !errors.As(err, &state) {
+		return ""
+	}
+	return state.SQLState()
 }
 
 func MergeGeneratorConfigs(configs []GeneratorConfig) GeneratorConfig {

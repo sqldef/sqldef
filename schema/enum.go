@@ -712,14 +712,20 @@ func (r *enumRecreation) replaceType() []statement {
 func (r *enumRecreation) restoreAccess() []statement {
 	var ddls []statement
 	name := r.escapeQualifiedName(r.current.name)
+	escapeGrantee := func(grantee string) string {
+		if grantee == "" {
+			return "PUBLIC"
+		}
+		return r.forceEscapeSQLName(grantee)
+	}
 	if r.access.Owner != "" {
-		ddls = append(ddls, inputStatement{statement: fmt.Sprintf("ALTER TYPE %s OWNER TO %s", name, r.escapeGrantee(r.access.Owner))})
+		ddls = append(ddls, inputStatement{statement: fmt.Sprintf("ALTER TYPE %s OWNER TO %s", name, r.forceEscapeSQLName(r.access.Owner))})
 	}
 	for _, grantee := range r.access.Revoked {
-		ddls = append(ddls, inputStatement{statement: fmt.Sprintf("REVOKE ALL ON TYPE %s FROM %s", name, r.escapeGrantee(grantee))})
+		ddls = append(ddls, inputStatement{statement: fmt.Sprintf("REVOKE ALL ON TYPE %s FROM %s", name, escapeGrantee(grantee))})
 	}
 	for _, grant := range r.access.Granted {
-		ddl := fmt.Sprintf("GRANT USAGE ON TYPE %s TO %s", name, r.escapeGrantee(grant.Grantee))
+		ddl := fmt.Sprintf("GRANT USAGE ON TYPE %s TO %s", name, escapeGrantee(grant.Grantee))
 		if grant.WithGrantOption {
 			ddl += " WITH GRANT OPTION"
 		}
