@@ -82,6 +82,9 @@ type GeneratorConfig struct {
 	// Default is 0 (case-sensitive) for offline mode compatibility.
 	MysqlLowerCaseTableNames int
 
+	// Whether the MySQL-compatible server is TiDB. Populated at runtime from the server.
+	IsTiDB bool
+
 	// PostgreSQL-specific: the default operator class of every access method, keyed by
 	// "<access method>.<operator class>" in lower case, e.g. "btree.text_ops".
 	// The database omits the default operator class from the DDL it exports, so one written

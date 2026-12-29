@@ -633,3 +633,72 @@ RenameTableAndRetargetItsUnnamedForeignKey:
       FOREIGN KEY (ref_id) REFERENCES accounts (id)
     );
     DROP TABLE `people`;
+
+DropTableReferencedUnderGeneratedForeignKeyName:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE members (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      ref_id int,
+      CONSTRAINT users_ref_id_fk FOREIGN KEY (ref_id) REFERENCES accounts (id),
+      CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES members (id)
+    );
+  desired: |
+    CREATE TABLE members (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      ref_id int,
+      FOREIGN KEY (ref_id) REFERENCES members (id)
+    );
+  up: |
+    ALTER TABLE `users` DROP FOREIGN KEY `users_ref_id_fk`;
+    DROP TABLE `accounts`;
+  down: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    ALTER TABLE users ADD CONSTRAINT users_ref_id_fk FOREIGN KEY (ref_id) REFERENCES accounts (id);
+
+RenameTableAndChangePrimaryKeyItReferences:
+  legacy_ignore_quotes: false
+  flavor: "!tidb" # TiDB generates another name
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY,
+      code int NOT NULL
+    );
+    CREATE TABLE users (
+      ref_id int,
+      FOREIGN KEY (ref_id) REFERENCES accounts (id)
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL,
+      code int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE people ( -- @renamed from=users
+      ref_id int,
+      FOREIGN KEY (ref_id) REFERENCES accounts (code)
+    );
+  up: |
+    ALTER TABLE `users` DROP FOREIGN KEY `users_ibfk_1`;
+    ALTER TABLE accounts DROP PRIMARY KEY;
+    ALTER TABLE accounts ADD PRIMARY KEY (code);
+    ALTER TABLE users RENAME TO people;
+    ALTER TABLE people ADD CONSTRAINT people_ref_id_fk FOREIGN KEY (ref_id) REFERENCES accounts (code);
+  down: |
+    ALTER TABLE `people` DROP FOREIGN KEY `people_ref_id_fk`;
+    ALTER TABLE `people` DROP INDEX `people_ref_id_fk`;
+    ALTER TABLE accounts DROP PRIMARY KEY;
+    ALTER TABLE accounts ADD PRIMARY KEY (id);
+    CREATE TABLE users (
+      ref_id int,
+      FOREIGN KEY (ref_id) REFERENCES accounts (id)
+    );
+    DROP TABLE `people`;

@@ -18,6 +18,7 @@ type MysqlDatabase struct {
 	config              database.Config
 	db                  *sql.DB
 	lowerCaseTableNames int // 0 = case-sensitive, 1 or 2 = case-insensitive
+	isTiDB              bool
 	generatorConfig     database.GeneratorConfig
 }
 
@@ -35,41 +36,43 @@ func NewDatabase(config database.Config) (database.Database, error) {
 	}
 
 	// Query MySQL version and lower_case_table_names for case sensitivity handling
-	lowerCaseTableNames := queryMySQLServerInfo(db)
+	isTiDB, lowerCaseTableNames := queryMySQLServerInfo(db)
 
 	return &MysqlDatabase{
 		db:                  db,
 		config:              config,
+		isTiDB:              isTiDB,
 		lowerCaseTableNames: lowerCaseTableNames,
 	}, nil
 }
 
-// queryMySQLServerInfo logs the MySQL version and returns the lower_case_table_names setting.
+// queryMySQLServerInfo logs the MySQL version and returns whether it is TiDB and the lower_case_table_names setting.
 // This helps debug case sensitivity issues since MySQL behavior differs:
 // - lower_case_table_names=0 (Linux default): Case-sensitive table names
 // - lower_case_table_names=1 or 2 (macOS/Windows): Case-insensitive table names
-func queryMySQLServerInfo(db *sql.DB) int {
+func queryMySQLServerInfo(db *sql.DB) (bool, int) {
 	var version string
 	if err := db.QueryRow("SELECT VERSION()").Scan(&version); err != nil {
 		slog.Debug("Failed to get MySQL version", "error", err)
 	} else {
 		slog.Debug("MySQL server version", "version", version)
 	}
+	isTiDB := strings.Contains(version, "TiDB")
 
 	var varName, lowerCaseTableNames string
 	if err := db.QueryRow("SHOW VARIABLES LIKE 'lower_case_table_names'").Scan(&varName, &lowerCaseTableNames); err != nil {
 		slog.Debug("Failed to get lower_case_table_names", "error", err)
-		return 0 // Default to case-sensitive
+		return isTiDB, 0 // Default to case-sensitive
 	}
 	slog.Debug("MySQL lower_case_table_names", "value", lowerCaseTableNames)
 
 	switch lowerCaseTableNames {
 	case "1":
-		return 1
+		return isTiDB, 1
 	case "2":
-		return 2
+		return isTiDB, 2
 	default:
-		return 0
+		return isTiDB, 0
 	}
 }
 
@@ -281,6 +284,7 @@ func registerTLSConfig(pemPath string) error {
 
 func (d *MysqlDatabase) SetGeneratorConfig(config database.GeneratorConfig) {
 	config.MysqlLowerCaseTableNames = d.lowerCaseTableNames
+	config.IsTiDB = d.isTiDB
 	d.generatorConfig = config
 }
 

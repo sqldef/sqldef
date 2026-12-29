@@ -575,3 +575,34 @@ RetargetNamedForeignKeyFromDroppedTable:
     ALTER TABLE dbo.users DROP CONSTRAINT [users_ref];
     ALTER TABLE dbo.users ADD CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES dbo.accounts (id);
     DROP TABLE dbo.members;
+
+DropTableReferencedUnderGeneratedForeignKeyName:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE members (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      ref_id int,
+      CONSTRAINT FK_users_ref_id FOREIGN KEY (ref_id) REFERENCES accounts (id),
+      CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES members (id)
+    );
+  desired: |
+    CREATE TABLE members (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      ref_id int,
+      FOREIGN KEY (ref_id) REFERENCES members (id)
+    );
+  up: |
+    ALTER TABLE dbo.users DROP CONSTRAINT [FK_users_ref_id];
+    DROP TABLE dbo.accounts;
+  down: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    ALTER TABLE dbo.users ADD CONSTRAINT FK_users_ref_id FOREIGN KEY (ref_id) REFERENCES dbo.accounts (id);

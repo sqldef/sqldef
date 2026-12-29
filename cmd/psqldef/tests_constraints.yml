@@ -1939,6 +1939,35 @@ ChangePrimaryKeyReferencedWithoutColumns:
     ALTER TABLE public.accounts ADD PRIMARY KEY (id);
     ALTER TABLE public.users ADD FOREIGN KEY (ref_id) REFERENCES public.accounts (id);
 
+ChangePrimaryKeyReferencedByItsOwnTable:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (
+      id int NOT NULL,
+      code int NOT NULL,
+      parent int,
+      PRIMARY KEY (id),
+      CONSTRAINT users_parent FOREIGN KEY (parent) REFERENCES users
+    );
+  desired: |
+    CREATE TABLE users (
+      id int NOT NULL,
+      code int NOT NULL,
+      parent int,
+      PRIMARY KEY (code),
+      CONSTRAINT users_parent FOREIGN KEY (parent) REFERENCES users
+    );
+  up: |
+    ALTER TABLE public.users DROP CONSTRAINT users_parent;
+    ALTER TABLE public.users DROP CONSTRAINT users_pkey;
+    ALTER TABLE public.users ADD PRIMARY KEY (code);
+    ALTER TABLE public.users ADD CONSTRAINT users_parent FOREIGN KEY (parent) REFERENCES public.users (code);
+  down: |
+    ALTER TABLE public.users DROP CONSTRAINT users_parent;
+    ALTER TABLE public.users DROP CONSTRAINT users_pkey;
+    ALTER TABLE public.users ADD PRIMARY KEY (id);
+    ALTER TABLE public.users ADD CONSTRAINT users_parent FOREIGN KEY (parent) REFERENCES public.users (id);
+
 RenameTableReferencedWithoutColumns:
   legacy_ignore_quotes: false
   current: |
