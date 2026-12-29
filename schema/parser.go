@@ -551,22 +551,13 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 		// This ensures we don't create an empty constraintOptions struct that would differ from
 		// database-parsed FKs (which have nil constraintOptions when not deferrable)
 		var constraintOptions *ConstraintOptions
-		var deferrableVal, initDeferredVal bool
+		initiallyDeferred := parsedCol.Type.ReferenceInitDeferred != nil && castBool(*parsedCol.Type.ReferenceInitDeferred)
+		// INITIALLY DEFERRED implies DEFERRABLE
+		deferrable := initiallyDeferred
 		if parsedCol.Type.ReferenceDeferrable != nil {
-			deferrableVal = castBool(*parsedCol.Type.ReferenceDeferrable)
+			deferrable = castBool(*parsedCol.Type.ReferenceDeferrable)
 		}
-		if parsedCol.Type.ReferenceInitDeferred != nil {
-			initDeferredVal = castBool(*parsedCol.Type.ReferenceInitDeferred)
-		}
-		if (parsedCol.Type.ReferenceDeferrable != nil || parsedCol.Type.ReferenceInitDeferred != nil) && (deferrableVal || initDeferredVal) {
-			deferrable := false
-			if parsedCol.Type.ReferenceDeferrable != nil {
-				deferrable = castBool(*parsedCol.Type.ReferenceDeferrable)
-			}
-			initiallyDeferred := false
-			if parsedCol.Type.ReferenceInitDeferred != nil {
-				initiallyDeferred = castBool(*parsedCol.Type.ReferenceInitDeferred)
-			}
+		if deferrable || initiallyDeferred {
 			constraintOptions = &ConstraintOptions{
 				deferrable:        deferrable,
 				initiallyDeferred: initiallyDeferred,
@@ -580,6 +571,7 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 			referenceColumns:   referenceColumns,
 			onDelete:           parsedCol.Type.ReferenceOnDelete.Name,
 			onUpdate:           parsedCol.Type.ReferenceOnUpdate.Name,
+			notForReplication:  parsedCol.Type.ReferenceNotForReplication,
 			constraintOptions:  constraintOptions,
 		}
 		foreignKeys = append(foreignKeys, foreignKey)

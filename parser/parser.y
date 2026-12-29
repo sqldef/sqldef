@@ -4484,11 +4484,13 @@ column_definition_type:
 | column_definition_type column_reference NOT FOR REPLICATION
   {
     $1.setReference($2, ColumnType{})
+    $1.ReferenceNotForReplication = true
     $$ = $1
   }
 | column_definition_type column_reference column_deferrable NOT FOR REPLICATION
   {
     $1.setReference($2, $3)
+    $1.ReferenceNotForReplication = true
     $$ = $1
   }
 // The parser cannot tell this NOT from that of NOT DEFERRABLE and NOT FOR REPLICATION until the next token

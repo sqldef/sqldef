@@ -1732,6 +1732,31 @@ RetargetReferenceWithoutColumnsWithOptions:
     ALTER TABLE public.users ADD FOREIGN KEY (ref_id) REFERENCES public.accounts (id) ON DELETE CASCADE ON UPDATE SET NULL DEFERRABLE INITIALLY DEFERRED;
     ALTER TABLE public.users DROP CONSTRAINT users_ref_id_fkey1;
 
+AddReferencesThatAreInitiallyDeferred:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int,
+      owner_id int
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int REFERENCES accounts (id) INITIALLY DEFERRED,
+      owner_id int REFERENCES accounts ON DELETE CASCADE INITIALLY DEFERRED
+    );
+  up: |
+    ALTER TABLE public.users ADD FOREIGN KEY (account_id) REFERENCES public.accounts (id) DEFERRABLE INITIALLY DEFERRED;
+    ALTER TABLE public.users ADD FOREIGN KEY (owner_id) REFERENCES public.accounts (id) ON DELETE CASCADE DEFERRABLE INITIALLY DEFERRED;
+  down: |
+    ALTER TABLE public.users DROP CONSTRAINT users_account_id_fkey;
+    ALTER TABLE public.users DROP CONSTRAINT users_owner_id_fkey;
+
 RetargetTableForeignKeyWithoutColumns:
   legacy_ignore_quotes: false
   current: |

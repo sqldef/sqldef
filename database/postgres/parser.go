@@ -1386,6 +1386,8 @@ func (p PostgresParser) parseColumnDef(columnDef *pgquery.ColumnDef, tableName p
 		case pgquery.ConstrType_CONSTR_ATTR_NOT_DEFERRABLE:
 			foreignKey.ConstraintOptions.Deferrable = false
 		case pgquery.ConstrType_CONSTR_ATTR_DEFERRED:
+			// INITIALLY DEFERRED implies DEFERRABLE
+			foreignKey.ConstraintOptions.Deferrable = true
 			foreignKey.ConstraintOptions.InitiallyDeferred = true
 		case pgquery.ConstrType_CONSTR_ATTR_IMMEDIATE:
 			foreignKey.ConstraintOptions.InitiallyDeferred = false

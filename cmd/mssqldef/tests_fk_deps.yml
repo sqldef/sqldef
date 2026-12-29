@@ -534,11 +534,11 @@ AddColumnWithReferenceWithoutColumns:
     CREATE TABLE users (
       name varchar(20),
       email varchar(20),
-      ref_id int REFERENCES accounts
+      ref_id int REFERENCES accounts NOT FOR REPLICATION
     );
   up: |
     ALTER TABLE dbo.users ADD ref_id int;
-    ALTER TABLE dbo.users ADD CONSTRAINT [FK_users_ref_id] FOREIGN KEY (ref_id) REFERENCES dbo.accounts (id);
+    ALTER TABLE dbo.users ADD CONSTRAINT [FK_users_ref_id] FOREIGN KEY (ref_id) REFERENCES dbo.accounts (id) NOT FOR REPLICATION;
   down: |
     ALTER TABLE dbo.users DROP CONSTRAINT [FK_users_ref_id];
     ALTER TABLE dbo.users DROP COLUMN [ref_id];

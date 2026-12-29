@@ -1297,13 +1297,14 @@ type ColumnType struct {
 	// InlineUniques holds column-level UNIQUEs that are named or DEFERRABLE; TableSpec turns them into table constraints.
 	InlineUniques []*IndexDefinition
 
-	References            TableName
-	ReferenceNames        Columns
-	ReferenceMatch        Ident // for Postgres: MATCH FULL, MATCH PARTIAL, MATCH SIMPLE
-	ReferenceOnDelete     Ident
-	ReferenceOnUpdate     Ident
-	ReferenceDeferrable   *BoolVal // for Postgres: DEFERRABLE, NOT DEFERRABLE, or nil
-	ReferenceInitDeferred *BoolVal // for Postgres: INITIALLY DEFERRED, INITIALLY IMMEDIATE, or nil
+	References                 TableName
+	ReferenceNames             Columns
+	ReferenceMatch             Ident // for Postgres: MATCH FULL, MATCH PARTIAL, MATCH SIMPLE
+	ReferenceOnDelete          Ident
+	ReferenceOnUpdate          Ident
+	ReferenceDeferrable        *BoolVal // for Postgres: DEFERRABLE, NOT DEFERRABLE, or nil
+	ReferenceInitDeferred      *BoolVal // for Postgres: INITIALLY DEFERRED, INITIALLY IMMEDIATE, or nil
+	ReferenceNotForReplication bool     // for MSSQL
 
 	// MySQL: GENERATED ALWAYS AS (expr)
 	Generated *GeneratedColumn
@@ -1466,6 +1467,9 @@ func (ct *ColumnType) Format(buf *nodeBuffer) {
 			} else {
 				buf.Printf(" initially immediate")
 			}
+		}
+		if ct.ReferenceNotForReplication {
+			buf.Printf(" not for replication")
 		}
 	}
 	if ct.KeyOpt == colKeyPrimary {

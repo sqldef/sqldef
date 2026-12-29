@@ -1886,6 +1886,31 @@ func TestTableSpecRoundTripConstraints(t *testing.T) {
 			wantContains: []string{"references u"},
 		},
 		{
+			name:         "inline REF no cols with every option",
+			sql:          "CREATE TABLE t (a int REFERENCES u MATCH FULL ON UPDATE CASCADE ON DELETE SET NULL NOT DEFERRABLE INITIALLY IMMEDIATE NOT NULL)",
+			mode:         ParserModePostgres,
+			wantContains: []string{"references u MATCH FULL on delete SET NULL on update CASCADE not deferrable initially immediate", "not null"},
+		},
+		{
+			name:            "inline REF followed by NOT NULL",
+			sql:             "CREATE TABLE t (a int REFERENCES u (id) ON UPDATE CASCADE NOT NULL)",
+			mode:            ParserModePostgres,
+			wantContains:    []string{"references u (id) on update CASCADE", "not null"},
+			wantNotContains: []string{"deferrable"},
+		},
+		{
+			name:         "inline REF NOT FOR REPLICATION",
+			sql:          "CREATE TABLE t (a int REFERENCES u NOT FOR REPLICATION)",
+			mode:         ParserModeMssql,
+			wantContains: []string{"references u not for replication"},
+		},
+		{
+			name:         "table FK no cols",
+			sql:          "CREATE TABLE t (a int, CONSTRAINT c FOREIGN KEY (a) REFERENCES u ON DELETE CASCADE)",
+			mode:         ParserModePostgres,
+			wantContains: []string{"foreign key (a) references u on delete CASCADE"},
+		},
+		{
 			name:            "inline REF single col",
 			sql:             "CREATE TABLE t (a int REFERENCES u (id))",
 			mode:            ParserModePostgres,
