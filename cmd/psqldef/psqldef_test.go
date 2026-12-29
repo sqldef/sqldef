@@ -3021,6 +3021,43 @@ CREATE VIEW "public"."totals" AS SELECT total FROM items_1;
 	assertApplyOutputWithEnableDrop(t, desired, nothingModified)
 }
 
+func TestPsqldefRecreateGeneratedColumnKeepsTriggerStatesOfPartitions(t *testing.T) {
+	resetTestDatabase()
+	schema := `CREATE TABLE items (
+  price integer,
+  total %s STORED
+) PARTITION BY RANGE (price);
+CREATE TABLE items_1 PARTITION OF items FOR VALUES FROM (0) TO (10);
+CREATE TABLE items_2 PARTITION OF items FOR VALUES FROM (10) TO (20);
+CREATE FUNCTION log_total() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$;
+CREATE TRIGGER items_total AFTER UPDATE ON items FOR EACH ROW WHEN (NEW.total > 1) EXECUTE FUNCTION log_total();
+`
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "integer GENERATED ALWAYS AS (price * 2)")+"ALTER TABLE ONLY items DISABLE TRIGGER items_total;\nALTER TABLE items_1 DISABLE TRIGGER items_total;\n")
+	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, "bigint GENERATED ALWAYS AS (price * 2)"), wrapWithTransaction(`DROP TRIGGER "items_total" ON "public"."items";
+ALTER TABLE "public"."items" DROP COLUMN "total";
+ALTER TABLE "public"."items" ADD COLUMN "total" bigint GENERATED ALWAYS AS (price * 2) STORED;
+CREATE TRIGGER "items_total" after update ON "public"."items" FOR EACH ROW WHEN (NEW.total > 1) EXECUTE FUNCTION log_total();
+ALTER TABLE ONLY items DISABLE TRIGGER items_total;
+ALTER TABLE ONLY items_1 DISABLE TRIGGER items_total;
+`))
+}
+
+func TestPsqldefPgqueryReadsTheSameWithGeneratedColumns(t *testing.T) {
+	resetTestDatabase()
+	t.Setenv("PSQLDEF_PARSER", "")
+	nulls := ""
+	if version, _, _ := strings.Cut(mustGetServerVersion(), "."); version >= "15" {
+		nulls = ", CONSTRAINT names_key UNIQUE NULLS NOT DISTINCT (name)"
+	}
+	schema := `CREATE TYPE mood AS ENUM ('a', 'b');
+CREATE TABLE moods (id bigint, m mood, d date, j jsonb, g boolean GENERATED ALWAYS AS (id IN (1, 2) AND m IN ('a', 'b') AND d NOT IN ('2020-01-01', '2020-01-02') AND j ? 'x') STORED);
+CREATE TABLE names (name text, CHECK (name NOT ILIKE 'x')` + nulls + `);
+CREATE TABLE docs (j jsonb, CHECK (j ? 'x'));
+`
+	mustPgExec(testDatabaseName, schema)
+	assertApplyOutputWithEnableDrop(t, schema, nothingModified)
+}
+
 func TestPsqldefRecreateGeneratedColumnKeepsUndeclaredDependents(t *testing.T) {
 	resetTestDatabase()
 	schema := `CREATE TABLE items (
@@ -3057,7 +3094,7 @@ COMMENT ON COLUMN items_1.total IS 'it''s the total';
 		"CREATE STATISTICS public.items_stats ON price, total FROM items;",
 		"GRANT SELECT (total) ON TABLE items TO PUBLIC;",
 		"COMMENT ON COLUMN items_1.total IS 'it''s the total';",
-		"ALTER TABLE items DISABLE TRIGGER items_total;",
+		"ALTER TABLE ONLY items DISABLE TRIGGER items_total;",
 	} {
 		assert.Contains(t, output, statement)
 	}

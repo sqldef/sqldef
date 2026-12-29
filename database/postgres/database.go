@@ -1335,12 +1335,14 @@ func (d *PostgresDatabase) omitUnreadableExpressions(tableNames []string, cache 
 // canParse reports whether a statement can be read in the current parser mode
 func canParse(ddl string) bool {
 	p := NewParser()
-	if p.mode == PsqldefParserModeAuto {
-		if _, ok := p.parseEachStatement(ddl); ok {
-			return true
-		}
+	if p.mode != PsqldefParserModeAuto {
+		_, err := p.Parse(ddl)
+		return err == nil
 	}
-	_, err := p.Parse(ddl)
+	if _, err := p.parser.Parse(ddl); err == nil {
+		return true
+	}
+	_, err := p.parseWithPgquery(ddl)
 	return err == nil
 }
 

@@ -426,9 +426,11 @@ func (g *Generator) createsDependent(currentTable *Table, dependent database.Pos
 	isObject := func(name Ident) bool { return name.Name == dependent.ObjectName }
 	switch dependent.ObjectType {
 	case "trigger":
-		return slices.ContainsFunc(g.desiredTriggers, func(trigger *Trigger) bool {
+		created := slices.ContainsFunc(g.desiredTriggers, func(trigger *Trigger) bool {
 			return isObject(trigger.name.Name) && g.sameTable(trigger.tableName, dependent.ObjectTable)
 		})
+		// PostgreSQL makes the trigger of a partitioned table for its partitions, which have a state of their own
+		return created || g.isPartitionTrigger(&Trigger{name: QualifiedName{Name: NewIdentWithQuoteDetected(dependent.ObjectName)}, tableName: dependent.ObjectTable})
 	case "policy":
 		table := g.findTableByName(g.desiredTables, dependent.ObjectTable)
 		return table != nil && slices.ContainsFunc(table.policies, func(policy Policy) bool { return isObject(policy.name) })

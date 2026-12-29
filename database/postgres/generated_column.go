@@ -260,11 +260,13 @@ func (d *PostgresDatabase) columnDependents(table QualifiedName, column string) 
 			FROM indexes i, (VALUES ('REPLICA IDENTITY USING INDEX'), ('CLUSTER ON')) mark (name)
 			WHERE CASE mark.name WHEN 'CLUSTER ON' THEN i.indisclustered ELSE i.indisreplident END
 			UNION ALL
-			SELECT 10, c.depth, 0, 0, format('ALTER TABLE %s %s TRIGGER %I', c.oid::regclass,
+			SELECT 10, c.depth, 0, 0, format('ALTER TABLE ONLY %s %s TRIGGER %I', c.oid::regclass,
 				CASE t.tgenabled WHEN 'D' THEN 'DISABLE' WHEN 'R' THEN 'ENABLE REPLICA' ELSE 'ENABLE ALWAYS' END, t.tgname), '', false, 'trigger', c.oid, t.tgname::text
 			FROM columns c
-			JOIN pg_trigger t ON t.tgrelid = c.oid AND NOT t.tgisinternal AND t.tgenabled <> 'O'
-			JOIN dependents d ON d.classid = 'pg_trigger'::regclass AND d.objid = t.oid
+			JOIN pg_trigger t ON t.tgrelid = c.oid AND (NOT t.tgisinternal OR t.tgparentid <> 0) AND t.tgenabled <> 'O'
+			-- The trigger of a partition depends on that of the partitioned table alone
+			JOIN pg_trigger read ON read.oid = t.oid OR t.tgparentid <> 0 AND read.tgname = t.tgname
+			JOIN dependents d ON d.classid = 'pg_trigger'::regclass AND d.objid = read.oid
 			UNION ALL
 			SELECT 11, 0, 0, 0, format('COMMENT ON POLICY %I ON %s IS %L', p.polname, p.polrelid::regclass, obj_description(p.oid, 'pg_policy')), '', false, 'policy', p.polrelid, p.polname::text
 			FROM dependents d

@@ -971,6 +971,6 @@ func TestParseStatementsForEitherParserReportsSyntaxErrorEarly(t *testing.T) {
 	t.Setenv("PSQLDEF_PARSER", "")
 	// Reading on from the broken statement would parse ever longer input
 	sql := "CREATE TABLE a (n integer,, g integer);\n" + strings.Repeat("CREATE TABLE b (n integer);\n", 10000)
-	_, ok := NewParser().parseEachStatement(sql)
-	assert.False(t, ok)
+	_, err := NewParser().Parse(sql)
+	assert.Error(t, err)
 }

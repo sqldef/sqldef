@@ -92,10 +92,7 @@ func (p PostgresParser) Parse(sql string) ([]database.DDLStatement, error) {
 		// This is expected during the migration period as the generic parser
 		// may not support all PostgreSQL features yet.
 		slog.Warn("Generic parser failed on full SQL, using pgquery fallback", "error", err.Error())
-		if statements, ok := p.parseEachStatement(sql); ok {
-			return statements, nil
-		}
-		return p.parsePgquery(sql)
+		return p.parseWithPgquery(sql)
 	}
 
 	return statements, nil
@@ -170,9 +167,32 @@ func (p PostgresParser) parsePgquery(sql string) ([]database.DDLStatement, error
 	return statements, nil
 }
 
-// parseEachStatement parses statements with pgquery only where the generic parser does not take them,
-// so that one of them does not change how the others are read, nor needs pgquery to take them all
-func (p PostgresParser) parseEachStatement(sql string) ([]database.DDLStatement, bool) {
+// parseWithPgquery parses statements that the generic parser does not take. pgquery reads them all where
+// it has to read more than generation expressions, since the parsers read some constraints differently
+// and the other schema may have them in a form that needs the same one.
+func (p PostgresParser) parseWithPgquery(sql string) ([]database.DDLStatement, error) {
+	if statements, ok := p.parseEachStatement(sql, p.parseGenerationExpressionsApart); ok {
+		return statements, nil
+	}
+	statements, err := p.parsePgquery(sql)
+	if err == nil {
+		return statements, nil
+	}
+	// Neither parser takes them all, as pgquery has no VIRTUAL
+	if statements, ok := p.parseEachStatement(sql, func(statement string) ([]database.DDLStatement, error) {
+		if statements, err := p.parseGenerationExpressionsApart(statement); err == nil {
+			return statements, nil
+		}
+		return p.parsePgquery(statement)
+	}); ok {
+		return statements, nil
+	}
+	return nil, err
+}
+
+// parseEachStatement parses statements with the generic parser, and with another function those that it
+// does not take
+func (p PostgresParser) parseEachStatement(sql string, fallback func(statement string) ([]database.DDLStatement, error)) ([]database.DDLStatement, bool) {
 	scanned, err := go_pgquery.Scan(sql)
 	if err != nil {
 		return nil, false
@@ -181,15 +201,10 @@ func (p PostgresParser) parseEachStatement(sql string) ([]database.DDLStatement,
 	parse := func(statement string) bool {
 		parsed, err := p.parser.Parse(statement)
 		if err != nil {
-			parsed, err = p.parseGenerationExpressionsApart(statement)
+			parsed, err = fallback(statement)
 		}
 		if err != nil {
-			if _, err := go_pgquery.Parse(statement); err != nil {
-				return false
-			}
-			if parsed, err = p.parsePgquery(statement); err != nil {
-				return false
-			}
+			return false
 		}
 		statements = append(statements, parsed...)
 		return true
@@ -425,8 +440,9 @@ func (p PostgresParser) parseCreateStmt(stmt *pgquery.CreateStmt) (parser.Statem
 						Name:   database.NewIdentWithQuoteDetected(node.Constraint.Conname),
 						Unique: true,
 					},
-					Columns: indexCols,
-					Options: []*parser.IndexOption{},
+					Columns:          indexCols,
+					Options:          []*parser.IndexOption{},
+					NullsNotDistinct: node.Constraint.NullsNotDistinct,
 					ConstraintOptions: &parser.ConstraintOptions{
 						Deferrable:        node.Constraint.Deferrable,
 						InitiallyDeferred: node.Constraint.Initdeferred,
@@ -1112,6 +1128,14 @@ func (p PostgresParser) parseExpr(stmt *pgquery.Node) (parser.Expr, error) {
 			} else {
 				left = operand(left, binding)
 			}
+			if node.AExpr.Kind == pgquery.A_Expr_Kind_AEXPR_IN && p.keepsCasts {
+				// PostgreSQL gives the constants of an array without casts another type
+				operator := parser.InStr
+				if op == "<>" {
+					operator = parser.NotInStr
+				}
+				return &parser.ComparisonExpr{Operator: operator, Left: left, Right: right}, nil
+			}
 			// PostgreSQL stores IN as = ANY (ARRAY[...]) and NOT IN as <> ALL (ARRAY[...])
 			isIn := node.AExpr.Kind == pgquery.A_Expr_Kind_AEXPR_IN
 			anyFlag := node.AExpr.Kind == pgquery.A_Expr_Kind_AEXPR_OP_ANY || isIn && op != "<>"
@@ -1398,9 +1422,10 @@ func (p PostgresParser) parseConstraint(constraint *pgquery.Constraint, tableNam
 			Table:   tableName,
 			NewName: tableName,
 			IndexSpec: &parser.IndexSpec{
-				Name:       database.NewIdentWithQuoteDetected(constraint.Conname),
-				Constraint: true,
-				Unique:     true,
+				Name:             database.NewIdentWithQuoteDetected(constraint.Conname),
+				Constraint:       true,
+				Unique:           true,
+				NullsNotDistinct: constraint.NullsNotDistinct,
 				ConstraintOptions: &parser.ConstraintOptions{
 					Deferrable:        constraint.Deferrable,
 					InitiallyDeferred: constraint.Initdeferred,
