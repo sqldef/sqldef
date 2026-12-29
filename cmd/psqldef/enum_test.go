@@ -268,6 +268,18 @@ func TestPsqldefEnumRecreationNextToOneThatPostgresRejects(t *testing.T) {
 	assert.NotContains(t, out, "CREATE TYPE public.size")
 }
 
+func TestPsqldefEnumRecreationRunsBeforeApplyOnce(t *testing.T) {
+	resetTestDatabase()
+	const tables = "CREATE TABLE c (n int); CREATE TABLE t (k kind, m mood DEFAULT 'sad');"
+	mustPgExec(testDatabaseName, "CREATE TYPE kind AS ENUM ('a', 'b'); CREATE TYPE mood AS ENUM ('sad', 'ok');"+tables+"INSERT INTO c VALUES (0);")
+
+	tu.WriteFile("schema.sql", "CREATE TYPE kind AS ENUM ('b'); CREATE TYPE mood AS ENUM ('ok');"+tables)
+	tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--enable-drop", "--before-apply", "UPDATE c SET n = n + 1")...)
+	count, err := pgQuery(testDatabaseName, "SELECT n FROM c")
+	require.NoError(t, err)
+	assert.Equal(t, "1", strings.TrimSpace(count))
+}
+
 func TestPsqldefEnumRecreationOfTypesInOneCheck(t *testing.T) {
 	resetTestDatabase()
 	const table = "CREATE TABLE t (a a, b b, CONSTRAINT c CHECK (a = 'x' OR b = 'x'));"
