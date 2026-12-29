@@ -7,7 +7,7 @@ import (
 
 func TestPostgresFunctionReferences(t *testing.T) {
 	for sql, want := range map[string][][]string{
-		`CREATE FUNCTION public.mood(mood text, IN a s."Mood", OUT status integer) RETURNS SETOF v AS $$ x $$`: {
+		`CREATE FUNCTION public.mood(mood text, IN a s."Mood", s.mood, OUT status integer) RETURNS SETOF v AS $$ x $$`: {
 			{"text"}, {"s", "Mood"}, {"integer"}, {"returns"}, {"setof"}, {"v"}, {"as"},
 		},
 		`CREATE FUNCTION f(a text DEFAULT 'ok'::public.mood) RETURNS TABLE(id integer, m mood)`: {

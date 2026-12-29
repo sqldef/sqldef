@@ -1824,9 +1824,8 @@ func CreateOrReplace(sql string, mode ParserMode) string {
 	return sql[:end] + " OR REPLACE" + sql[end:]
 }
 
-// PostgresFunctionReferences returns the names that may be of a type in the arguments, the return
-// type and the SQL-standard body of a CREATE FUNCTION statement, split at their dots: those that do
-// not follow a parenthesis or a comma, where an argument or a returned column has its name
+// PostgresFunctionReferences returns the names in a CREATE FUNCTION statement, split at their dots,
+// without those of the arguments and of the returned columns, which follow a parenthesis or a comma
 func PostgresFunctionReferences(sql string) [][]string {
 	tkn := NewTokenizer(sql, ParserModePostgres)
 	for {
@@ -1835,22 +1834,27 @@ func PostgresFunctionReferences(sql string) [][]string {
 		}
 	}
 	var names [][]string
+	skipped := false
 	for prev := int('('); ; {
 		typ, val := tkn.scanSkippingComments()
 		if typ == 0 || typ == LEX_ERROR {
 			return names
 		}
-		if prev == '(' || prev == ',' {
+		switch {
+		case prev == '(' || prev == ',':
 			switch strings.ToLower(val) {
 			case "in", "out", "inout", "variadic":
 				continue
 			}
-		} else if val != "" && typ != STRING {
-			if prev == '.' && len(names) > 0 {
+			skipped = true
+		case val == "" || typ == STRING:
+		case prev == '.':
+			if !skipped {
 				names[len(names)-1] = append(names[len(names)-1], val)
-			} else {
-				names = append(names, []string{val})
 			}
+		default:
+			skipped = false
+			names = append(names, []string{val})
 		}
 		prev = typ
 	}

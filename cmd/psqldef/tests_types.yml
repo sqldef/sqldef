@@ -878,14 +878,9 @@ RemoveEnumValueWithDependentObjects:
     CREATE INDEX people_mood ON people (mood);
     CREATE INDEX people_ok ON people (id) WHERE mood = 'ok';
     CREATE UNIQUE INDEX people_is_ok ON people ((mood = 'ok'), id);
-    CREATE POLICY people_policy ON people USING (mood = 'ok');
-    CREATE VIEW ok_people AS SELECT id, mood FROM people WHERE mood = 'ok';
-    CREATE VIEW ok_ids AS SELECT id FROM ok_people;
-    CREATE VIEW people_ids AS SELECT id FROM people;
     COMMENT ON TYPE mood IS 'Mood';
     COMMENT ON INDEX people_ok IS 'OK';
     COMMENT ON CONSTRAINT mood_check ON people IS 'Check';
-    COMMENT ON VIEW ok_people IS 'OK';
   desired: |
     CREATE TYPE mood AS ENUM ('ok', 'happy');
     CREATE TABLE people (
@@ -899,18 +894,10 @@ RemoveEnumValueWithDependentObjects:
     CREATE INDEX people_mood ON people (mood);
     CREATE INDEX people_ok ON people (id) WHERE mood = 'ok';
     CREATE UNIQUE INDEX people_is_ok ON people ((mood = 'ok'), id);
-    CREATE POLICY people_policy ON people USING (mood = 'ok');
-    CREATE VIEW ok_people AS SELECT id, mood FROM people WHERE mood = 'ok';
-    CREATE VIEW ok_ids AS SELECT id FROM ok_people;
-    CREATE VIEW people_ids AS SELECT id FROM people;
     COMMENT ON TYPE mood IS 'Mood';
     COMMENT ON INDEX people_ok IS 'OK';
     COMMENT ON CONSTRAINT mood_check ON people IS 'Check';
-    COMMENT ON VIEW ok_people IS 'OK';
   up: |
-    DROP POLICY people_policy ON public.people;
-    DROP VIEW public.ok_ids;
-    DROP VIEW public.ok_people;
     ALTER TABLE public.people DROP CONSTRAINT label_check;
     ALTER TABLE public.people ALTER COLUMN label DROP DEFAULT;
     ALTER TABLE public.people DROP CONSTRAINT mood_check;
@@ -923,66 +910,46 @@ RemoveEnumValueWithDependentObjects:
     ALTER TABLE public.people ALTER COLUMN label SET DEFAULT 'ok'::mood::text;
     ALTER TABLE public.people ADD CONSTRAINT mood_check CHECK (mood <> 'ok' OR id > 0);
     ALTER TABLE public.people ADD CONSTRAINT label_check CHECK (label is null OR label::mood = 'ok');
-    CREATE POLICY people_policy ON people USING (mood = 'ok');
-    CREATE VIEW ok_people AS SELECT id, mood FROM people WHERE mood = 'ok';
-    CREATE VIEW ok_ids AS SELECT id FROM ok_people;
     COMMENT ON TYPE public.mood IS 'Mood';
     COMMENT ON CONSTRAINT mood_check ON public.people IS 'Check';
-    COMMENT ON VIEW public.ok_people IS 'OK';
     CREATE INDEX people_ok ON public.people (id) WHERE mood = 'ok';
     CREATE UNIQUE INDEX people_is_ok ON public.people ((mood = 'ok'), id);
     COMMENT ON INDEX public.people_ok IS 'OK';
   down: |
     ALTER TYPE public.mood ADD VALUE 'sad' BEFORE 'ok';
 
-RemoveEnumValueWithRenamesAndColumnsLeavingType:
+RemoveEnumValueWithRenames:
   legacy_ignore_quotes: false
   current: |
     CREATE SCHEMA s;
     CREATE TYPE s.mood AS ENUM ('sad', 'ok', 'happy');
     CREATE TABLE people (
       id bigint NOT NULL PRIMARY KEY,
-      mood s.mood DEFAULT 'ok',
-      label s.mood DEFAULT 'sad',
-      old_mood s.mood
-    );
-    CREATE TABLE gone (
-      mood s.mood
+      mood s.mood DEFAULT 'ok'
     );
   desired: |
     CREATE SCHEMA s;
     CREATE TYPE s.feeling /* @renamed from=mood */ AS ENUM ('ok', 'glad' /* @renamed from=happy */);
     CREATE TABLE persons /* @renamed from=people */ (
       id bigint NOT NULL PRIMARY KEY,
-      feeling s.feeling DEFAULT 'glad', -- @renamed from=mood
-      label text DEFAULT 'sad'
+      feeling s.feeling DEFAULT 'glad' -- @renamed from=mood
     );
   up: |
     ALTER TYPE s.mood RENAME TO feeling;
     ALTER TYPE s.feeling RENAME VALUE 'happy' TO 'glad';
     ALTER TABLE public.people ALTER COLUMN mood DROP DEFAULT;
-    ALTER TABLE public.people ALTER COLUMN label DROP DEFAULT;
     ALTER TYPE s.feeling RENAME TO feeling_sqldef_old;
     CREATE TYPE s.feeling AS ENUM ('ok', 'glad');
     ALTER TABLE public.people ALTER COLUMN mood TYPE s.feeling USING mood::text::s.feeling;
+    DROP TYPE s.feeling_sqldef_old;
     ALTER TABLE public.people RENAME TO persons;
     ALTER TABLE public.persons RENAME COLUMN mood TO feeling;
     ALTER TABLE public.persons ALTER COLUMN feeling SET DEFAULT 'glad';
-    ALTER TABLE public.persons ALTER COLUMN label TYPE text;
-    ALTER TABLE public.persons ALTER COLUMN label SET DEFAULT 'sad';
-    DROP TABLE public.gone;
-    ALTER TABLE public.persons DROP COLUMN old_mood;
-    DROP TYPE s.feeling_sqldef_old;
   down: |
     CREATE TYPE s.mood AS ENUM ('sad', 'ok', 'happy');
     CREATE TABLE people (
       id bigint NOT NULL PRIMARY KEY,
-      mood s.mood DEFAULT 'ok',
-      label s.mood DEFAULT 'sad',
-      old_mood s.mood
-    );
-    CREATE TABLE gone (
-      mood s.mood
+      mood s.mood DEFAULT 'ok'
     );
     DROP TABLE public.persons;
     DROP TYPE s.feeling;
@@ -1122,6 +1089,187 @@ RemoveEnumValueNotUsedByFunctionWithSimilarNames:
   down: |
     ALTER TYPE public.mood ADD VALUE 'sad' BEFORE 'ok';
 
+RemoveEnumValueUsedByView:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE people (id bigint, mood mood);
+    CREATE VIEW moods AS SELECT mood FROM people;
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE people (id bigint, mood mood);
+    CREATE VIEW moods AS SELECT mood FROM people;
+  up: |
+    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    -- Skipped: CREATE TYPE public.mood AS ENUM ('ok');
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    -- Skipped: DROP TYPE public.mood_sqldef_old;
+  down: ""
+
+RemoveEnumValueNotUsedByView:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE people (id bigint, mood mood);
+    CREATE VIEW ids AS SELECT id FROM people;
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE people (id bigint, mood mood);
+    CREATE VIEW ids AS SELECT id FROM people;
+  up: |
+    ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    CREATE TYPE public.mood AS ENUM ('ok');
+    ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    DROP TYPE public.mood_sqldef_old;
+  down: |
+    ALTER TYPE public.mood ADD VALUE 'sad' BEFORE 'ok';
+
+RemoveEnumValueUsedByPolicy:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE people (id bigint, mood mood);
+    CREATE POLICY people_policy ON people USING (mood = 'ok');
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE people (id bigint, mood mood);
+    CREATE POLICY people_policy ON people USING (mood = 'ok');
+  up: |
+    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    -- Skipped: CREATE TYPE public.mood AS ENUM ('ok');
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    -- Skipped: DROP TYPE public.mood_sqldef_old;
+  down: ""
+
+RemoveEnumValueUsedByArrayInCheck:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE people (id bigint, mood mood, CONSTRAINT mood_check CHECK (mood = ANY (ARRAY['ok'::mood])));
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE people (id bigint, mood mood, CONSTRAINT mood_check CHECK (mood = ANY (ARRAY['ok'::mood])));
+  up: |
+    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    -- Skipped: CREATE TYPE public.mood AS ENUM ('ok');
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    -- Skipped: DROP TYPE public.mood_sqldef_old;
+  down: ""
+
+RemoveEnumValueUsedByInListInCheck:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE people (id bigint, mood mood, CONSTRAINT mood_check CHECK (mood IN ('ok') OR id IS NULL));
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE people (id bigint, mood mood, CONSTRAINT mood_check CHECK (mood IN ('ok') OR id IS NULL));
+  up: |
+    ALTER TABLE public.people DROP CONSTRAINT mood_check;
+    ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    CREATE TYPE public.mood AS ENUM ('ok');
+    ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    DROP TYPE public.mood_sqldef_old;
+    ALTER TABLE public.people ADD CONSTRAINT mood_check CHECK (mood in ('ok') OR id is null);
+  down: |
+    ALTER TYPE public.mood ADD VALUE 'sad' BEFORE 'ok';
+
+RemoveEnumValueUsedByConcurrentUniqueIndex:
+  legacy_ignore_quotes: false
+  config:
+    create_index_concurrently: true
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE people (id bigint, mood mood);
+    CREATE UNIQUE INDEX ok_people ON people (id) WHERE mood = 'ok';
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE people (id bigint, mood mood);
+    CREATE UNIQUE INDEX ok_people ON people (id) WHERE mood = 'ok';
+  up: |
+    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    -- Skipped: CREATE TYPE public.mood AS ENUM ('ok');
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    -- Skipped: DROP TYPE public.mood_sqldef_old;
+  down: ""
+
+RemoveEnumValueUsedByConcurrentIndex:
+  legacy_ignore_quotes: false
+  config:
+    create_index_concurrently: true
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE people (id bigint, mood mood);
+    CREATE INDEX ok_people ON people (id) WHERE mood = 'ok';
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE people (id bigint, mood mood);
+    CREATE INDEX ok_people ON people (id) WHERE mood = 'ok';
+  up: |
+    DROP INDEX public.ok_people;
+    ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    CREATE TYPE public.mood AS ENUM ('ok');
+    ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    DROP TYPE public.mood_sqldef_old;
+    CREATE INDEX CONCURRENTLY ok_people ON public.people (id) WHERE mood = 'ok';
+  down: |
+    ALTER TYPE public.mood ADD VALUE 'sad' BEFORE 'ok';
+
+RemoveEnumValueUsedByRowTypeColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE people (id bigint, mood mood);
+    CREATE TABLE teams (leader people);
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE people (id bigint, mood mood);
+    CREATE TABLE teams (leader people);
+  up: |
+    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    -- Skipped: CREATE TYPE public.mood AS ENUM ('ok');
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    -- Skipped: DROP TYPE public.mood_sqldef_old;
+  down: ""
+
+RemoveEnumValueOfTypeWithNameInOtherCase:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE SCHEMA s;
+    CREATE TYPE s.mood AS ENUM ('sad', 'ok');
+    CREATE TYPE s."Mood" AS ENUM ('sad', 'ok');
+    CREATE TABLE people (a s.mood, b s."Mood");
+  desired: |
+    CREATE SCHEMA s;
+    CREATE TYPE s.mood AS ENUM ('ok');
+    CREATE TYPE s."Mood" AS ENUM ('sad', 'ok');
+    CREATE TABLE people (a s.mood, b s."Mood");
+  up: |
+    ALTER TYPE s.mood RENAME TO mood_sqldef_old;
+    CREATE TYPE s.mood AS ENUM ('ok');
+    ALTER TABLE public.people ALTER COLUMN a TYPE s.mood USING a::text::s.mood;
+    DROP TYPE s.mood_sqldef_old;
+  down: |
+    ALTER TYPE s.mood ADD VALUE 'sad' BEFORE 'ok';
+
+RemoveEnumValueWithQuotedTypeInDefault:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE "Mood" AS ENUM ('sad', 'ok');
+    CREATE TABLE people (mood "Mood" DEFAULT 'ok'::"Mood");
+  desired: |
+    CREATE TYPE "Mood" AS ENUM ('ok');
+    CREATE TABLE people (mood "Mood" DEFAULT 'ok'::"Mood");
+  up: |
+    ALTER TABLE public.people ALTER COLUMN mood DROP DEFAULT;
+    ALTER TYPE public."Mood" RENAME TO "Mood_sqldef_old";
+    CREATE TYPE public."Mood" AS ENUM ('ok');
+    ALTER TABLE public.people ALTER COLUMN mood TYPE public."Mood" USING mood::text::public."Mood";
+    DROP TYPE public."Mood_sqldef_old";
+    ALTER TABLE public.people ALTER COLUMN mood SET DEFAULT 'ok';
+  down: |
+    ALTER TYPE public."Mood" ADD VALUE 'sad' BEFORE 'ok';
+
 RemoveEnumValueUsedByPartitionKey:
   legacy_ignore_quotes: false
   current: |
@@ -1154,44 +1302,17 @@ RemoveEnumValueWithoutDdlTransaction:
     -- Skipped: DROP TYPE public.mood_sqldef_old;
   down: ""
 
-RemoveEnumValueWithColumnReplacedInView:
-  legacy_ignore_quotes: false
-  current: |
-    CREATE TYPE mood AS ENUM ('sad', 'ok');
-    CREATE TABLE people (id bigint, mood mood);
-    CREATE VIEW moods AS SELECT id, mood FROM people;
-  desired: |
-    CREATE TYPE mood AS ENUM ('ok');
-    CREATE TABLE people (id bigint, m mood);
-    CREATE VIEW moods AS SELECT id, m AS mood FROM people;
-  up: |
-    DROP VIEW public.moods;
-    ALTER TYPE public.mood RENAME TO mood_sqldef_old;
-    CREATE TYPE public.mood AS ENUM ('ok');
-    ALTER TABLE public.people ADD COLUMN m mood;
-    CREATE VIEW moods AS SELECT id, m AS mood FROM people;
-    ALTER TABLE public.people DROP COLUMN mood;
-    DROP TYPE public.mood_sqldef_old;
-  down: |
-    ALTER TYPE public.mood ADD VALUE 'sad' BEFORE 'ok';
-    ALTER TABLE public.people ADD COLUMN mood mood;
-    CREATE OR REPLACE VIEW moods AS SELECT id, mood FROM people;
-    ALTER TABLE public.people DROP COLUMN "m";
-
 RemoveEnumValueWithQuotedSchema:
   legacy_ignore_quotes: false
   current: |
     CREATE SCHEMA "S";
     CREATE TYPE "S"."Mood" AS ENUM ('sad', 'ok');
     CREATE TABLE "S".people (id bigint, mood "S"."Mood" DEFAULT 'ok', CONSTRAINT mood_check CHECK (mood <> 'ok' OR id > 0));
-    CREATE VIEW "S".ok_people AS SELECT id FROM "S".people WHERE mood = 'ok';
   desired: |
     CREATE SCHEMA "S";
     CREATE TYPE "S"."Mood" AS ENUM ('ok');
     CREATE TABLE "S".people (id bigint, mood "S"."Mood" DEFAULT 'ok', CONSTRAINT mood_check CHECK (mood <> 'ok' OR id > 0));
-    CREATE VIEW "S".ok_people AS SELECT id FROM "S".people WHERE mood = 'ok';
   up: |
-    DROP VIEW "S".ok_people;
     ALTER TABLE "S".people ALTER COLUMN mood DROP DEFAULT;
     ALTER TABLE "S".people DROP CONSTRAINT mood_check;
     ALTER TYPE "S"."Mood" RENAME TO "Mood_sqldef_old";
@@ -1200,7 +1321,6 @@ RemoveEnumValueWithQuotedSchema:
     DROP TYPE "S"."Mood_sqldef_old";
     ALTER TABLE "S".people ALTER COLUMN mood SET DEFAULT 'ok';
     ALTER TABLE "S".people ADD CONSTRAINT mood_check CHECK (mood <> 'ok' OR id > 0);
-    CREATE VIEW "S".ok_people AS SELECT id FROM "S".people WHERE mood = 'ok';
   down: |
     ALTER TYPE "S"."Mood" ADD VALUE 'sad' BEFORE 'ok';
 
@@ -1235,51 +1355,25 @@ RemoveEnumValueUsedByCheckOfQuotedColumnInLegacyMode:
     -- Skipped: DROP TYPE "public"."mood_sqldef_old";
   down: ""
 
-RemoveEnumValueUsedByViewOfPolicy:
-  legacy_ignore_quotes: false
-  current: |
-    CREATE TYPE mood AS ENUM ('sad', 'ok');
-    CREATE TABLE people (id bigint, mood mood);
-    CREATE TABLE notes (person bigint);
-    CREATE VIEW ok_ids AS SELECT id FROM people WHERE mood = 'ok';
-    CREATE POLICY notes_policy ON notes USING (EXISTS (SELECT 1 FROM ok_ids WHERE id = person));
-  desired: |
-    CREATE TYPE mood AS ENUM ('ok');
-    CREATE TABLE people (id bigint, mood mood);
-    CREATE TABLE notes (person bigint);
-    CREATE VIEW ok_ids AS SELECT id FROM people WHERE mood = 'ok';
-    CREATE POLICY notes_policy ON notes USING (EXISTS (SELECT 1 FROM ok_ids WHERE id = person));
-  up: |
-    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
-    -- Skipped: CREATE TYPE public.mood AS ENUM ('ok');
-    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
-    -- Skipped: DROP TYPE public.mood_sqldef_old;
-  down: ""
-
 RemoveEnumValueWithTypeRenameAndDependentObjects:
   legacy_ignore_quotes: false
   current: |
     CREATE TYPE mood AS ENUM ('sad', 'ok');
     CREATE TABLE people (label text, CONSTRAINT label_check CHECK (label::mood = 'ok'));
-    CREATE VIEW oks AS SELECT label FROM people WHERE label::mood = 'ok';
   desired: |
     CREATE TYPE feeling /* @renamed from=mood */ AS ENUM ('ok');
     CREATE TABLE people (label text, CONSTRAINT label_check CHECK (label::feeling = 'ok'));
-    CREATE VIEW oks AS SELECT label FROM people WHERE label::feeling = 'ok';
   up: |
     ALTER TYPE public.mood RENAME TO feeling;
-    DROP VIEW public.oks;
     ALTER TABLE public.people DROP CONSTRAINT label_check;
     ALTER TYPE public.feeling RENAME TO feeling_sqldef_old;
     CREATE TYPE public.feeling AS ENUM ('ok');
     DROP TYPE public.feeling_sqldef_old;
     ALTER TABLE public.people ADD CONSTRAINT label_check CHECK (label::feeling = 'ok');
-    CREATE VIEW oks AS SELECT label FROM people WHERE label::feeling = 'ok';
   down: |
     CREATE TYPE mood AS ENUM ('sad', 'ok');
     ALTER TABLE public.people DROP CONSTRAINT label_check;
     ALTER TABLE public.people ADD CONSTRAINT label_check CHECK (label::mood = 'ok');
-    CREATE OR REPLACE VIEW oks AS SELECT label FROM people WHERE label::mood = 'ok';
     DROP TYPE public.feeling;
 
 RemoveEnumValueOfTypeWithSameNameInDifferentSchema:

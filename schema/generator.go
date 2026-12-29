@@ -2767,43 +2767,27 @@ func (g *Generator) appendColumnTypeChange(ddls []statement, table QualifiedName
 	if desired := g.findTableByName(g.desiredTables, table); desired != nil && !desired.renamedFrom.IsEmpty() {
 		tables = append(tables, g.normalizeOldObjectName(desired.renamedFrom, table))
 	}
-	ddls = g.dropViewsReading(ddls, func(view *View, deps []string) bool {
-		return slices.ContainsFunc(tables, func(t QualifiedName) bool {
-			return slices.Contains(deps, normalizeNameKey(t, g.defaultSchema, g.mode, g.legacyIgnoreQuotes, g.config.MysqlLowerCaseTableNames)) && g.viewReadsColumn(view, t, column)
-		})
-	}, "column", column.Name)
-	return append(ddls, statements...)
-}
-
-// viewsReading returns the current views that reads holds for, given their dependencies, and the
-// views that depend on those. It returns the dependencies of all views too.
-func (g *Generator) viewsReading(reads func(view *View, deps []string) bool) ([]*View, map[string][]string) {
 	viewDeps := map[string][]string{}
-	reading := map[string]bool{}
+	dropped := map[string]bool{}
 	for _, view := range g.currentViews {
 		key := g.viewKey(view)
-		viewDeps[key] = g.viewDependencies(view)
-		reading[key] = reads(view, viewDeps[key])
+		viewDeps[key] = extractViewDependencies(view.definition, g.defaultSchema, g.mode, g.legacyIgnoreQuotes, g.config.MysqlLowerCaseTableNames)
+		dropped[key] = slices.ContainsFunc(tables, func(t QualifiedName) bool {
+			return slices.Contains(viewDeps[key], normalizeNameKey(t, g.defaultSchema, g.mode, g.legacyIgnoreQuotes, g.config.MysqlLowerCaseTableNames)) && g.viewReadsColumn(view, t, column)
+		})
 	}
-	for grown := true; grown; {
-		grown = false
+	for changed := true; changed; {
+		changed = false
 		for key, deps := range util.CanonicalMapIter(viewDeps) {
-			if !reading[key] && slices.ContainsFunc(deps, func(dep string) bool { return reading[dep] }) {
-				reading[key] = true
-				grown = true
+			if !dropped[key] && slices.ContainsFunc(deps, func(dep string) bool { return dropped[dep] }) {
+				dropped[key] = true
+				changed = true
 			}
 		}
 	}
-	views := slices.DeleteFunc(slices.Clone(g.currentViews), func(view *View) bool { return !reading[g.viewKey(view)] })
-	return views, viewDeps
-}
-
-// dropViewsReading appends the drops of viewsReading. They are created again from the desired
-// schema. changed names what changes under the views, for the log.
-func (g *Generator) dropViewsReading(ddls []statement, reads func(view *View, deps []string) bool, changed ...any) []statement {
-	dependents, viewDeps := g.viewsReading(reads)
+	dependents := slices.DeleteFunc(slices.Clone(g.currentViews), func(view *View) bool { return !dropped[g.viewKey(view)] })
 	if len(dependents) == 0 {
-		return ddls
+		return append(ddls, statements...)
 	}
 	// Sorted in reverse, so that dropping it backward keeps the order of independent views
 	slices.Reverse(dependents)
@@ -2820,14 +2804,10 @@ func (g *Generator) dropViewsReading(ddls []statement, reads func(view *View, de
 		g.forgetViewMetadata(view)
 		g.currentViews = slices.DeleteFunc(g.currentViews, func(v *View) bool { return v == view })
 		g.recreatedViews[g.viewKey(view)] = recreatedView{view: view}
-		slog.Warn("A view is dropped and created again to change a type it reads. Privileges of roles that sqldef does not manage are not restored.",
-			append([]any{"view", view.name.RawString()}, changed...)...)
+		slog.Warn("A view is dropped and created again to change the type of a column it reads. Privileges of roles that sqldef does not manage are not restored.",
+			"view", view.name.RawString(), "column", column.Name)
 	}
-	return ddls
-}
-
-func (g *Generator) viewDependencies(view *View) []string {
-	return extractViewDependencies(view.definition, g.defaultSchema, g.mode, g.legacyIgnoreQuotes, g.config.MysqlLowerCaseTableNames)
+	return append(ddls, statements...)
 }
 
 func (g *Generator) viewKey(view *View) string {
@@ -4562,11 +4542,25 @@ func (g *Generator) forgetViewMetadata(view *View) {
 	g.currentPrivileges = slices.DeleteFunc(g.currentPrivileges, func(priv *GrantPrivilege) bool {
 		return priv.objectType == "TABLE" && g.qualifiedNamesEqual(priv.tableName, view.name)
 	})
-	g.forgetComments(func(objectType string, name QualifiedName, _ Ident) bool {
-		switch objectType {
-		case "OBJECT_VIEW", "OBJECT_TABLE", "OBJECT_COLUMN", "OBJECT_TRIGGER":
-			return g.qualifiedNamesEqual(name, view.name)
+	g.currentComments = slices.DeleteFunc(g.currentComments, func(comment *Comment) bool {
+		// The name of the object, or of the table or view it is on, without the schema it may omit
+		objectName := func(parts []Ident) QualifiedName {
+			if len(parts) == 1 {
+				return QualifiedName{Name: parts[0]}
+			}
+			return QualifiedName{Schema: parts[0], Name: parts[1]}
+		}
+		switch comment.comment.ObjectType {
+		case "OBJECT_VIEW", "OBJECT_TABLE":
+			return g.qualifiedNamesEqual(objectName(normalizeCommentObject(&comment.comment, g.mode, g.defaultSchema)), view.name)
+		case "OBJECT_COLUMN":
+			parts := normalizeCommentObject(&comment.comment, g.mode, g.defaultSchema)
+			return g.qualifiedNamesEqual(objectName(parts[:len(parts)-1]), view.name)
+		case "OBJECT_TRIGGER":
+			// The trigger's name comes first
+			return g.qualifiedNamesEqual(objectName(normalizeCommentObject(&comment.comment, g.mode, g.defaultSchema)[1:]), view.name)
 		case "OBJECT_INDEX":
+			name := objectName(normalizeCommentObject(&comment.comment, g.mode, g.defaultSchema))
 			return slices.ContainsFunc(indexes, func(index Index) bool {
 				return g.qualifiedNamesEqual(name, QualifiedName{Schema: view.name.Schema, Name: index.name})
 			})
