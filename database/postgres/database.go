@@ -60,14 +60,16 @@ func (d *PostgresDatabase) SetGeneratorConfig(config database.GeneratorConfig) {
 	}
 	config.PostgresDefaultOperatorClasses = d.defaultOpclasses
 	config.PostgresDatePartIsExtractAlias = false
+	config.PostgresSetExpression = false
 	var serverVersionNum int
 	if err := d.db.QueryRow("SHOW server_version_num").Scan(&serverVersionNum); err != nil {
 		slog.Warn(
-			"Failed to get PostgreSQL server_version_num; EXTRACT and date_part are compared as different expressions",
+			"Failed to get PostgreSQL server_version_num; EXTRACT and date_part are compared as different expressions, and generated columns are recreated to change their expressions",
 			"error", err,
 		)
 	} else {
 		config.PostgresDatePartIsExtractAlias = datePartIsExtractAlias(serverVersionNum)
+		config.PostgresSetExpression = serverVersionNum >= setExpressionVersionNum
 		slog.Debug(
 			"Determined whether date_part is an alias of EXTRACT",
 			"server_version_num", serverVersionNum,
@@ -82,6 +84,8 @@ func (d *PostgresDatabase) SetGeneratorConfig(config database.GeneratorConfig) {
 
 // PostgreSQL 14 changed EXTRACT to return numeric, while date_part still returns double precision.
 const extractReturnsNumericVersionNum = 140000
+
+const setExpressionVersionNum = 170000
 
 func datePartIsExtractAlias(serverVersionNum int) bool {
 	return serverVersionNum < extractReturnsNumericVersionNum
@@ -1298,6 +1302,9 @@ func (d *PostgresDatabase) buildExportTableDDL(components TableDDLComponents) st
 		if col.IdentityGeneration != "" {
 			fmt.Fprintf(&queryBuilder, " GENERATED %s AS IDENTITY", col.IdentityGeneration)
 		}
+		if col.GeneratedExpr != "" {
+			fmt.Fprintf(&queryBuilder, " GENERATED ALWAYS AS (%s) %s", col.GeneratedExpr, col.GeneratedType)
+		}
 		if check, ok := inlineChecks[col.Name]; ok {
 			fmt.Fprintf(&queryBuilder, " CONSTRAINT %s %s", d.quoteIdentifierIfNeeded(check.Name), check.Definition)
 		}
@@ -1377,6 +1384,8 @@ type column struct {
 	Default            string
 	IsAutoIncrement    bool
 	IdentityGeneration string
+	GeneratedExpr      string
+	GeneratedType      string // "STORED" or "VIRTUAL"
 	Collation          string
 	StatisticsTarget   *int // nil is the system default
 }
@@ -1780,6 +1789,8 @@ func (d *PostgresDatabase) getColumnsForTables(tableNames []string) (map[string]
 	  n.nspname || '.' || c.relname AS qualified_table_name,
 	  f.attname,
 	  CASE WHEN f.attgenerated = '' THEN pg_get_expr(d.adbin, d.adrelid) END,
+	  CASE WHEN f.attgenerated <> '' THEN pg_get_expr(d.adbin, d.adrelid) END,
+	  CASE f.attgenerated WHEN 's' THEN 'STORED' WHEN 'v' THEN 'VIRTUAL' END,
 	  -- information_schema says NO for a column of a NOT NULL domain, which itself is nullable
 	  CASE WHEN f.attnotnull THEN 'NO' ELSE 'YES' END,
 	  CASE
@@ -1857,9 +1868,9 @@ func (d *PostgresDatabase) getColumnsForTables(tableNames []string) (map[string]
 	for rows.Next() {
 		col := column{}
 		var tableName, colName, isNullable, dataType, formattedDataType string
-		var colDefault, idGen, collation, ownedSequence *string
+		var colDefault, generatedExpr, generatedType, idGen, collation, ownedSequence *string
 		var relName string
-		err = rows.Scan(&tableName, &colName, &colDefault, &isNullable, &dataType, &formattedDataType, &idGen, &collation, &ownedSequence, &relName, &col.StatisticsTarget)
+		err = rows.Scan(&tableName, &colName, &colDefault, &generatedExpr, &generatedType, &isNullable, &dataType, &formattedDataType, &idGen, &collation, &ownedSequence, &relName, &col.StatisticsTarget)
 		if err != nil {
 			return nil, err
 		}
@@ -1879,6 +1890,10 @@ func (d *PostgresDatabase) getColumnsForTables(tableNames []string) (map[string]
 		col.Nullable = isNullable == "YES"
 		col.dataType = dataType
 		col.formattedDataType = formattedDataType
+		if generatedExpr != nil && generatedType != nil {
+			col.GeneratedExpr = *generatedExpr
+			col.GeneratedType = *generatedType
+		}
 		if idGen != nil {
 			col.IdentityGeneration = *idGen
 		}
@@ -2565,7 +2580,7 @@ func (d *PostgresDatabase) getPrivilegeDefsForTables(tableNames []string) (map[s
 				at.attname
 			FROM pg_class c
 			JOIN pg_namespace n ON n.oid = c.relnamespace
-			JOIN pg_attribute at ON at.attrelid = c.oid AND at.attacl IS NOT NULL,
+			JOIN pg_attribute at ON at.attrelid = c.oid AND at.attacl IS NOT NULL AND NOT at.attisdropped,
 			LATERAL aclexplode(at.attacl) AS acl
 			WHERE n.nspname || '.' || c.relname = ANY($1::text[])
 			AND acl.grantee <> c.relowner

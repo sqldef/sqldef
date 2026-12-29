@@ -97,6 +97,11 @@ type GeneratorConfig struct {
 	// PostgreSQL's version numbering and semantics.
 	// False in offline mode and when the server version cannot be determined.
 	PostgresDatePartIsExtractAlias bool
+
+	// PostgreSQL-specific: whether ALTER COLUMN ... SET EXPRESSION exists, as of PostgreSQL 17.
+	// Without it, a generated column is dropped and added again to change its expression.
+	// False in offline mode and when the server version cannot be determined.
+	PostgresSetExpression bool
 }
 
 type ManageObjectRule struct {

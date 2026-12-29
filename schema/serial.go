@@ -251,7 +251,7 @@ func (g *Generator) appendSerialTypeChange(ddls []statement, currentTable *Table
 	if alter {
 		change = append(change, alterSequenceStatement{d: g.dialect, sequence: sequence, options: []string{"AS " + cmp.Or(declaredType, underlyingType)}})
 	}
-	return g.appendColumnTypeChange(ddls, currentTable.name, current.name, change...)
+	return g.appendColumnChange(ddls, currentTable.name, current.name, change...)
 }
 
 // sequenceUser is something that needs a sequence: a column, or else a view or a domain.

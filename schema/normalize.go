@@ -380,6 +380,34 @@ func normalizeTrimFunction(e *parser.FuncExpr, exprs parser.SelectExprs) (parser
 	}
 }
 
+// expandVariadicArray returns the arguments of a call with the array of its VARIADIC argument
+// expanded. PostgreSQL writes jsonb_extract_path(j, 'a', 'b') as jsonb_extract_path(j, VARIADIC
+// ARRAY['a', 'b']), and the parser drops the VARIADIC. These are the functions of pg_catalog it does
+// so for: a VARIADIC "any" keeps its arguments, for which an array means something else.
+func expandVariadicArray(call *parser.FuncExpr, args parser.SelectExprs) parser.SelectExprs {
+	if !call.Qualifier.IsEmpty() && !parser.IsPgCatalog(call.Qualifier) || len(args) == 0 {
+		return args
+	}
+	switch strings.ToLower(call.Name.Name) {
+	case "json_extract_path", "json_extract_path_text", "jsonb_extract_path", "jsonb_extract_path_text":
+	default:
+		return args
+	}
+	last, ok := args[len(args)-1].(*parser.AliasedExpr)
+	if !ok {
+		return args
+	}
+	array, ok := last.Expr.(*parser.ArrayConstructor)
+	if !ok {
+		return args
+	}
+	expanded := slices.Clone(args[:len(args)-1])
+	for _, element := range array.Elements {
+		expanded = append(expanded, &parser.AliasedExpr{Expr: element})
+	}
+	return expanded
+}
+
 // forComparison is on when comparing and off when generating DDL; see normalizeComparisonExpr.
 func normalizeCheckExprWith(expr parser.Expr, mode GeneratorMode, forComparison bool) parser.Expr {
 	recur := func(expr parser.Expr, mode GeneratorMode) parser.Expr {
@@ -431,7 +459,8 @@ func normalizeCheckExprWith(expr parser.Expr, mode GeneratorMode, forComparison 
 			//       ARRAY['a'::varchar::text]   -> ARRAY['a'::varchar] (after stripping ::text on element)
 			// Empty arrays (ARRAY[]) need the typecast or PostgreSQL can't determine the type.
 			normalizedExpr := recur(e.Expr, mode)
-			if arrayConstructor, isArrayConstructor := normalizedExpr.(*parser.ArrayConstructor); isArrayConstructor {
+			// (ARRAY[...])::text[] is ARRAY[...]::text[]
+			if arrayConstructor, isArrayConstructor := unwrapParenExpr(normalizedExpr).(*parser.ArrayConstructor); isArrayConstructor {
 				// The DDL keeps the cast, which castArrayElements may move onto elements that print without it
 				if _, isArrayType := arrayElementType(e.Type); isArrayType && len(arrayConstructor.Elements) > 0 && forComparison {
 					return recur(castArrayElements(arrayConstructor, e.Type, mode), mode)
@@ -545,6 +574,9 @@ func normalizeCheckExprWith(expr parser.Expr, mode GeneratorMode, forComparison 
 			}
 			return arg
 		})
+		if mode == GeneratorModePostgres && forComparison {
+			normalizedExprs = expandVariadicArray(e, normalizedExprs)
+		}
 		if normalized, ok := normalizeTrimFunction(e, normalizedExprs); ok {
 			return normalized
 		}

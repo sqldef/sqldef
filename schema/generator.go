@@ -782,6 +782,10 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 		// Use sorted columns to ensure deterministic DDL ordering
 		// Drop columns in reverse order (last column first) to be more intuitive
 		sortedColumns := getSortedColumns(currentTable.columns)
+		if g.mode == GeneratorModePostgres {
+			// PostgreSQL refuses to drop a column that a generated column reads
+			sortColumnsGeneratedLast(sortedColumns)
+		}
 		for _, column := range slices.Backward(sortedColumns) {
 			if g.findColumnByName(desiredTable.columns, column.name) != nil {
 				continue // Column is expected to exist.
@@ -1128,7 +1132,14 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 	ddls := []statement{}
 	mergedIndexes := desired.table.indexes
 	var indexPlan *postgresIndexMatchPlan
+	var heldBackColumns map[string]*Column
 	if g.mode == GeneratorModePostgres {
+		table := g.findTableByName(g.currentTables, currentTable.name)
+		releaseDDLs, heldBack, err := g.releasePostgresGeneratedColumns(table, &desired.table)
+		if err != nil {
+			return nil, nil, err
+		}
+		ddls, heldBackColumns, currentTable = releaseDDLs, heldBack, *table
 		g.postgresCheckMatchPlan(&currentTable, &desired.table)
 		indexPlan = g.postgresTableIndexPlan(&currentTable)
 		mergedIndexes = slices.Clone(desired.table.indexes)
@@ -1139,11 +1150,18 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 	for _, col := range desired.table.columns {
 		desiredColumns[col.position] = col
 	}
+	if g.mode == GeneratorModePostgres {
+		// A generated column may read a column after it, which has to exist first
+		sortColumnsGeneratedLast(desiredColumns)
+	}
 
 	// Examine each column
 	for _, desiredColumnPtr := range desiredColumns {
 		// deep copy to avoid modifying the original
 		desiredColumn := *desiredColumnPtr
+		if kept, ok := heldBackColumns[desiredColumn.name.Name]; ok {
+			desiredColumn = keepHeldBackColumn(*kept, desiredColumn)
+		}
 
 		if !desiredColumn.renamedFrom.IsEmpty() {
 			// Check for conflict: can't rename a column if the old name still exists
@@ -1188,7 +1206,7 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 					if isPostgresSerialType(renameFromColumn.typeName) && isPostgresSerialType(desiredColumn.typeName) {
 						ddls = g.appendSerialTypeChange(ddls, &currentTable, *renameFromColumn, desired.table.name, desiredColumn, sequence)
 					} else if !g.haveSameDataType(*renameFromColumn, desiredColumn) || !g.haveSameColumnCollation(*renameFromColumn, desiredColumn) {
-						ddls = g.appendColumnTypeChange(ddls, currentTable.name, renameFromColumn.name,
+						ddls = g.appendColumnChange(ddls, currentTable.name, renameFromColumn.name,
 							g.alterTable(desired.table.name, alterColumnTypeAction{column: g.withKeptCollation(*renameFromColumn, desiredColumn)}))
 					}
 
@@ -1208,6 +1226,8 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 						}
 						ddls = append(ddls, g.alterTable(desired.table.name, action))
 					}
+
+					ddls = g.appendGeneratedColumnExpression(ddls, &currentTable, &desired.table, renameFromColumn, &desiredColumn)
 				case GeneratorModeMysql:
 					// MySQL uses CHANGE COLUMN for rename
 					action, err := g.changeColumn(renameFromColumn.name, desiredColumn, true, columnPosition{})
@@ -1377,7 +1397,7 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 							ddls = append(ddls, g.alterTable(desired.table.name, alterColumnDefaultAction{column: desiredColumn.name}))
 						}
 						// Change type - use desiredColumn for escaping to match user's quote style
-						ddls = g.appendColumnTypeChange(ddls, currentTable.name, currentColumn.name,
+						ddls = g.appendColumnChange(ddls, currentTable.name, currentColumn.name,
 							g.alterTable(desired.table.name, alterColumnTypeAction{column: g.withKeptCollation(*currentColumn, desiredColumn), using: usingClause}))
 					}
 				}
@@ -1439,6 +1459,8 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 					}
 					ddls = append(ddls, g.alterTable(desired.table.name, action))
 				}
+
+				ddls = g.appendGeneratedColumnExpression(ddls, &currentTable, &desired.table, currentColumn, &desiredColumn)
 
 				// TODO: support adding a column's `references`
 			case GeneratorModeMssql:
@@ -2745,11 +2767,11 @@ func (g *Generator) createView(view View, orReplace bool) statement {
 	return inputStatement{statement: ddl}
 }
 
-// appendColumnTypeChange appends the statements that change the type of a column. PostgreSQL
-// refuses to change the type of a column that a view reads, so the views that read it, and the
+// appendColumnChange appends the statements that change the type of a column or drop it. PostgreSQL
+// refuses to do so to a column that a view reads, so the views that read it, and the
 // views that depend on those, are dropped first and created again from the desired schema. Without
 // drops, the change is left to fail as before, since a view may only seem to read the column.
-func (g *Generator) appendColumnTypeChange(ddls []statement, table QualifiedName, column Ident, statements ...statement) []statement {
+func (g *Generator) appendColumnChange(ddls []statement, table QualifiedName, column Ident, statements ...statement) []statement {
 	if g.mode != GeneratorModePostgres || !g.config.EnableDrop {
 		return append(ddls, statements...)
 	}
@@ -2795,7 +2817,7 @@ func (g *Generator) appendColumnTypeChange(ddls []statement, table QualifiedName
 		g.forgetViewMetadata(view)
 		g.currentViews = slices.DeleteFunc(g.currentViews, func(v *View) bool { return v == view })
 		g.recreatedViews[g.viewKey(view)] = recreatedView{view: view}
-		slog.Warn("A view is dropped and created again to change the type of a column it reads. Privileges of roles that sqldef does not manage are not restored.",
+		slog.Warn("A view is dropped and created again to change a column it reads. Privileges of roles that sqldef does not manage are not restored.",
 			"view", view.name.RawString(), "column", column.Name)
 	}
 	return append(ddls, statements...)
@@ -4069,7 +4091,7 @@ func (d dialect) generateColumnDefinition(column Column, enableUnique bool) (str
 		if column.autoIncrement {
 			return "", fmt.Errorf("%s in column: %#v", "The AUTO_INCREMENT attribute cannot be used in a generated column definition.", column)
 		}
-		definition += "GENERATED ALWAYS AS (" + column.generated.expr + ") "
+		definition += "GENERATED ALWAYS AS (" + d.generatedColumnExpr(column.generated) + ") "
 		switch column.generated.generatedType {
 		case GeneratedTypeVirtual:
 			definition += "VIRTUAL "

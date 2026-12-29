@@ -360,7 +360,7 @@ func (tc *typeContext) resolveNode(expr parser.Expr, scope columnScope) (parser.
 		return tc.resolveNode(&parser.CastExpr{Expr: e.Expr, Type: e.Type}, scope)
 	case *parser.CastExpr:
 		elementType, isArrayType := arrayElementType(e.Type)
-		if array, ok := e.Expr.(*parser.ArrayConstructor); ok && isArrayType && len(array.Elements) > 0 {
+		if array, ok := unwrapParenExpr(e.Expr).(*parser.ArrayConstructor); ok && isArrayType && len(array.Elements) > 0 {
 			if to, ok := tc.castType(e.Type); ok {
 				// PostgreSQL casts the elements of ARRAY[...]::t[] to t, each but those of t already
 				resolved := &parser.ArrayConstructor{Elements: util.TransformSlice(array.Elements, func(element parser.Expr) parser.Expr {
@@ -803,7 +803,7 @@ func (g *Generator) resolveTableExpressionTypes(tc *typeContext, table *Table) {
 	add := func(expr parser.Expr) {
 		if expr != nil && hashableExpr(expr) {
 			g.typedExprs[expr] = resolveForms(tc, func() parser.Expr {
-				resolved, _ := tc.resolve(expr, scope)
+				resolved, _ := tc.resolve(tc.asStored(expr), scope)
 				return resolved
 			})
 		}
@@ -811,6 +811,9 @@ func (g *Generator) resolveTableExpressionTypes(tc *typeContext, table *Table) {
 	for _, column := range util.CanonicalMapIter(table.columns) {
 		if column.check != nil {
 			add(column.check.definition)
+		}
+		if column.generated != nil {
+			add(column.generated.exprAST)
 		}
 	}
 	for _, check := range table.checks {
@@ -881,8 +884,8 @@ func (g *Generator) typedViews(a, b parser.SelectStatement) (parser.SelectStatem
 }
 
 // extractAsDatePart rewrites EXTRACT(field FROM source) to date_part('field', source), as PostgreSQL
-// before 14 does when it parses a view
-func extractAsDatePart(definition parser.SelectStatement) parser.SelectStatement {
+// before 14 does when it parses a view or an expression
+func extractAsDatePart[T any](tree T) T {
 	var rewrite func(expr parser.Expr) parser.Expr
 	rewrite = func(expr parser.Expr) parser.Expr {
 		expr = mapChildExprs(expr, rewrite)
@@ -895,7 +898,28 @@ func extractAsDatePart(definition parser.SelectStatement) parser.SelectStatement
 			&parser.AliasedExpr{Expr: extract.Source},
 		}}
 	}
-	return copyTree(reflect.ValueOf(&definition).Elem(), replaceExprs(rewrite)).Interface().(parser.SelectStatement)
+	return copyTree(reflect.ValueOf(&tree).Elem(), replaceExprs(rewrite)).Interface().(T)
+}
+
+// asStored returns an expression of a table as PostgreSQL writes it back, types aside: EXTRACT
+// before PostgreSQL 14 as date_part, and a function of the default schema without its schema,
+// unless a built-in one has its name
+func (tc *typeContext) asStored(expr parser.Expr) parser.Expr {
+	if tc.g.config.PostgresDatePartIsExtractAlias {
+		expr = extractAsDatePart(expr)
+	}
+	var unqualify func(expr parser.Expr) parser.Expr
+	unqualify = func(expr parser.Expr) parser.Expr {
+		expr = mapChildExprs(expr, unqualify)
+		call, ok := expr.(*parser.FuncExpr)
+		if !ok || call.Qualifier.IsEmpty() || tc.functionKey(call.Qualifier) != tc.g.defaultSchema || pgcatalog.IsBuiltinFunction(tc.functionKey(call.Name)) {
+			return expr
+		}
+		unqualified := *call
+		unqualified.Qualifier = Ident{}
+		return &unqualified
+	}
+	return unqualify(expr)
 }
 
 func (g *Generator) viewForms(definition parser.SelectStatement) typedForms[parser.SelectStatement] {

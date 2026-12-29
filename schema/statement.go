@@ -835,6 +835,28 @@ func (a alterColumnDefaultAction) render(d dialect) string {
 	return fmt.Sprintf("ALTER COLUMN %s SET %s", d.escapeSQLIdent(a.column), mustRender(d.generateDefaultDefinition(*a.defaultDef)))
 }
 
+// dropExpressionAction makes a stored generated column a regular one. The column keeps its values,
+// but new rows no longer get theirs. enable_drop gates it as a schema exported before sqldef knew
+// the expressions would otherwise drop them all.
+type dropExpressionAction struct {
+	removal
+	column Ident
+}
+
+func (a dropExpressionAction) render(d dialect) string {
+	return fmt.Sprintf("ALTER COLUMN %s DROP EXPRESSION", d.escapeSQLIdent(a.column))
+}
+
+type setExpressionAction struct {
+	additive
+	column    Ident
+	generated *Generated
+}
+
+func (a setExpressionAction) render(d dialect) string {
+	return fmt.Sprintf("ALTER COLUMN %s SET EXPRESSION AS (%s)", d.escapeSQLIdent(a.column), d.generatedColumnExpr(a.generated))
+}
+
 type dropIdentityAction struct {
 	additive
 	column Ident
