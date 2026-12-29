@@ -3732,10 +3732,12 @@ func TestPsqldefCommentsWithHash(t *testing.T) {
 	mustPgExec(testDatabaseName, "CREATE TABLE items (a integer, b integer);")
 	assertApplyOutputWithEnableDrop(t, `# items
 CREATE TABLE items ( # the table
-  a integer, # the first
+  a integer # 1) the first
+  ,
   # the second
-  b integer # the last (of all)
-);
+  b integer # the last (of all) :)
+) # done :)
+;
 `, nothingModified)
 }
 
@@ -3945,6 +3947,37 @@ CREATE TRIGGER touched AFTER INSERT ON items FOR EACH ROW WHEN (NEW.g > 0) EXECU
 		at := strings.Index(output, statement)
 		assert.Greater(t, at, last, statement+"\n"+output)
 		last = at
+	}
+}
+
+func TestPsqldefRecreateGeneratedColumnInSchemaThatNeedsQuotes(t *testing.T) {
+	resetTestDatabase()
+	schema := `CREATE SCHEMA "App";
+CREATE TABLE "App".items (price integer, total %s GENERATED ALWAYS AS (price) STORED);
+CREATE INDEX "Totals" ON "App".items (total);
+CREATE MATERIALIZED VIEW "App"."Stored" AS SELECT total FROM "App".items;
+CREATE INDEX stored_index ON "App"."Stored" (total);
+`
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "integer")+`ALTER INDEX "App"."Totals" SET (fillfactor = 50);
+ALTER MATERIALIZED VIEW "App"."Stored" SET (fillfactor = 50);
+COMMENT ON MATERIALIZED VIEW "App"."Stored" IS 'stored';
+COMMENT ON COLUMN "App"."Stored".total IS 'total';
+COMMENT ON INDEX "App".stored_index IS 'index';
+`)
+	for _, legacyIgnoreQuotes := range []bool{true, false} {
+		config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: legacyIgnoreQuotes}
+		desired := fmt.Sprintf(schema, map[bool]string{true: "bigint", false: "numeric"}[legacyIgnoreQuotes])
+		output := assertApplyOutputWithConfig(t, desired, config)
+		for _, statement := range []string{
+			`ALTER INDEX "App"."Totals" SET (fillfactor = '50');`,
+			`ALTER MATERIALIZED VIEW "App"."Stored" SET (fillfactor = '50');`,
+			`COMMENT ON MATERIALIZED VIEW "App"."Stored" IS 'stored';`,
+			`COMMENT ON COLUMN "App"."Stored".total IS 'total';`,
+			`COMMENT ON INDEX "App".stored_index IS 'index';`,
+		} {
+			assert.Contains(t, output, statement)
+		}
+		assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, desired, config))
 	}
 }
 

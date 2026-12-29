@@ -88,9 +88,8 @@ type Tokenizer struct {
 	generationStart int
 	generationDepth int
 	// lastTokens are the tokens before the one being read
-	lastTokens [3]int
-	// previousToken is the token that Scan returned last
-	previousToken int
+	lastTokens  [3]int
+	hashContext hashContext
 
 	buf     string
 	bufPos  int
@@ -827,7 +826,7 @@ func (tkn *Tokenizer) Error(err string) {
 func (tkn *Tokenizer) Scan() (int, string) {
 	typ, val := tkn.scan()
 	if typ != COMMENT {
-		tkn.previousToken = typ
+		tkn.hashContext.follow(typ)
 	}
 	return typ, val
 }
@@ -1608,7 +1607,7 @@ func (tkn *Tokenizer) scanDollarQuotedString() (int, string) {
 // isHashOperator reports whether the # just read is an operator. PostgreSQL has no such comments, but
 // psqldef takes them: where no operator can be, and where the rest of the line can do without.
 func (tkn *Tokenizer) isHashOperator() bool {
-	if slices.Contains([]int{0, ';', ',', '('}, tkn.previousToken) {
+	if slices.Contains([]int{0, ';', ',', '('}, tkn.hashContext.previousToken) {
 		return false
 	}
 	if tkn.generationDepth > 0 {
@@ -1619,6 +1618,11 @@ func (tkn *Tokenizer) isHashOperator() bool {
 	if strings.HasPrefix(line, ">") || strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "--") {
 		return true
 	}
+	open := tkn.hashContext.depth
+	if tkn.hashContext.createsTable {
+		// The list of the columns is no expression
+		open--
+	}
 	depth := 0
 	for _, char := range line {
 		switch char {
@@ -1628,11 +1632,36 @@ func (tkn *Tokenizer) isHashOperator() bool {
 			depth--
 		}
 		if depth < 0 {
-			// A comment would hide the end of the expression
-			return true
+			// A comment would hide the end of the expression, if there is one
+			return open > 0
 		}
 	}
 	return false
+}
+
+// hashContext is what tells an operator from a comment
+type hashContext struct {
+	// firstToken is that of the statement, and previousToken the one that Scan returned last
+	firstToken, previousToken int
+	depth                     int
+	createsTable              bool
+}
+
+func (c *hashContext) follow(token int) {
+	switch token {
+	case ';':
+		*c = hashContext{}
+	case '(':
+		c.depth++
+	case ')':
+		c.depth--
+	case TABLE:
+		c.createsTable = c.createsTable || c.depth == 0 && c.firstToken == CREATE
+	}
+	if c.firstToken == 0 && token != ';' {
+		c.firstToken = token
+	}
+	c.previousToken = token
 }
 
 func (tkn *Tokenizer) scanCommentType1(prefix string) (int, string) {
@@ -1814,11 +1843,11 @@ func (tkn *Tokenizer) peekTokens(n int) []peekedToken {
 	savedBufPos := tkn.bufPos
 	savedPeeking := tkn.peeking
 	savedQuoted := tkn.lastIdentifierQuoted
-	savedPrevious := tkn.previousToken
+	savedContext := tkn.hashContext
 
 	defer func() {
 		tkn.peeking = savedPeeking
-		tkn.previousToken = savedPrevious
+		tkn.hashContext = savedContext
 		tkn.lastChar, tkn.lastSize = savedLastChar, savedLastSize
 		tkn.Position = savedPosition
 		tkn.bufPos = savedBufPos
