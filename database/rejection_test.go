@@ -18,7 +18,8 @@ func TestIsRejection(t *testing.T) {
 		{&pq.Error{Code: "55P03"}, false},
 		{&pq.Error{Code: "25P04"}, false},
 		{&pq.Error{Code: "40P01"}, false},
-		{&pq.Error{Code: "57014"}, false},
+		{&pq.Error{Code: "57014"}, true},
+		{&pq.Error{Code: "57P01"}, false},
 		{errors.New("connection reset by peer"), false},
 	} {
 		if got := IsRejection(test.err); got != test.want {

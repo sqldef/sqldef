@@ -254,6 +254,17 @@ func TestPsqldefEnumRecreationWithLockedTable(t *testing.T) {
 	assert.ErrorContains(t, err, "55P03")
 }
 
+func TestPsqldefEnumRecreationBeyondStatementTimeout(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE TABLE t (m mood); INSERT INTO t SELECT 'ok' FROM generate_series(1, 1000000);")
+
+	config := database.GeneratorConfig{PostgresSettings: []string{"SET statement_timeout = '5ms'"}}
+	out, warnings := applyEnumSchema(t, "CREATE TYPE mood AS ENUM ('ok'); CREATE TABLE t (m mood, note text);", config)
+	assert.Contains(t, out, "-- Skipped: CREATE TYPE")
+	assert.Contains(t, out, "ADD COLUMN note text;")
+	assert.Contains(t, warnings, "57014")
+}
+
 func TestPsqldefEnumRecreationNextToOneThatPostgresRejects(t *testing.T) {
 	resetTestDatabase()
 	const table = "CREATE TABLE t (k kind, m mood DEFAULT 'sad', s size);"

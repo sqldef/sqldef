@@ -556,6 +556,8 @@ func IsRejection(err error) bool {
 	}
 	code := state.SQLState()
 	switch code {
+	case "57014": // query_canceled, by a statement_timeout that every run would exceed
+		return true
 	case "55P03", "25P03", "25P04": // the timeouts of a lock, an idle transaction and a transaction
 		return false
 	}
