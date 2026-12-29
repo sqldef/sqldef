@@ -641,3 +641,28 @@ ChangeViewWithBackslashAndDoubleQuoteLiterals:
   down: |
     DROP VIEW v;
     CREATE VIEW v AS select 'x\y' as s from t;
+
+AddColumnsWithReferences:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id integer PRIMARY KEY
+    );
+    CREATE TABLE users (
+      id integer PRIMARY KEY
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id integer PRIMARY KEY
+    );
+    CREATE TABLE users (
+      id integer PRIMARY KEY,
+      account_id integer REFERENCES accounts ON DELETE CASCADE,
+      owner_id integer REFERENCES accounts (id)
+    );
+  up: |
+    ALTER TABLE users ADD COLUMN account_id integer REFERENCES accounts ON DELETE CASCADE;
+    ALTER TABLE users ADD COLUMN owner_id integer REFERENCES accounts (id);
+  down: |
+    ALTER TABLE users DROP COLUMN owner_id;
+    ALTER TABLE users DROP COLUMN account_id;

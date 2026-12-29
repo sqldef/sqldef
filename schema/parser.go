@@ -122,6 +122,7 @@ func parseDDL(mode GeneratorMode, ddl string, stmt parser.Statement, defaultSche
 					indexColumns:       indexColumns,
 					referenceTableName: normalizeQualifiedName(mode, stmt.ForeignKey.ReferenceName, defaultSchema),
 					referenceColumns:   referenceColumns,
+					match:              stmt.ForeignKey.Match.Name,
 					onDelete:           stmt.ForeignKey.OnDelete.Name,
 					onUpdate:           stmt.ForeignKey.OnUpdate.Name,
 					notForReplication:  stmt.ForeignKey.NotForReplication,
@@ -528,12 +529,6 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 		if parsedCol.Type.References.Name.IsEmpty() || isTypeSchema(parsedCol.Type) {
 			continue
 		}
-		// SQLite cannot alter foreign keys. For what the others refer to without the columns, see
-		// resolveInlineReferences and resolveReferenceColumns.
-		if len(parsedCol.Type.ReferenceNames) == 0 && mode == GeneratorModeSQLite3 {
-			continue
-		}
-
 		column := columns[parsedCol.Name.Name]
 
 		// Build the foreign key object
@@ -570,12 +565,20 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 			indexColumns:       indexColumns,
 			referenceTableName: normalizeQualifiedName(mode, parsedCol.Type.References, defaultSchema),
 			referenceColumns:   referenceColumns,
+			match:              parsedCol.Type.ReferenceMatch.Name,
 			onDelete:           parsedCol.Type.ReferenceOnDelete.Name,
 			onUpdate:           parsedCol.Type.ReferenceOnUpdate.Name,
 			notForReplication:  parsedCol.Type.ReferenceNotForReplication,
 			constraintOptions:  constraintOptions,
 		}
-		foreignKeys = append(foreignKeys, foreignKey)
+		if mode == GeneratorModeSQLite3 {
+			column.foreignKey = &foreignKey
+		}
+		// SQLite cannot add a foreign key without its column. For what the others refer to without the
+		// referenced columns, see resolveInlineReferences and resolveReferenceColumns.
+		if mode != GeneratorModeSQLite3 || len(referenceColumns) > 0 {
+			foreignKeys = append(foreignKeys, foreignKey)
+		}
 
 		// Clear the options from the column since it's now represented as a foreign key
 		column.referenceDeferrable = nil
@@ -714,6 +717,7 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 			indexColumns:       indexColumns,
 			referenceTableName: normalizeQualifiedName(mode, foreignKeyDef.ReferenceName, defaultSchema),
 			referenceColumns:   referenceColumns,
+			match:              foreignKeyDef.Match.Name,
 			onDelete:           foreignKeyDef.OnDelete.Name,
 			onUpdate:           foreignKeyDef.OnUpdate.Name,
 			notForReplication:  foreignKeyDef.NotForReplication,

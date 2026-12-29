@@ -4066,3 +4066,44 @@ MovePrimaryKeyToReferencedUniqueColumn:
     ALTER TABLE public.accounts DROP CONSTRAINT accounts_pkey;
     ALTER TABLE public.accounts ADD PRIMARY KEY (id);
     ALTER TABLE public.users ADD FOREIGN KEY (account_id) REFERENCES public.accounts (id);
+
+ChangeMatchTypeOfReference:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int REFERENCES accounts
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int REFERENCES accounts MATCH FULL ON DELETE SET NULL
+    );
+  up: |
+    ALTER TABLE public.users DROP CONSTRAINT users_account_id_fkey;
+    ALTER TABLE public.users ADD CONSTRAINT users_account_id_fkey FOREIGN KEY (account_id) REFERENCES public.accounts (id) MATCH FULL ON DELETE SET NULL;
+  down: |
+    ALTER TABLE public.users DROP CONSTRAINT users_account_id_fkey;
+    ALTER TABLE public.users ADD CONSTRAINT users_account_id_fkey FOREIGN KEY (account_id) REFERENCES public.accounts (id);
+
+KeepReferenceToUndeclaredTableWithoutDrop:
+  legacy_ignore_quotes: false
+  enable_drop: false
+  current: |
+    CREATE TABLE accounts (
+      id int PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int REFERENCES accounts
+    );
+  desired: |
+    CREATE TABLE users (
+      account_id int REFERENCES accounts
+    );
+  up: |
+    -- Skipped: DROP TABLE public.accounts;
+  down: ""

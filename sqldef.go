@@ -103,6 +103,7 @@ func Run(generatorMode schema.GeneratorMode, db database.Database, sqlParser dat
 				log.Fatal(err)
 			}
 			ddls = schema.FilterObjects(ddls, options.Config, generatorMode, defaultSchema)
+			ddls = schema.FilterForeignKeys(ddls, options.Config)
 			ddls = schema.FilterOwners(ddls, options.Config)
 			ddls = schema.FilterPrivileges(ddls, options.Config)
 			ddls = schema.FilterExtensions(ddls, options.Config)

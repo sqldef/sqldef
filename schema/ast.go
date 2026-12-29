@@ -276,8 +276,9 @@ type Column struct {
 	comment                    *Value
 	enumValues                 []string
 	references                 Ident
-	referenceDeferrable        *bool // for Postgres: DEFERRABLE, NOT DEFERRABLE, or nil
-	referenceInitiallyDeferred *bool // for Postgres: INITIALLY DEFERRED, INITIALLY IMMEDIATE, or nil
+	referenceDeferrable        *bool       // for Postgres: DEFERRABLE, NOT DEFERRABLE, or nil
+	referenceInitiallyDeferred *bool       // for Postgres: INITIALLY DEFERRED, INITIALLY IMMEDIATE, or nil
+	foreignKey                 *ForeignKey // for SQLite, which adds a foreign key only with its column
 	identity                   *Identity
 	sequence                   *Sequence
 	generated                  *Generated
@@ -397,6 +398,7 @@ type ForeignKey struct {
 	indexColumns       []Ident
 	referenceTableName QualifiedName
 	referenceColumns   []Ident
+	match              string // MATCH FULL and so on, for PostgreSQL
 	onDelete           string
 	onUpdate           string
 	notForReplication  bool

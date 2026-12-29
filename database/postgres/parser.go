@@ -1301,6 +1301,7 @@ func (p PostgresParser) parseForeignKey(constraint *pgquery.Constraint) (*parser
 		IndexColumns:     idxCols,
 		ReferenceColumns: refCols,
 		ReferenceName:    refName,
+		Match:            parseFkMatch(constraint.FkMatchtype),
 		OnDelete:         p.parseFkAction(constraint.FkDelAction),
 		OnUpdate:         p.parseFkAction(constraint.FkUpdAction),
 		ConstraintOptions: &parser.ConstraintOptions{
@@ -1308,6 +1309,13 @@ func (p PostgresParser) parseForeignKey(constraint *pgquery.Constraint) (*parser
 			InitiallyDeferred: constraint.Initdeferred,
 		},
 	}, nil
+}
+
+func parseFkMatch(match string) parser.Ident {
+	if match == "f" {
+		return parser.NewIdent("MATCH FULL", false)
+	}
+	return parser.Ident{} // MATCH SIMPLE is the default, and PostgreSQL does not implement MATCH PARTIAL
 }
 
 func (p PostgresParser) parseFkAction(action string) parser.Ident {

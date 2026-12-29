@@ -1722,6 +1722,20 @@ func TestPsqldefSkipTablesAlsoSkipsAddForeignKeyToSkippedTable(t *testing.T) {
 	assert.Equal(t, nothingModified, tu.MustExecute(t, "./psqldef", args...))
 }
 
+func TestPsqldefSkipTablesAlsoSkipsExportedForeignKeyToSkippedTable(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+		CREATE TABLE accounts (id bigint PRIMARY KEY);
+		CREATE TABLE users (id bigint, account_id bigint REFERENCES accounts);
+		`)
+	tu.WriteFile("config.yml", "skip_tables: |\n  public\\.accounts\n")
+
+	export := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export", "--config", "config.yml")...)
+	assert.Contains(t, export, "users")
+	assert.NotContains(t, export, "FOREIGN KEY")
+}
+
 func TestPsqldefSkipTablesAlsoSkipsExportedStatisticsTarget(t *testing.T) {
 	resetTestDatabase()
 

@@ -200,10 +200,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 		return nil, err
 	}
 	desiredDDLs = FilterObjects(desiredDDLs, config, mode, defaultSchema)
-	desiredDDLs = slices.DeleteFunc(desiredDDLs, func(ddl DDL) bool {
-		stmt, ok := ddl.(*AddForeignKey)
-		return ok && skipTables([]string{stmt.foreignKey.referenceTableName.RawString()}, config)
-	})
+	desiredDDLs = FilterForeignKeys(desiredDDLs, config)
 	desiredDDLs = FilterSchemas(desiredDDLs, config)
 	desiredDDLs = filterDesiredOwners(desiredDDLs, config)
 	desiredDDLs = FilterPrivileges(desiredDDLs, config)
@@ -1774,6 +1771,10 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 	// Examine each foreign key
 	var generatedForeignKeyNames []Ident
 	for _, desiredForeignKey := range desired.table.foreignKeys {
+		if g.mode == GeneratorModeSQLite3 && desiredForeignKey.inline && g.findColumnByName(currentTable.columns, desiredForeignKey.indexColumns[0]) == nil {
+			continue // Added with its column
+		}
+
 		// Auto-generate constraint name if not specified
 		constraintName := desiredForeignKey.constraintName
 		var matchedCurrentFK *ForeignKey
@@ -4363,39 +4364,36 @@ func (d dialect) generateForeignKeyDefinition(foreignKey ForeignKey) string {
 		definition += fmt.Sprintf("%s ", d.escapeSQLIdent(foreignKey.indexName))
 	}
 
-	var indexColumns, referenceColumns []string
-	for i, column := range foreignKey.indexColumns {
-		escaped := d.escapeSQLIdent(column)
-		if foreignKey.period && i == len(foreignKey.indexColumns)-1 {
-			escaped = "PERIOD " + escaped
-		}
-		indexColumns = append(indexColumns, escaped)
-	}
-	for i, column := range foreignKey.referenceColumns {
-		escaped := d.escapeSQLIdent(column)
-		if foreignKey.period && i == len(foreignKey.referenceColumns)-1 {
-			escaped = "PERIOD " + escaped
-		}
-		referenceColumns = append(referenceColumns, escaped)
-	}
+	return definition + d.generateForeignKeyColumns(foreignKey, foreignKey.indexColumns) + " " + d.generateReferences(foreignKey)
+}
 
-	definition += fmt.Sprintf("(%s) REFERENCES %s ", strings.Join(indexColumns, ", "), d.escapeQualifiedName(foreignKey.referenceTableName))
-	if len(referenceColumns) > 0 {
-		definition += fmt.Sprintf("(%s) ", strings.Join(referenceColumns, ", "))
+// generateReferences generates the REFERENCES clause of a foreign key.
+func (d dialect) generateReferences(foreignKey ForeignKey) string {
+	definition := "REFERENCES " + d.escapeQualifiedName(foreignKey.referenceTableName)
+	if len(foreignKey.referenceColumns) > 0 {
+		definition += " " + d.generateForeignKeyColumns(foreignKey, foreignKey.referenceColumns)
 	}
-
-	if len(foreignKey.onDelete) > 0 {
-		definition += fmt.Sprintf("ON DELETE %s ", foreignKey.onDelete)
+	if d.mode == GeneratorModePostgres && foreignKey.match != "" {
+		definition += " " + foreignKey.match
 	}
-	if len(foreignKey.onUpdate) > 0 {
-		definition += fmt.Sprintf("ON UPDATE %s ", foreignKey.onUpdate)
+	if foreignKey.onDelete != "" {
+		definition += " ON DELETE " + foreignKey.onDelete
 	}
-
+	if foreignKey.onUpdate != "" {
+		definition += " ON UPDATE " + foreignKey.onUpdate
+	}
 	if foreignKey.notForReplication {
-		definition += "NOT FOR REPLICATION "
+		definition += " NOT FOR REPLICATION"
 	}
+	return definition
+}
 
-	return strings.TrimSuffix(definition, " ")
+func (d dialect) generateForeignKeyColumns(foreignKey ForeignKey, columns []Ident) string {
+	escaped := util.TransformSlice(columns, d.escapeSQLIdent)
+	if foreignKey.period {
+		escaped[len(escaped)-1] = "PERIOD " + escaped[len(escaped)-1]
+	}
+	return "(" + strings.Join(escaped, ", ") + ")"
 }
 
 func (d dialect) generateExclusionDefinition(exclusion Exclusion) string {
@@ -7908,6 +7906,12 @@ func (g *Generator) areSameForeignKeys(foreignKeyA ForeignKey, foreignKeyB Forei
 		return false
 	}
 
+	// The other databases ignore or reject MATCH
+	isMatchFull := func(foreignKey ForeignKey) bool { return foreignKey.match == "MATCH FULL" }
+	if g.mode == GeneratorModePostgres && isMatchFull(foreignKeyA) != isMatchFull(foreignKeyB) {
+		return false
+	}
+
 	// Compare ON UPDATE/DELETE actions
 	if g.normalizeReferenceOption(foreignKeyA.onUpdate) != g.normalizeReferenceOption(foreignKeyB.onUpdate) {
 		return false
@@ -8499,7 +8503,7 @@ func FilterTables(ddls []DDL, config database.GeneratorConfig) []DDL {
 		case *AddPrimaryKey:
 			tables = append(tables, stmt.tableName.RawString())
 		case *AddForeignKey:
-			// A current foreign key to a skipped table may be declared in the desired CREATE TABLE
+			// See FilterForeignKeys for the referenced table
 			tables = append(tables, stmt.tableName.RawString())
 		case *AddIndex:
 			tables = append(tables, stmt.tableName.RawString())
@@ -8513,6 +8517,15 @@ func FilterTables(ddls []DDL, config database.GeneratorConfig) []DDL {
 	}
 
 	return filtered
+}
+
+// FilterForeignKeys removes the ALTER TABLE statements that add a foreign key to a skipped table. The current
+// schema keeps them to be compared with the foreign keys that the desired schema declares in CREATE TABLE.
+func FilterForeignKeys(ddls []DDL, config database.GeneratorConfig) []DDL {
+	return slices.DeleteFunc(ddls, func(ddl DDL) bool {
+		stmt, ok := ddl.(*AddForeignKey)
+		return ok && skipTables([]string{stmt.foreignKey.referenceTableName.RawString()}, config)
+	})
 }
 
 func skipTables(tables []string, config database.GeneratorConfig) bool {
@@ -8983,6 +8996,12 @@ func (g *Generator) generateDropTableDDLsWithDependencies(tablesToDrop []*Table)
 
 			// Skip self-referential FKs
 			if g.qualifiedNamesEqual(currentTable.name, fk.referenceTableName) {
+				continue
+			}
+
+			// Without --enable-drop, the referenced table and a foreign key that is still declared stay
+			if desiredTable := g.findTableByName(g.desiredTables, currentTable.name); !g.config.EnableDrop && desiredTable != nil &&
+				(g.findForeignKeyByName(desiredTable.foreignKeys, fk.constraintName) != nil || g.findMatchingDesiredForeignKey(desiredTable.foreignKeys, fk) != nil) {
 				continue
 			}
 
