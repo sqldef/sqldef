@@ -274,7 +274,8 @@ func TestPsqldefEnumRecreationRunsBeforeApplyOnce(t *testing.T) {
 	mustPgExec(testDatabaseName, "CREATE TYPE kind AS ENUM ('a', 'b'); CREATE TYPE mood AS ENUM ('sad', 'ok');"+tables+"INSERT INTO c VALUES (0);")
 
 	tu.WriteFile("schema.sql", "CREATE TYPE kind AS ENUM ('b'); CREATE TYPE mood AS ENUM ('ok');"+tables)
-	tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--enable-drop", "--before-apply", "UPDATE c SET n = n + 1")...)
+	out := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--enable-drop", "--before-apply", "SET search_path = public -- c\n; SET lock_timeout = '9s'; UPDATE c SET n = n + 1")...)
+	assert.Contains(t, out, "BEGIN;\nSET search_path = public -- c\n; SET lock_timeout = '9s'\n")
 	count, err := pgQuery(testDatabaseName, "SELECT n FROM c")
 	require.NoError(t, err)
 	assert.Equal(t, "1", strings.TrimSpace(count))

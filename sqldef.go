@@ -183,7 +183,7 @@ func RunDDLs(generatorMode schema.GeneratorMode, db database.Database, sqlParser
 			return !partial && database.IsRejection(err), err
 		}
 		// The other statements, such as an UPDATE, are committed now
-		beforeApply = strings.Join(options.Config.PostgresSettings, "; ")
+		beforeApply = strings.Join(options.Config.PostgresSettings, "\n; ") // one may end with a -- comment
 		currentDDLs, err = db.ExportDDLs()
 		return false, err
 	}
