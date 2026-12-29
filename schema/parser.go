@@ -442,11 +442,15 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 		// 1. Schema-qualified type names (e.g., "public." for public.mytype) - stored with trailing dot
 		// 2. Simple REFERENCES clause without column names (e.g., "REFERENCES table_name")
 		var references Ident
+		var referenceTableName QualifiedName
 
 		// For simple REFERENCES (without column names), store the table name in references
 		// This is separate from the ForeignKey logic which handles REFERENCES with explicit columns
 		if !parsedCol.Type.References.Name.IsEmpty() && len(parsedCol.Type.ReferenceNames) == 0 {
 			references = parsedCol.Type.References.Name
+			if !strings.HasSuffix(references.Name, ".") {
+				referenceTableName = normalizeQualifiedName(mode, parsedCol.Type.References, defaultSchema)
+			}
 		}
 
 		if mode == GeneratorModePostgres {
@@ -504,6 +508,7 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 			comment:                    parseValue(parsedCol.Type.Comment),
 			enumValues:                 parsedCol.Type.EnumValues,
 			references:                 normalizedTable(mode, references, defaultSchema),
+			referenceTableName:         referenceTableName,
 			referenceDeferrable:        castBoolPtr(parsedCol.Type.ReferenceDeferrable),
 			referenceInitiallyDeferred: castBoolPtr(parsedCol.Type.ReferenceInitDeferred),
 			identity:                   parseIdentity(parsedCol.Type.Identity),

@@ -612,6 +612,34 @@ RenameTableKeepsForeignKeyWithoutColumns:
     ALTER TABLE public.users DROP CONSTRAINT users_ref_id_fkey;
     DROP TABLE public.members;
 
+ForeignKeyWithoutColumnsToAnotherSchemaIsKept:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE SCHEMA other;
+    CREATE TABLE other.logs (
+      id int NOT NULL,
+      PRIMARY KEY (id)
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE other.logs_1 PARTITION OF other.logs FOR VALUES FROM (0) TO (100);
+    CREATE TABLE users (
+      log_id int REFERENCES other.logs
+    );
+  desired: |
+    CREATE SCHEMA other;
+    CREATE TABLE other.logs (
+      id int NOT NULL,
+      PRIMARY KEY (id)
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE users (
+      log_id int REFERENCES other.logs
+    );
+  up: |
+    ALTER TABLE other.logs DETACH PARTITION other.logs_1;
+    DROP TABLE other.logs_1;
+  down: |
+    CREATE TABLE other.logs_1 PARTITION OF other.logs FOR VALUES FROM (0) TO (100);
+  min_version: "12"
+
 RenameTableAlongWithDroppingForeignKeyToIt:
   legacy_ignore_quotes: false
   current: |

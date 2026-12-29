@@ -256,28 +256,30 @@ type Column struct {
 	typeIdent Ident // Type name with quote information (for custom types like domains)
 	// typeModifier is a type modifier that is not a length, such as the PostGIS
 	// geometry(Point,4326). length and scale cannot represent it.
-	typeModifier               string
-	unsigned                   bool
-	notNull                    *bool
-	autoIncrement              bool
-	autoRandom                 bool
-	autoRandomShardBits        int
-	autoRandomRange            int
-	array                      bool
-	defaultDef                 *DefaultDefinition
-	sridDef                    *SridDefinition
-	length                     *Value
-	scale                      *Value
-	displayWidth               *Value
-	check                      *CheckDefinition
-	charset                    string
-	collate                    string
-	timezone                   bool // for Postgres `with time zone`
-	keyOption                  ColumnKeyOption
-	onUpdate                   *Value
-	comment                    *Value
-	enumValues                 []string
-	references                 Ident
+	typeModifier        string
+	unsigned            bool
+	notNull             *bool
+	autoIncrement       bool
+	autoRandom          bool
+	autoRandomShardBits int
+	autoRandomRange     int
+	array               bool
+	defaultDef          *DefaultDefinition
+	sridDef             *SridDefinition
+	length              *Value
+	scale               *Value
+	displayWidth        *Value
+	check               *CheckDefinition
+	charset             string
+	collate             string
+	timezone            bool // for Postgres `with time zone`
+	keyOption           ColumnKeyOption
+	onUpdate            *Value
+	comment             *Value
+	enumValues          []string
+	references          Ident
+	// referenceTableName is the table of a REFERENCES without columns, which makes no foreign key.
+	referenceTableName         QualifiedName
 	referenceDeferrable        *bool // for Postgres: DEFERRABLE, NOT DEFERRABLE, or nil
 	referenceInitiallyDeferred *bool // for Postgres: INITIALLY DEFERRED, INITIALLY IMMEDIATE, or nil
 	identity                   *Identity

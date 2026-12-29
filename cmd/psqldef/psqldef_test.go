@@ -2014,8 +2014,6 @@ func TestPsqldefSkipTablesIgnoresUndeclaredTableStatements(t *testing.T) {
 	assert.Equal(t, nothingModified, apply)
 }
 
-// The trigger of a table the filters keep is still dropped when the desired schema stops declaring
-// it, so leaving the excluded ones alone does not stop managing the rest.
 func TestPsqldefSkipTablesOfPartitionedTableKeepsClonesOnPartition(t *testing.T) {
 	resetTestDatabase()
 
@@ -2075,6 +2073,36 @@ func TestPsqldefKeepsForeignKeyToPartitionedTableOutsideTargetSchema(t *testing.
 	)), out)
 }
 
+func TestPsqldefDropPartitionNamedLikeRemainingTableAlongWithForeignKeyToIt(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, tu.StripHeredoc(`
+		CREATE TABLE events (id bigint);
+		CREATE TABLE logs (id bigint NOT NULL) PARTITION BY RANGE (id);
+		CREATE TABLE "Events" PARTITION OF logs FOR VALUES FROM (0) TO (100);
+		ALTER TABLE "Events" ADD CONSTRAINT events_id UNIQUE (id);
+		CREATE TABLE users (log_id bigint, CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES "Events" (id));
+		`,
+	))
+	tu.WriteFile("schema.sql", tu.StripHeredoc(`
+		CREATE TABLE events (id bigint);
+		CREATE TABLE logs (id bigint NOT NULL) PARTITION BY RANGE (id);
+		CREATE TABLE users (log_id bigint);
+		`,
+	))
+
+	args := psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")
+	out := tu.MustExecute(t, "./psqldef", args...)
+	assert.Equal(t, wrapWithTransaction(tu.StripHeredoc(`
+		ALTER TABLE "public"."users" DROP CONSTRAINT "users_log";
+		DROP TABLE "public"."Events";
+		`,
+	)), out)
+	assert.Equal(t, nothingModified, tu.MustExecute(t, "./psqldef", args...))
+}
+
+// The trigger of a table the filters keep is still dropped when the desired schema stops declaring
+// it, so leaving the excluded ones alone does not stop managing the rest.
 func TestPsqldefSkipTablesStillDropsTriggersOfKeptTables(t *testing.T) {
 	resetTestDatabase()
 
