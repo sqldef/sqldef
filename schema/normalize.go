@@ -677,6 +677,9 @@ func normalizeCheckExprWith(expr parser.Expr, mode GeneratorMode, forComparison 
 		// Strip the prefix for temporal/json/uuid: pg_get_constraintdef emits typed
 		// literals but user SQL writes bare ones; dropping it on both sides compares equal.
 		return recur(e.Value, mode)
+	case *parser.ExtractExpr:
+		// Only the comparison for PostgreSQL puts back the parentheses that normalization drops
+		return &parser.ExtractExpr{Field: e.Field, Source: unwrapParenExpr(recur(e.Source, mode))}
 	case *parser.ConvertExpr:
 		if mode == GeneratorModeMysql {
 			return &parser.ConvertExpr{

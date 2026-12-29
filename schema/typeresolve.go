@@ -630,6 +630,7 @@ func (tc *typeContext) withoutLiteralCasts(args []parser.Expr, types []exprType,
 			untyped := typeNames(types)
 			untyped[i] = pgcatalog.Unknown
 			if untypedParams, ok := resolve(untyped); !ok || !slices.Equal(untypedParams, params) {
+				args[i] = &parser.CastExpr{Expr: tc.canonicalLiteral(val, params[i]), Type: unwrapParenExpr(arg).(*parser.CastExpr).Type}
 				continue
 			}
 			types[i] = exprType{name: pgcatalog.Unknown}
@@ -671,6 +672,12 @@ func (tc *typeContext) canonicalLiteral(val *parser.SQLVal, typ string) *parser.
 		canonical.Val = tc.canonicalTimestamp(val.Val, typ)
 	case "regconfig", "regdictionary":
 		canonical.Val = strings.TrimPrefix(val.Val, "pg_catalog.")
+	case "time":
+		for _, layout := range []string{"15:4", "15:4:5"} {
+			if parsed, err := time.Parse(layout, strings.TrimSpace(val.Val)); err == nil {
+				canonical.Val = parsed.Format("15:04:05.999999")
+			}
+		}
 	case "jsonpath":
 		// PostgreSQL writes $.a [*] as $."a"[*]
 		canonical.Val = jsonPathToken.ReplaceAllStringFunc(val.Val, func(token string) string {
@@ -745,8 +752,29 @@ func withPlainNumbers(value any) any {
 	return value
 }
 
-// plainNumber returns a number without its exponent, as numeric writes it
+// plainNumber returns a number as numeric writes it, without an exponent as in 1.5e3 and with the digits
+// that .5 leaves out
 func plainNumber(val string) string {
+	val = withoutExponent(val)
+	digits, negative := strings.CutPrefix(val, "-")
+	integer, fraction, _ := strings.Cut(digits, ".")
+	if strings.Trim(integer+fraction, "0123456789") != "" {
+		return val
+	}
+	integer = strings.TrimLeft(integer, "0")
+	if integer == "" {
+		integer = "0"
+	}
+	if fraction != "" {
+		integer += "." + fraction
+	}
+	if negative {
+		return "-" + integer
+	}
+	return integer
+}
+
+func withoutExponent(val string) string {
 	mantissa, exponent, ok := strings.Cut(strings.ToLower(val), "e")
 	exp, err := strconv.Atoi(exponent)
 	// numeric has no larger ones
@@ -1146,8 +1174,15 @@ func (tc *typeContext) asStored(expr parser.Expr) parser.Expr {
 		expr = mapChildExprs(expr, rewrite)
 		switch e := expr.(type) {
 		case *parser.SQLVal:
-			if e.Type == parser.FloatVal {
+			switch e.Type {
+			case parser.FloatVal:
 				return parser.NewFloatVal(plainNumber(e.Val))
+			case parser.IntVal:
+				return parser.NewIntVal(plainNumber(e.Val))
+			}
+		case *parser.TypedLiteral:
+			if val, ok := e.Value.(*parser.SQLVal); ok {
+				return parser.NewStringCast(val, &parser.ConvertType{Type: e.Type})
 			}
 		case *parser.ComparisonExpr:
 			if e.Escape == nil {

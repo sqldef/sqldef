@@ -3153,9 +3153,11 @@ func (node *FuncExpr) Format(buf *nodeBuffer) {
 	if !node.Qualifier.IsEmpty() && !buf.omitsSchema(node.Qualifier) {
 		buf.Printf("%v.", node.Qualifier)
 	}
-	if buf.postgresQuotes && len(node.Exprs) == 2 && FoldASCII(node.Name.Name) == "position" {
-		// Unquoted, position takes no argument list but (substring IN string)
-		buf.Printf(`"position"`)
+	name := FoldASCII(node.Name.Name)
+	if buf.postgresQuotes && (name == "position" && len(node.Exprs) == 2 || name == "overlay") {
+		// Unquoted, position takes no argument list but (substring IN string), nor does overlay before
+		// PostgreSQL 14
+		buf.Printf(`"%s"`, name)
 	} else {
 		formatFuncName(buf, node.Name)
 	}

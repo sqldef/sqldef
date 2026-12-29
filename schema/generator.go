@@ -456,7 +456,14 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 				return nil, err
 			}
 			if g.readsAnyView(desired.policy.using, g.desiredViews) || g.readsAnyView(desired.policy.withCheck, g.desiredViews) {
-				viewDDLs = append(viewDDLs, policyDDLs...)
+				for _, policyDDL := range policyDDLs {
+					// The current policy may read a view to be dropped
+					if _, isDrop := policyDDL.(dropPolicyStatement); isDrop {
+						interDDLs = append(interDDLs, policyDDL)
+					} else {
+						viewDDLs = append(viewDDLs, policyDDL)
+					}
+				}
 			} else {
 				interDDLs = append(interDDLs, policyDDLs...)
 			}
@@ -2821,6 +2828,14 @@ func (g *Generator) viewsReadingColumn(table QualifiedName, column Ident) []*Vie
 	if desired := g.findTableByName(g.desiredTables, table); desired != nil && !desired.renamedFrom.IsEmpty() {
 		tables = append(tables, g.normalizeOldObjectName(desired.renamedFrom, table))
 	}
+	// A change of a partitioned table changes its partitions, which views may read on their own
+	for i := 0; i < len(tables); i++ {
+		for _, partition := range g.currentPartitionOfs {
+			if g.qualifiedNamesEqual(partition.parentTable, tables[i]) {
+				tables = append(tables, partition.tableName)
+			}
+		}
+	}
 	viewDeps := map[string][]string{}
 	dropped := map[string]bool{}
 	for _, view := range g.currentViews {
@@ -4031,7 +4046,7 @@ func (d dialect) generateDataType(column Column) string {
 	// 1. references is not empty (including "public." for enum types)
 	// 2. the type name doesn't already contain a dot
 	// 3. it's not a built-in type (built-in types shouldn't have references set to non-empty schema)
-	if d.mode == GeneratorModePostgres && !column.references.IsEmpty() && !strings.Contains(typeName, ".") {
+	if d.mode == GeneratorModePostgres && strings.HasSuffix(column.references.Name, ".") && !strings.Contains(typeName, ".") {
 		typeName = column.references.Name + typeName
 	}
 
@@ -6989,6 +7004,9 @@ func (d dialect) formatExprQuoteAware(expr parser.Expr) string {
 	case *parser.BinaryExpr:
 		return d.formatExprQuoteAware(e.Left) + " " + e.Operator + " " + d.formatExprQuoteAware(e.Right)
 	case *parser.UnaryExpr:
+		if _, unary := e.Expr.(*parser.UnaryExpr); unary {
+			return e.Operator + " " + d.formatExprQuoteAware(e.Expr)
+		}
 		return e.Operator + d.formatExprQuoteAware(e.Expr)
 	case *parser.IsExpr:
 		// IsExpr has Operator (e.g., "is null", "is not null") and Expr

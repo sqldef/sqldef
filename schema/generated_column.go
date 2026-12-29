@@ -270,6 +270,12 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table) ([]statem
 			}
 			ddls = append(ddls, g.releaseColumnDependents(current, r.current.name)...)
 			ddls = g.appendColumnChange(ddls, current.name, r.current.name, drop)
+			for _, foreignKey := range current.foreignKeys {
+				referenced := g.findTableByName(g.currentTables, foreignKey.referenceTableName)
+				if referenced != nil && slices.ContainsFunc(foreignKey.indexColumns, func(name Ident) bool { return g.identsEqual(name, r.current.name) }) {
+					g.restoreForeignKeyWithoutColumns(current, referenced, foreignKey)
+				}
+			}
 			g.forgetColumn(current, r.current)
 			if r.desired != nil {
 				slog.Warn("A column is dropped and created again to change its generation expression. Privileges on it of roles that sqldef does not manage are not restored.",
@@ -296,7 +302,16 @@ func (d dialect) generatedColumnExpr(generated *Generated) string {
 	}
 	// A quoted name keeps its quotes in legacy mode too, where dropping them would fold its case
 	d.legacyIgnoreQuotes = false
-	return d.formatExprQuoteAware(generated.exprAST)
+	return d.formatExprQuoteAware(withLiteralCasts(generated.exprAST))
+}
+
+// withLiteralCasts returns an expression with the casts of string constants that the parser sets aside,
+// without which PostgreSQL may not find an operator
+func withLiteralCasts(expr parser.Expr) parser.Expr {
+	if val, ok := expr.(*parser.SQLVal); ok && val.DroppedCast != nil {
+		return &parser.CastExpr{Expr: &parser.SQLVal{Type: val.Type, Val: val.Val}, Type: val.DroppedCast}
+	}
+	return mapChildExprs(expr, withLiteralCasts)
 }
 
 // without returns a copy of the items that leaves out those to drop, and calls dropped with each

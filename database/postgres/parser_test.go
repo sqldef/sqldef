@@ -948,6 +948,7 @@ func TestPgqueryKeepsPrecedence(t *testing.T) {
 		"~(a | b)":                   "~(a | b)",
 		"-(-a)":                      "-(-a)",
 		"a ILIKE b || '%'":           "a ~~* (b || '%')",
+		"f(VARIADIC a)":              "f(VARIADIC a)",
 	} {
 		statements, err := NewParser().Parse("CREATE TABLE t (g integer GENERATED ALWAYS AS (" + expr + ") STORED)")
 		require.NoError(t, err)

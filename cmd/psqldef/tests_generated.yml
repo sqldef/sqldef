@@ -987,3 +987,78 @@ SetGeneratedExpressionAndMovePrimaryKey:
     ALTER TABLE public.items ALTER COLUMN code SET EXPRESSION AS (id);
     ALTER TABLE public.items DROP CONSTRAINT items_pkey;
     ALTER TABLE public.items ADD CONSTRAINT items_pkey PRIMARY KEY (code);
+
+GeneratedColumnsWithTypedLiterals:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE events (
+      d date,
+      n numeric,
+      i integer
+    );
+  desired: |
+    CREATE TABLE events (
+      d date,
+      n numeric,
+      i integer,
+      opens timestamp GENERATED ALWAYS AS (d + '10:00'::time) STORED,
+      closes timestamp GENERATED ALWAYS AS (d + time '19:00') STORED,
+      recent boolean GENERATED ALWAYS AS (d > date '2020-1-1') STORED,
+      half numeric GENERATED ALWAYS AS (n * .5) STORED,
+      seconds integer GENERATED ALWAYS AS (extract(epoch from i * interval '1 day')) STORED,
+      same integer GENERATED ALWAYS AS (- - i) STORED
+    );
+  up: |
+    ALTER TABLE public.events ADD COLUMN opens timestamp GENERATED ALWAYS AS (d + '10:00'::time) STORED;
+    ALTER TABLE public.events ADD COLUMN closes timestamp GENERATED ALWAYS AS (d + time '19:00') STORED;
+    ALTER TABLE public.events ADD COLUMN recent boolean GENERATED ALWAYS AS (d > date '2020-1-1') STORED;
+    ALTER TABLE public.events ADD COLUMN half numeric GENERATED ALWAYS AS (n * .5) STORED;
+    ALTER TABLE public.events ADD COLUMN seconds integer GENERATED ALWAYS AS (EXTRACT(epoch FROM i * interval '1 day')) STORED;
+    ALTER TABLE public.events ADD COLUMN same integer GENERATED ALWAYS AS (- -i) STORED;
+  down: |
+    ALTER TABLE public.events DROP COLUMN same;
+    ALTER TABLE public.events DROP COLUMN seconds;
+    ALTER TABLE public.events DROP COLUMN half;
+    ALTER TABLE public.events DROP COLUMN recent;
+    ALTER TABLE public.events DROP COLUMN closes;
+    ALTER TABLE public.events DROP COLUMN opens;
+
+RecreateGeneratedColumnWithInlineReferences:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE refs (id integer PRIMARY KEY);
+    CREATE TABLE items (
+      price integer,
+      total integer GENERATED ALWAYS AS (price * 2) STORED REFERENCES refs
+    );
+  desired: |
+    CREATE TABLE refs (id bigint PRIMARY KEY);
+    CREATE TABLE items (
+      price integer,
+      total bigint GENERATED ALWAYS AS (price * 3) STORED REFERENCES refs
+    );
+  up: |
+    ALTER TABLE public.items DROP COLUMN total;
+    ALTER TABLE public.refs ALTER COLUMN id TYPE bigint;
+    ALTER TABLE public.items ADD COLUMN total bigint GENERATED ALWAYS AS (price * 3) STORED;
+    ALTER TABLE public.items ADD CONSTRAINT items_total_fkey FOREIGN KEY (total) REFERENCES public.refs (id) ON DELETE NO ACTION ON UPDATE NO ACTION;
+  down: |
+    ALTER TABLE public.items DROP COLUMN total;
+    ALTER TABLE public.refs ALTER COLUMN id TYPE integer;
+    ALTER TABLE public.items ADD COLUMN total integer GENERATED ALWAYS AS (price * 2) STORED;
+    ALTER TABLE public.items ADD CONSTRAINT items_total_fkey FOREIGN KEY (total) REFERENCES public.refs (id) ON DELETE NO ACTION ON UPDATE NO ACTION;
+
+MovePolicyToAnotherViewWhileItsViewChanges:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (id integer, price integer);
+    CREATE TABLE refs (id integer);
+    CREATE VIEW all_items AS SELECT id, price FROM items;
+    CREATE VIEW item_ids AS SELECT id FROM items;
+    CREATE POLICY refs_policy ON refs USING (id IN (SELECT id FROM all_items));
+  desired: |
+    CREATE TABLE items (id integer, price integer);
+    CREATE TABLE refs (id integer);
+    CREATE VIEW all_items AS SELECT id FROM items;
+    CREATE VIEW item_ids AS SELECT id FROM items;
+    CREATE POLICY refs_policy ON refs USING (id IN (SELECT id FROM item_ids));

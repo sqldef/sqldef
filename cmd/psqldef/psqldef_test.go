@@ -3002,6 +3002,25 @@ func TestPsqldefForeignKeyWithoutReferencedColumns(t *testing.T) {
 	assertApplyOutput(t, schema, nothingModified)
 }
 
+func TestPsqldefRecreateGeneratedColumnReadByViewOfPartition(t *testing.T) {
+	resetTestDatabase()
+	schema := `CREATE TABLE items (
+  price integer,
+  total %s STORED
+) PARTITION BY RANGE (price);
+CREATE TABLE items_1 PARTITION OF items FOR VALUES FROM (0) TO (10);
+CREATE VIEW totals AS SELECT total FROM items_1;
+`
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "integer GENERATED ALWAYS AS (price * 2)"))
+	desired := fmt.Sprintf(schema, "bigint GENERATED ALWAYS AS (price * 3)")
+	assertApplyOutputWithEnableDrop(t, desired, wrapWithTransaction(`DROP VIEW "public"."totals";
+ALTER TABLE "public"."items" DROP COLUMN "total";
+ALTER TABLE "public"."items" ADD COLUMN "total" bigint GENERATED ALWAYS AS (price * 3) STORED;
+CREATE VIEW "public"."totals" AS SELECT total FROM items_1;
+`))
+	assertApplyOutputWithEnableDrop(t, desired, nothingModified)
+}
+
 func TestPsqldefSkipViewWithOwners(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, `

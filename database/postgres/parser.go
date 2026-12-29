@@ -893,8 +893,15 @@ func (p PostgresParser) parseExpr(stmt *pgquery.Node) (parser.Expr, error) {
 			})
 		}
 		if node.FuncCall.FuncVariadic {
-			if array, ok := exprs[len(exprs)-1].(*parser.AliasedExpr).Expr.(*parser.ArrayConstructor); ok {
+			last := exprs[len(exprs)-1].(*parser.AliasedExpr)
+			inner := last.Expr
+			if cast, ok := inner.(*parser.CastExpr); ok {
+				inner = cast.Expr
+			}
+			if array, ok := inner.(*parser.ArrayConstructor); ok {
 				array.Variadic = true
+			} else {
+				last.Expr = &parser.UnaryExpr{Operator: "VARIADIC ", Expr: last.Expr}
 			}
 		}
 		var tableName string
