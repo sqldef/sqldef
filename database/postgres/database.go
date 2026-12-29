@@ -60,6 +60,7 @@ func (d *PostgresDatabase) SetGeneratorConfig(config database.GeneratorConfig) {
 	}
 	config.PostgresDefaultOperatorClasses = d.defaultOpclasses
 	config.PostgresIsSameMaterializedView = d.isSameMaterializedView
+	config.PostgresViewDependents = d.viewDependents
 	config.PostgresDatePartIsExtractAlias = false
 	var serverVersionNum int
 	if err := d.db.QueryRow("SHOW server_version_num").Scan(&serverVersionNum); err != nil {
@@ -692,8 +693,6 @@ func (d *PostgresDatabase) materializedViews() ([]string, error) {
 			continue
 		}
 		definition = strings.TrimSuffix(strings.TrimSpace(definition), ";")
-		// The parser takes a line that starts with -- for a comment, even in a string literal
-		definition = strings.ReplaceAll(definition, "\n--", " --")
 		ddls = append(
 			ddls, fmt.Sprintf(
 				"CREATE MATERIALIZED VIEW %s.%s AS %s;", d.quoteIdentifierIfNeeded(schema), d.quoteIdentifierIfNeeded(name), definition,

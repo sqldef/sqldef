@@ -174,6 +174,8 @@ type Generator struct {
 	// changedMaterializedViews are the names of the current materialized views whose definitions differ
 	// from the desired ones
 	changedMaterializedViews map[string]bool
+	// heldViews are the names of those that differ but are left as they are, because of their dependents
+	heldViews map[string]bool
 
 	desiredExtensions []*Extension
 	currentExtensions []*Extension
@@ -835,6 +837,9 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 			desiredView := g.findViewByName(g.desiredViews, currentView.name)
 			if desiredView == nil {
 				continue // Already handled in drop views above
+			}
+			if g.heldViews[g.viewKey(currentView)] && desiredView.viewType != "MATERIALIZED VIEW" {
+				continue // The desired view cannot have indexes
 			}
 			plan := g.postgresIndexMatchPlan(currentView.name, nil, currentView.indexes, desiredView.indexes)
 			for currentIndex, index := range plan.current {
@@ -2087,6 +2092,10 @@ func (g *Generator) generateDDLsForCreateIndex(tableName QualifiedName, desiredI
 	if currentTable == nil { // Views or non-existent tables
 		currentView := g.findViewByName(g.currentViews, tableName)
 		if currentView != nil {
+			if g.lacksIndexColumns(currentView, desiredIndex) {
+				g.trackHeldBackIndex(tableName, desiredIndex.name)
+				return ddls, nil
+			}
 			if g.mode == GeneratorModePostgres {
 				// Built before this statement changes currentView.indexes, even for a named index.
 				desiredView := g.findViewByName(g.desiredViews, tableName)
@@ -2642,7 +2651,7 @@ func (g *Generator) generateDDLsForCreateView(desiredView *View) ([]statement, e
 			// The dependent view was dropped by the recreation of a view it depends on, which
 			// decided whether this CREATE runs too.
 			view.owner = previous.view.owner
-			recreateDDLs := []statement{g.createView(view, false)}
+			recreateDDLs := g.createFilledView(view)
 			if owner, ok := g.restoreViewOwner(&view); ok {
 				recreateDDLs = append(recreateDDLs, owner)
 			}
@@ -2655,7 +2664,11 @@ func (g *Generator) generateDDLsForCreateView(desiredView *View) ([]statement, e
 				view.indexes = nil
 			}
 		} else {
-			ddls = append(ddls, inputStatement{statement: desiredView.statement})
+			if g.mode == GeneratorModePostgres && view.withNoData {
+				ddls = append(ddls, g.createFilledView(view)...)
+			} else {
+				ddls = append(ddls, inputStatement{statement: desiredView.statement})
+			}
 			view.indexes = nil
 		}
 		g.currentViews = append(g.currentViews, &view)
@@ -2677,10 +2690,8 @@ func (g *Generator) generateDDLsForCreateView(desiredView *View) ([]statement, e
 						g.currentViews = slices.DeleteFunc(g.currentViews, func(v *View) bool { return v == depView })
 					}
 				}
-				recreateDDLs = append(recreateDDLs,
-					g.dropView(currentView),
-					g.createView(*desiredView, false),
-				)
+				recreateDDLs = append(recreateDDLs, g.dropView(currentView))
+				recreateDDLs = append(recreateDDLs, g.createFilledView(*desiredView)...)
 				g.forgetViewMetadata(currentView)
 				if g.config.EnableDrop && currentView.viewType == "MATERIALIZED VIEW" {
 					slog.Warn("A materialized view is dropped and created again to change it. Its comment, and the owner and the privileges of roles that sqldef does not manage, are not restored.",
@@ -2710,10 +2721,11 @@ func (g *Generator) generateDDLsForCreateView(desiredView *View) ([]statement, e
 
 	if currentView != nil && (g.config.EnableDrop || !g.shouldDropAndCreateView(currentView, desiredView)) {
 		// A materialized view left as it is keeps the dependencies of its definition
-		if desiredView.viewType != "MATERIALIZED VIEW" || !g.areSameViews(currentView, desiredView) {
+		materialized := currentView.viewType == "MATERIALIZED VIEW" || desiredView.viewType == "MATERIALIZED VIEW"
+		if !materialized || !g.areSameViews(currentView, desiredView) {
 			currentView.definition = desiredView.definition
+			currentView.viewType = desiredView.viewType
 		}
-		currentView.viewType = desiredView.viewType
 	}
 
 	// Examine policies in desiredTable to delete obsoleted policies later
@@ -2727,11 +2739,7 @@ func (g *Generator) generateDDLsForCreateView(desiredView *View) ([]statement, e
 
 func (g *Generator) areSameViews(currentView *View, desiredView *View) bool {
 	if g.mode == GeneratorModePostgres {
-		// MySQL's views have other types, with SQL SECURITY or without
-		if currentView.viewType != desiredView.viewType {
-			return false
-		}
-		if desiredView.viewType == "MATERIALIZED VIEW" {
+		if currentView.viewType == "MATERIALIZED VIEW" || desiredView.viewType == "MATERIALIZED VIEW" {
 			return !g.changedMaterializedViews[g.viewKey(currentView)]
 		}
 	}
@@ -3471,13 +3479,22 @@ func (g *Generator) areSameFunctionDefinition(a, b *Function) bool {
 	// Compare function properties
 	if !g.areSameFunctionReturnType(a, b) ||
 		(g.mode == GeneratorModePostgres && !g.areSameFunctionArgs(a, b, false)) ||
-		a.body != b.body ||
+		g.functionBodyToCompare(a) != g.functionBodyToCompare(b) ||
 		a.language != b.language {
 		return false
 	}
 
 	// Compare options (order-independent, case-insensitive for option names)
 	return g.areSameFunctionOptions(a.options, b.options)
+}
+
+// functionBodyToCompare leaves out the comment lines, which older versions of psqldef removed from the
+// functions they created
+func (g *Generator) functionBodyToCompare(f *Function) string {
+	if g.mode != GeneratorModePostgres {
+		return f.body
+	}
+	return parser.StripCommentLines(f.body, parser.ParserModePostgres)
 }
 
 // areSameFunctionOptions compares two sets of function options.

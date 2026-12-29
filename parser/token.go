@@ -19,6 +19,8 @@ package parser
 import (
 	"errors"
 	"fmt"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"unicode"
@@ -1810,6 +1812,70 @@ func (tkn *Tokenizer) scanCustomOp(firstChar rune) (int, string) {
 	return CUSTOM_OP, op
 }
 
+// sqlToken is a token with its position in the SQL
+type sqlToken struct {
+	typ        int
+	val        string // folded to lower case unless quoted, or the contents of a literal
+	quoted     bool
+	start, end int
+}
+
+// scanTokens returns the tokens of the SQL, with its comments. Those in a version comment of MySQL
+// all have the position of the comment.
+func scanTokens(sql string, mode ParserMode) []sqlToken {
+	var tokens []sqlToken
+	tkn := NewTokenizer(sql, mode)
+	end := 0
+	for {
+		typ, val := tkn.Scan()
+		if typ == 0 {
+			return tokens
+		}
+		token := sqlToken{typ: typ, val: val, quoted: typ == ID && tkn.lastIdentifierQuoted, start: end, end: tkn.offset()}
+		if token.end > end {
+			token.start = len(sql) - len(strings.TrimLeft(sql[end:], " \n\r\t"))
+		}
+		if !token.quoted && typ != STRING {
+			token.val = strings.ToLower(val)
+		}
+		tokens = append(tokens, token)
+		end = token.end
+	}
+}
+
+var commentLine = regexp.MustCompile("(?m)^--.*")
+
+// StripCommentLines removes the lines that are comments, but not those of a literal that look like one
+func StripCommentLines(sql string, mode ParserMode) string {
+	lines := commentLine.FindAllStringIndex(sql, -1)
+	if len(lines) == 0 {
+		return sql
+	}
+	var stripped strings.Builder
+	written := 0
+	for _, token := range scanTokens(sql, mode) {
+		text := sql[token.start:token.end]
+		versionComment := strings.HasPrefix(text, "/*!") || strings.HasPrefix(text, "/*T!")
+		if token.typ == COMMENT || token.typ == LEX_ERROR || versionComment {
+			continue
+		}
+		for len(lines) > 0 && lines[0][0] <= token.start {
+			stripped.WriteString(sql[written:lines[0][0]])
+			written = lines[0][1]
+			lines = lines[1:]
+		}
+		for len(lines) > 0 && lines[0][0] < token.end {
+			lines = lines[1:]
+		}
+	}
+	for _, line := range lines {
+		stripped.WriteString(sql[written:line[0]])
+		written = line[1]
+	}
+	stripped.WriteString(sql[written:])
+	return stripped.String()
+}
+
 // CreateOrReplace returns a CREATE statement as CREATE OR REPLACE
 func CreateOrReplace(sql string, mode ParserMode) string {
 	tkn := NewTokenizer(sql, mode)
@@ -1858,31 +1924,78 @@ func MaterializedViewQuery(sql string, mode ParserMode) string {
 	}
 }
 
-// RenameIdentifiers replaces the identifiers of a statement that are keys of the map, which are folded
-// as PostgreSQL folds them, with its values
-func RenameIdentifiers(sql string, mode ParserMode, names map[string]string) string {
-	var renamed strings.Builder
-	tkn := NewTokenizer(sql, mode)
-	end := 0
-	for {
-		typ, val := tkn.Scan()
-		if typ == 0 || typ == LEX_ERROR {
-			renamed.WriteString(sql[end:])
-			return renamed.String()
-		}
-		start := end + len(sql[end:]) - len(strings.TrimLeftFunc(sql[end:], unicode.IsSpace))
-		renamed.WriteString(sql[end:start])
-		end = tkn.offset()
-		quoted := typ == ID && tkn.lastIdentifierQuoted
-		if !quoted {
-			val = strings.ToLower(val)
-		}
-		if name, ok := names[val]; ok && typ != STRING && typ != COMMENT && (quoted || !IsPostgresReservedKeyword(val)) {
-			renamed.WriteString(QuotePostgresIdent(name))
-		} else {
-			renamed.WriteString(sql[start:end])
+// NameAt returns the name at the offset, which may follow a qualifier there, or the contents of the
+// string literal, with the index of its token
+func NameAt(sql string, mode ParserMode, offset int) (name string, literal bool, index int) {
+	tokens := scanTokens(sql, mode)
+	index = slices.IndexFunc(tokens, func(token sqlToken) bool { return token.end > offset })
+	if index < 0 {
+		return "", false, index
+	}
+	for index+2 < len(tokens) && tokens[index+1].typ == '.' {
+		index += 2
+	}
+	return tokens[index].val, tokens[index].typ == STRING, index
+}
+
+// ReplaceToken replaces the token with the index, which NameAt returns
+func ReplaceToken(sql string, mode ParserMode, index int, replacement string) string {
+	token := scanTokens(sql, mode)[index]
+	return sql[:token.start] + replacement + sql[token.end:]
+}
+
+// ReplaceQualifiers replaces the schema in front of the names for which the function returns true
+func ReplaceQualifiers(sql string, mode ParserMode, schema string, matches func(schema, name string) bool) string {
+	var replaced strings.Builder
+	written := 0
+	tokens := scanTokens(sql, mode)
+	for i := 0; i+2 < len(tokens); i++ {
+		if (i == 0 || tokens[i-1].typ != '.') && tokens[i+1].typ == '.' && matches(tokens[i].val, tokens[i+2].val) {
+			replaced.WriteString(sql[written:tokens[i].start] + schema)
+			written = tokens[i].end
 		}
 	}
+	return replaced.String() + sql[written:]
+}
+
+// SplitLiterals returns the SQL with its string literals emptied, and what they contain
+func SplitLiterals(sql string, mode ParserMode) (rest string, literals []string) {
+	var emptied strings.Builder
+	written := 0
+	for _, token := range scanTokens(sql, mode) {
+		if token.typ == STRING {
+			emptied.WriteString(sql[written:token.start] + "''")
+			written = token.end
+			literals = append(literals, token.val)
+		}
+	}
+	return emptied.String() + sql[written:], literals
+}
+
+var currentTimeWords = regexp.MustCompile(`(?i)\b(now|today|tomorrow|yesterday)\b`)
+
+// NamesCurrentTime reports whether a literal is one that a date or time type takes for the current time
+func NamesCurrentTime(literal string) bool {
+	return currentTimeWords.MatchString(literal)
+}
+
+// ReplaceCurrentTime replaces the current time in the literals of a query with a date and a time
+func ReplaceCurrentTime(sql string, mode ParserMode, date, time string) string {
+	var replaced strings.Builder
+	written := 0
+	for _, token := range scanTokens(sql, mode) {
+		if token.typ == STRING {
+			replaced.WriteString(sql[written:token.start])
+			replaced.WriteString(currentTimeWords.ReplaceAllStringFunc(sql[token.start:token.end], func(word string) string {
+				if strings.EqualFold(word, "now") {
+					return date + " " + time
+				}
+				return date
+			}))
+			written = token.end
+		}
+	}
+	return replaced.String() + sql[written:]
 }
 
 // DifferInQuotes reports whether an identifier of one statement is in the other with other quotes, so

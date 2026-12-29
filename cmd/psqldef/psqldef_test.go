@@ -1164,6 +1164,67 @@ func TestPsqldefSkipView(t *testing.T) {
 	assert.Equal(t, nothingModified, output)
 }
 
+func TestPsqldefChangeMaterializedViewWithOtherDependents(t *testing.T) {
+	const table = "CREATE TABLE t (id bigint);\n"
+	const views = "CREATE VIEW v AS SELECT id FROM mv;\n"
+	const materializedView = "CREATE MATERIALIZED VIEW mv AS SELECT id FROM t;\n"
+	const other = "CREATE MATERIALIZED VIEW other AS SELECT id FROM t"
+	for name, dependent := range map[string]string{
+		"function":              "CREATE FUNCTION f() RETURNS SETOF v LANGUAGE sql AS 'SELECT * FROM v';\n",
+		"function of the array": "CREATE FUNCTION f(mv[]) RETURNS int LANGUAGE sql AS 'SELECT 1';\n",
+		"policy":                "CREATE POLICY p ON t USING (id IN (SELECT id FROM mv));\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetTestDatabase()
+			mustPgExec(testDatabaseName, table+materializedView+views+other+";\n"+dependent)
+			tu.WriteFile("schema.sql", table+strings.Replace(materializedView, ";", " WHERE id > 1;", 1)+views+other+" WHERE id > 1;\n"+dependent)
+
+			output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+			assert.Contains(t, output, "DROP MATERIALIZED VIEW \"public\".\"other\"")
+			assert.NotContains(t, output, "DROP MATERIALIZED VIEW \"public\".\"mv\"")
+			assert.Contains(t, output, "COMMIT;")
+		})
+	}
+}
+
+func TestPsqldefChangeMaterializedViewsToReadColumnOfHeldOne(t *testing.T) {
+	resetTestDatabase()
+	const table = "CREATE TABLE t (id bigint, a int);\n"
+	const function = "CREATE FUNCTION f() RETURNS SETOF mv LANGUAGE sql AS 'SELECT * FROM mv';\n"
+	mustPgExec(testDatabaseName, table+"CREATE MATERIALIZED VIEW mv AS SELECT id FROM t; CREATE MATERIALIZED VIEW mv2 AS SELECT id FROM t; CREATE MATERIALIZED VIEW mw AS SELECT mv.id FROM mv, mv2; CREATE MATERIALIZED VIEW mx AS SELECT id FROM mv;"+function)
+	tu.WriteFile("schema.sql", table+"CREATE MATERIALIZED VIEW mv AS SELECT id, a FROM t; CREATE MATERIALIZED VIEW mv2 AS SELECT id FROM t WHERE id > 1; CREATE MATERIALIZED VIEW mw AS SELECT mv.id, mv.a FROM mv, mv2; CREATE INDEX i ON mw (a); CREATE MATERIALIZED VIEW mx AS SELECT id FROM mv WHERE id > 1;\n"+function)
+
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+	assert.NotContains(t, output, "DROP MATERIALIZED VIEW \"public\".\"mw\"")
+	assert.NotContains(t, output, "DROP MATERIALIZED VIEW \"public\".\"mv2\"")
+	assert.Contains(t, output, "DROP MATERIALIZED VIEW \"public\".\"mx\"")
+}
+
+func TestPsqldefRenameColumnOfRowTypeReadByMaterializedView(t *testing.T) {
+	resetTestDatabase()
+	const objects = "CREATE FUNCTION f(t) RETURNS bigint LANGUAGE sql IMMUTABLE AS 'SELECT $1.id';\n" +
+		"CREATE MATERIALIZED VIEW mv AS SELECT f(t) AS f, a AS x FROM t;\n"
+	mustPgExec(testDatabaseName, "CREATE TABLE t (id bigint, a int);\n"+objects)
+	tu.WriteFile("schema.sql", "CREATE TABLE t (\n  id bigint,\n  b int -- @renamed from=a\n);\n"+strings.Replace(objects, "a AS x", "b AS x", 1))
+
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+	assert.Contains(t, output, "RENAME COLUMN")
+	assert.NotContains(t, output, "DROP")
+
+	output = tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+	assert.NotContains(t, output, "DROP")
+}
+
+func TestPsqldefDropDependentOfMaterializedViewBeforeApply(t *testing.T) {
+	resetTestDatabase()
+	const table = "CREATE TABLE t (id bigint);\n"
+	mustPgExec(testDatabaseName, table+"CREATE MATERIALIZED VIEW mv AS SELECT id FROM t; CREATE SCHEMA o; CREATE VIEW o.v AS SELECT id FROM mv;")
+	tu.WriteFile("schema.sql", table+"CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE id > 1;")
+
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "--config-inline", "target_schema: public", "--before-apply", "DROP VIEW o.v", "-f", "schema.sql")...)
+	assert.Contains(t, output, "DROP MATERIALIZED VIEW")
+}
+
 func TestPsqldefSkipExtension(t *testing.T) {
 	const createExtension = "CREATE EXTENSION pgcrypto;\n"
 

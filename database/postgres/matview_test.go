@@ -25,7 +25,7 @@ func TestIsSameMaterializedView(t *testing.T) {
 		{query: "SELECT nope FROM t", err: database.ErrInvalidQuery},
 		{query: "SELECT id FROM t; COMMIT; DROP TABLE t CASCADE", err: database.ErrInvalidQuery},
 	} {
-		same, err := db.isSameMaterializedView(mv, tc.query)
+		same, err := db.isSameMaterializedView(mv, tc.query, database.SchemaChanges{})
 		assert.ErrorIs(t, err, tc.err, tc.query)
 		assert.Equal(t, tc.same, same, tc.query)
 	}

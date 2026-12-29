@@ -2796,13 +2796,60 @@ func TestMaterializedViewQuery(t *testing.T) {
 	}
 }
 
-func TestRenameIdentifiers(t *testing.T) {
-	sql := `SELECT t2.B, "B", 'b' AS x, "b"::NewE -- b
-	FROM t2 WHERE b>1 ORDER BY "order"`
-	expected := `SELECT "t"."a", "B", 'b' AS x, "a"::"Old" -- b
-	FROM "t" WHERE "a">1 ORDER BY "o"`
-	if got := RenameIdentifiers(sql, ParserModePostgres, map[string]string{"t2": "t", "b": "a", "newe": "Old", "order": "o"}); got != expected {
+func TestNameAt(t *testing.T) {
+	const sql = `SELECT "B", 'b'::s.NewE`
+	for _, tc := range []struct {
+		at, name string
+		literal  bool
+		replaced string
+	}{
+		{`s.`, "newe", false, `SELECT "B", 'b'::s.x`},
+		{`'b'`, "b", true, `SELECT "B", x::s.NewE`},
+		{`"B"`, "B", false, `SELECT x, 'b'::s.NewE`},
+	} {
+		name, literal, index := NameAt(sql, ParserModePostgres, strings.Index(sql, tc.at))
+		if name != tc.name || literal != tc.literal {
+			t.Errorf("NameAt(%q) = %q, %v, want %q, %v", tc.at, name, literal, tc.name, tc.literal)
+		}
+		if got := ReplaceToken(sql, ParserModePostgres, index, "x"); got != tc.replaced {
+			t.Errorf("ReplaceToken(%q) = %q, want %q", tc.at, got, tc.replaced)
+		}
+	}
+}
+
+func TestReplaceQualifiers(t *testing.T) {
+	sql := `SELECT "S".t.id, s.t.id, x.t, 's.t' FROM s . T, s.u, "S".t`
+	expected := `SELECT "S".t.id, tmp.t.id, x.t, 's.t' FROM tmp . T, s.u, "S".t`
+	got := ReplaceQualifiers(sql, ParserModePostgres, "tmp", func(schema, name string) bool { return schema == "s" && name == "t" })
+	if got != expected {
 		t.Errorf("got %s, want %s", got, expected)
+	}
+}
+
+func TestReplaceCurrentTime(t *testing.T) {
+	sql := `SELECT now(), 'now'::timestamptz, 'Today 10:00'::timestamp, 'nowhere'`
+	expected := `SELECT now(), '2001-01-01 01:01:01'::timestamptz, '2001-01-01 10:00'::timestamp, 'nowhere'`
+	if got := ReplaceCurrentTime(sql, ParserModePostgres, "2001-01-01", "01:01:01"); got != expected {
+		t.Errorf("got %s, want %s", got, expected)
+	}
+}
+
+func TestStripCommentLines(t *testing.T) {
+	for _, tc := range []struct {
+		mode          ParserMode
+		sql, expected string
+	}{
+		{ParserModePostgres, "-- it's; a\nSELECT 'a\n-- b' -- c\n--d\n;", "\nSELECT 'a\n-- b' -- c\n\n;"},
+		{ParserModePostgres, "SELECT $$\n-- a;\n$$, E'\\'\n-- b', \"\n-- c\"\n-- d", "SELECT $$\n-- a;\n$$, E'\\'\n-- b', \"\n-- c\"\n"},
+		{ParserModePostgres, "/* it's\n-- a;\n*/ SELECT 1\n-- b", "/* it's\n\n*/ SELECT 1\n"},
+		{ParserModePostgres, "SELECT 'a\n-- b", "SELECT 'a\n"},
+		{ParserModeMysql, "SELECT 'a\\'\n-- b', `c\n-- d`\n-- e", "SELECT 'a\\'\n-- b', `c\n-- d`\n"},
+		{ParserModeMysql, "/*!50003 CREATE\n-- a;\nVIEW */ v\n-- b", "/*!50003 CREATE\n\nVIEW */ v\n"},
+		{ParserModeMssql, "SELECT [it's], N'a\n-- b'\n-- c", "SELECT [it's], N'a\n-- b'\n"},
+	} {
+		if got := StripCommentLines(tc.sql, tc.mode); got != tc.expected {
+			t.Errorf("StripCommentLines(%q) = %q, want %q", tc.sql, got, tc.expected)
+		}
 	}
 }
 

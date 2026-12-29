@@ -101,10 +101,32 @@ type GeneratorConfig struct {
 	PostgresDatePartIsExtractAlias bool
 
 	// PostgreSQL-specific: whether the materialized view in the database has the definition that
-	// PostgreSQL would store for the query, as far as the current schema tells.
-	// The error is ErrInvalidQuery if the current schema has no objects that the query reads.
+	// PostgreSQL would store for the query in the current schema with the changes.
+	// The error is ErrInvalidQuery if that schema has no objects that the query reads.
 	// Nil in offline mode.
-	PostgresIsSameMaterializedView func(view QualifiedName, query string) (bool, error)
+	PostgresIsSameMaterializedView func(view QualifiedName, query string, changes SchemaChanges) (bool, error)
+
+	// PostgreSQL-specific: returns the views that depend on a view, and descriptions of the other
+	// objects that do.
+	// Nil in offline mode.
+	PostgresViewDependents func(view QualifiedName) (views []QualifiedName, others []string, err error)
+}
+
+// SchemaChanges are the changes of a run that decide what the query of a view stands for
+type SchemaChanges struct {
+	// Tables are the changed tables that the view reads
+	Tables []TableChange
+	// OldTypeNames and OldEnumValues are the current names of the renamed ones, several if types of
+	// several schemas or values of several enums get the same name
+	OldTypeNames  map[string][]string
+	OldEnumValues map[string][]string
+}
+
+type TableChange struct {
+	Table          QualifiedName // The current name
+	NewName        string        // Empty unless renamed
+	RenamedColumns map[string]string
+	AddedColumns   []string
 }
 
 type ManageObjectRule struct {
@@ -366,11 +388,17 @@ func RunDDLs(d Database, ddls []string, beforeApply string, ddlSuffix string, lo
 	// that cannot run inside a transaction, such as CREATE INDEX CONCURRENTLY, therefore end
 	// the transaction that precedes them rather than being deferred to the end.
 	inTransaction := !d.GetConfig().DisableDdlTransaction
+	commitAfter := usedEnumValueAdditions(ddls)
 	batcher, _ := d.(DDLBatcher)
 	// The statements before this index run one at a time, as the server ran none of them in a batch
 	sequentialUntil := 0
 	for i := 0; i < len(ddls); i++ {
 		ddl := ddls[i]
+		if commitAfter[i-1] {
+			if err := runner.commit(); err != nil {
+				return err
+			}
+		}
 		// A statement the generator commented out is only printed, so it must not decide
 		// whether the transaction around it stays open.
 		if isCommentedOut(ddl) {
@@ -384,7 +412,7 @@ func RunDDLs(d Database, ddls []string, beforeApply string, ddlSuffix string, lo
 			}
 			if batcher != nil && i >= sequentialUntil {
 				end := i + 1
-				for end < len(ddls) && (isCommentedOut(ddls[end]) || TransactionSupported(ddls[end])) {
+				for end < len(ddls) && !commitAfter[end-1] && (isCommentedOut(ddls[end]) || TransactionSupported(ddls[end])) {
 					end++
 				}
 				err := runner.execBatch(batcher, ddls[i:end])
@@ -505,6 +533,40 @@ func (r *ddlRunner) exec(ddl string) error {
 // transaction. The keyword is matched where the syntax puts it: looking for it anywhere in the
 // statement would also find it in an identifier, a string literal or a comment.
 var nonTransactionalDDL = regexp.MustCompile(`(?i)^\s*(?:CREATE(?:\s+UNIQUE)?\s+INDEX|DROP\s+INDEX)\s+(?:CONCURRENTLY|ASYNC)\b`)
+
+var enumValueAddition = regexp.MustCompile(`(?s)^ALTER TYPE .+ ADD VALUE '(.*)'$`)
+
+// usedEnumValueAdditions returns the indexes of the statements to commit before the next one, as
+// PostgreSQL only lets later statements use a value once the transaction that adds it to an enum is
+// committed
+func usedEnumValueAdditions(ddls []string) map[int]bool {
+	commitAfter := map[int]bool{}
+	for i, ddl := range ddls {
+		value := enumValueAddition.FindStringSubmatch(ddl)
+		if value == nil {
+			continue
+		}
+		last := i
+		for last+1 < len(ddls) && enumValueAddition.MatchString(ddls[last+1]) {
+			last++
+		}
+		if slices.ContainsFunc(ddls[last+1:], func(later string) bool {
+			return !isCommentedOut(later) && hasLiteral(later, strings.ReplaceAll(value[1], "''", "'"))
+		}) {
+			commitAfter[last] = true
+		}
+	}
+	return commitAfter
+}
+
+// hasLiteral reports whether a statement has a string literal with the value, also in an array or in
+// the body of a function
+func hasLiteral(ddl string, value string) bool {
+	_, literals := parser.SplitLiterals(ddl, parser.ParserModePostgres)
+	return slices.ContainsFunc(literals, func(literal string) bool {
+		return literal == value || strings.HasPrefix(literal, "{") && strings.Contains(literal, value) || hasLiteral(literal, value)
+	})
+}
 
 func TransactionSupported(ddl string) bool {
 	return !nonTransactionalDDL.MatchString(ddl)

@@ -1622,6 +1622,10 @@ func TestAreSameFunctionDefinition(t *testing.T) {
 	changedBody := fn("integer")
 	changedBody.body = " SELECT 2 "
 	assert.False(t, g.areSameFunctionDefinition(fn("int"), changedBody))
+
+	commented, stripped := fn("int"), fn("int")
+	commented.body, stripped.body = "\n-- c\nSELECT 1", "\n\nSELECT 1"
+	assert.True(t, g.areSameFunctionDefinition(commented, stripped))
 }
 
 func TestNormalizePGFunctionType(t *testing.T) {

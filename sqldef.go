@@ -81,9 +81,12 @@ func Run(generatorMode schema.GeneratorMode, db database.Database, sqlParser dat
 	db.SetGeneratorConfig(options.Config)
 	options.Config = db.GetGeneratorConfig()
 	if options.Config.PostgresIsSameMaterializedView != nil && schema.ChangesViewDefinitions(options.BeforeApply) {
-		options.Config.PostgresIsSameMaterializedView = func(database.QualifiedName, string) (bool, error) {
+		options.Config.PostgresIsSameMaterializedView = func(database.QualifiedName, string, database.SchemaChanges) (bool, error) {
 			return false, errors.New("--before-apply, which the comparison does not run, may change the definitions that PostgreSQL stores")
 		}
+	}
+	if schema.DropsObjects(options.BeforeApply) {
+		options.Config.PostgresViewDependents = nil
 	}
 
 	currentDDLs, err := db.ExportDDLs()
