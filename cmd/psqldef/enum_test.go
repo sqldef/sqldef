@@ -131,20 +131,23 @@ func TestPsqldefEnumRecreationWithObjectsThatPostgresRebuilds(t *testing.T) {
 }
 
 // pgquery reads the whole schema file if the generic parser cannot read one statement
-func TestPsqldefEnumRecreationWithCastsThatPgqueryDrops(t *testing.T) {
+func TestPsqldefEnumRecreationWithWhatPgqueryDrops(t *testing.T) {
 	t.Setenv("PSQLDEF_PARSER", "")
 	const unreadable = "CREATE TABLE z (a int) USING heap;"
-	for name, table := range map[string]string{
-		"Default": "CREATE TABLE t (m mood DEFAULT 'ok'::varchar(1)::mood);",
-		"Check":   "CREATE TABLE t (m mood, CONSTRAINT c CHECK (m::text::varchar(1) = 'o'));",
+	const expression = "may not be able to create again unchanged"
+	for name, test := range map[string]struct{ table, reason string }{
+		"Default":                {"CREATE TABLE t (m mood DEFAULT 'ok'::varchar(1)::mood);", expression},
+		"Number":                 {"CREATE TABLE t (m mood DEFAULT '1'::integer::text::mood);", expression},
+		"Check":                  {"CREATE TABLE t (m mood, CONSTRAINT c CHECK (m::text::varchar(1) = 'o'));", expression},
+		"OperatorClassParameter": {"CREATE TABLE t (v tsvector, m mood); CREATE INDEX i ON t USING gist (v tsvector_ops(siglen=100)) WHERE m = 'ok';", "index i has a tablespace, CLUSTER, a statistics target, operator class parameters"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			resetTestDatabase()
-			mustPgExec(testDatabaseName, "CREATE TYPE mood AS ENUM ('sad', 'ok', 'o');"+table+unreadable)
-			out, warnings := applyEnumSchema(t, "CREATE TYPE mood AS ENUM ('ok', 'o');"+table+unreadable, database.GeneratorConfig{})
+			mustPgExec(testDatabaseName, "CREATE TYPE mood AS ENUM ('sad', 'ok', 'o', '1');"+test.table+unreadable)
+			out, warnings := applyEnumSchema(t, "CREATE TYPE mood AS ENUM ('ok', 'o', '1');"+test.table+unreadable, database.GeneratorConfig{})
 			assert.Contains(t, out, "-- Skipped: CREATE TYPE")
 			assert.Contains(t, warnings, "using pgquery fallback")
-			assert.Contains(t, warnings, "may not be able to create again unchanged")
+			assert.Contains(t, warnings, test.reason)
 		})
 	}
 }
@@ -157,6 +160,13 @@ func TestPsqldefEnumRecreationWithSearchPath(t *testing.T) {
 
 	config := database.GeneratorConfig{TargetSchema: []string{"public"}, PostgresSettings: []string{"SET search_path = s, public"}}
 	_, warnings := applyEnumSchema(t, "CREATE TYPE mood AS ENUM ('ok');"+unqualified, config)
+	assert.Contains(t, warnings, "does not name the type with the search_path")
+
+	resetTestDatabase()
+	const index = "CREATE TABLE t (id bigint, m public.mood); CREATE INDEX i ON t (id) WHERE m = 'ok'::"
+	mustPgExec(testDatabaseName, "CREATE SCHEMA s; CREATE TYPE s.mood AS ENUM ('ok', 'z'); CREATE TYPE mood AS ENUM ('sad', 'ok');"+index+"public.mood;")
+	config.LegacyIgnoreQuotes = true
+	_, warnings = applyEnumSchema(t, "CREATE TYPE mood AS ENUM ('ok');"+index+"mood;", config)
 	assert.Contains(t, warnings, "does not name the type with the search_path")
 }
 

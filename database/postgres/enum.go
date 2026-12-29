@@ -162,10 +162,10 @@ SELECT reason FROM (
 	FROM con JOIN pg_constraint c ON c.oid = con.oid
 	WHERE NOT c.conislocal AND obj_description(c.oid, 'pg_constraint') IS NOT NULL
 	UNION ALL
-	SELECT 8, pg_describe_object('pg_class'::regclass, c.oid, 0) || ' has a tablespace, CLUSTER, a statistics target, an extension to depend on, or in a partition options or a comment of its own, which sqldef does not restore.'
+	SELECT 8, pg_describe_object('pg_class'::regclass, c.oid, 0) || ' has a tablespace, CLUSTER, a statistics target, operator class parameters, an extension to depend on, or in a partition options or a comment of its own, which sqldef does not restore.'
 	FROM idx JOIN pg_class c ON c.oid = idx.indexrelid JOIN pg_index i ON i.indexrelid = c.oid JOIN pg_class root ON root.oid = idx.root
 	WHERE c.reltablespace <> 0 OR i.indisclustered
-		OR EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attstattarget >= 0)
+		OR EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND (a.attstattarget >= 0 OR a.attoptions IS NOT NULL))
 		OR EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'x')
 		OR c.oid <> root.oid AND (c.reloptions IS DISTINCT FROM root.reloptions OR obj_description(c.oid, 'pg_class') IS NOT NULL)
 	UNION ALL

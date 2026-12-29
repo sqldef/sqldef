@@ -1465,6 +1465,9 @@ func (p PostgresParser) parseDefaultValue(rawExpr *pgquery.Node) (*parser.Defaul
 				},
 			}, nil
 		}
+		if boolVal, ok := expr.Expr.(*parser.BoolVal); ok {
+			expr.Expr = parser.NewBoolSQLVal(bool(*boolVal))
+		}
 		// For other CastExpr cases, check if the cast is semantically meaningful
 		// Strip redundant casts like ::text, ::character varying on string literals
 		// But preserve important casts like ::interval, ::bpchar, ::json, ::jsonb, ::integer[], and numeric casts

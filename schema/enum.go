@@ -510,12 +510,13 @@ func tableChecks(table *Table) []*CheckDefinition {
 // keptIndexName returns the name that keepName has given to an index without one
 func (g *Generator) keptIndexName(tableName QualifiedName, index Index) Ident {
 	table := g.findTableByName(g.desiredTables, tableName)
-	if table == nil || !index.name.IsEmpty() {
+	if table == nil || !index.name.IsEmpty() || len(g.droppedForEnums) == 0 {
 		return index.name
 	}
 	for _, desired := range table.indexes {
 		// Another index can have the same definition, but only copies of one share its columns
-		if &desired.columns[0] == &index.columns[0] {
+		// (UNIQUE USING INDEX has none)
+		if len(desired.columns) > 0 && len(index.columns) > 0 && &desired.columns[0] == &index.columns[0] {
 			return desired.name
 		}
 	}
@@ -564,9 +565,10 @@ func (r *enumRecreation) desiredObstacle(table *Table) string {
 		if hasType(column) {
 			switch value := plainDefault(column).expression.(type) {
 			case *parser.SQLVal:
-				if value.DroppedCast == nil || value.DroppedCast.Dropped == nil {
-					continue
+				if value.Type != parser.StrVal && value.Type != parser.ValArg || value.DroppedCast != nil && value.DroppedCast.Dropped != nil {
+					return "A default of " + table.name.RawString() + lost
 				}
+				continue
 			case *parser.NullVal:
 				continue
 			}
@@ -706,6 +708,10 @@ func (r *enumRecreation) withoutImpliedCast(table *Table, expr, other parser.Exp
 	}
 	if !implied {
 		return expr
+	}
+	if !isText {
+		// legacy_ignore_quotes creates the index with the statement of the schema file
+		r.writtenNames = append(r.writtenNames, literal.DroppedCast.Type)
 	}
 	plain := *literal
 	plain.DroppedCast = nil
