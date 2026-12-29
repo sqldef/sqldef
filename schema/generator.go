@@ -1135,11 +1135,12 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 	var heldBackColumns map[string]*Column
 	if g.mode == GeneratorModePostgres {
 		table := g.findTableByName(g.currentTables, currentTable.name)
-		releaseDDLs, heldBack, err := g.releasePostgresGeneratedColumns(table, &desired.table)
+		var err error
+		ddls, heldBackColumns, err = g.releasePostgresGeneratedColumns(table, &desired.table)
 		if err != nil {
 			return nil, nil, err
 		}
-		ddls, heldBackColumns, currentTable = releaseDDLs, heldBack, *table
+		currentTable = *table
 		g.postgresCheckMatchPlan(&currentTable, &desired.table)
 		indexPlan = g.postgresTableIndexPlan(&currentTable)
 		mergedIndexes = slices.Clone(desired.table.indexes)
@@ -1182,10 +1183,7 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 		}
 		if currentColumn == nil {
 			// Check if this is a renamed column
-			var renameFromColumn *Column
-			if !desiredColumn.renamedFrom.IsEmpty() {
-				renameFromColumn = g.findColumnByName(currentTable.columns, desiredColumn.renamedFrom)
-			}
+			renameFromColumn := g.renamedColumn(&currentTable, &desiredColumn)
 
 			if renameFromColumn != nil {
 				// Generate RENAME COLUMN DDL
@@ -2343,12 +2341,8 @@ func (g *Generator) generateDDLsForStatisticsTargets(current *Table, desiredName
 	for _, desiredColumn := range getSortedColumns(desired.columns) {
 		currentTarget := defaultStatisticsTarget
 		if current != nil {
-			currentColumn := g.findColumnByName(current.columns, desiredColumn.name)
-			if currentColumn == nil && !desiredColumn.renamedFrom.IsEmpty() {
-				// PostgreSQL keeps the target of a column through RENAME COLUMN.
-				currentColumn = g.findColumnByName(current.columns, desiredColumn.renamedFrom)
-			}
-			if currentColumn != nil {
+			// PostgreSQL keeps the target of a column through RENAME COLUMN.
+			if currentColumn := g.currentColumn(current, desiredColumn); currentColumn != nil {
 				currentTarget = currentColumn.statisticsTargetValue()
 			}
 		}

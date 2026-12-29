@@ -98,6 +98,23 @@ func (g *Generator) renamedColumn(currentTable *Table, desired *Column) *Column 
 	return g.findColumnByName(currentTable.columns, desired.renamedFrom)
 }
 
+// currentColumn returns the current column that becomes a desired one, by its name or by a rename, or nil
+func (g *Generator) currentColumn(currentTable *Table, desired *Column) *Column {
+	if column := g.findColumnByName(currentTable.columns, desired.name); column != nil {
+		return column
+	}
+	return g.renamedColumn(currentTable, desired)
+}
+
+func hasGeneratedColumn(table *Table) bool {
+	for _, column := range table.columns {
+		if column.generated != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // releasePostgresGeneratedColumns returns the statements that drop the generated columns to be
 // recreated and the expressions of those that become regular columns. They come before the other
 // changes to the table, since PostgreSQL refuses to change the type of a column that a generated
@@ -107,12 +124,12 @@ func (g *Generator) renamedColumn(currentTable *Table, desired *Column) *Column 
 // heldBackColumns are the current columns, by the names of the desired ones, whose changes
 // enable_drop holds back.
 func (g *Generator) releasePostgresGeneratedColumns(current, desired *Table) (ddls []statement, heldBackColumns map[string]*Column, err error) {
+	if !hasGeneratedColumn(current) && !hasGeneratedColumn(desired) {
+		return nil, nil, nil
+	}
 	heldBackColumns = map[string]*Column{}
 	for _, desiredColumn := range getSortedColumns(desired.columns) {
-		currentColumn := g.findColumnByName(current.columns, desiredColumn.name)
-		if currentColumn == nil {
-			currentColumn = g.renamedColumn(current, desiredColumn)
-		}
+		currentColumn := g.currentColumn(current, desiredColumn)
 		if currentColumn == nil {
 			continue
 		}
@@ -137,7 +154,7 @@ func (g *Generator) releasePostgresGeneratedColumns(current, desired *Table) (dd
 				if err != nil {
 					return nil, nil, err
 				}
-				ddls, _ = g.appendRecreateStatements(ddls, recreate{statements: []statement{drop, g.alterTable(desired.name, add)}})
+				ddls = append(ddls, skippedStatements([]statement{drop, g.alterTable(desired.name, add)})...)
 				heldBackColumns[desiredColumn.name.Name] = currentColumn
 				continue
 			}
@@ -168,34 +185,42 @@ func (d dialect) generatedColumnExpr(generated *Generated) string {
 	return d.formatExprQuoteAware(generated.exprAST)
 }
 
+// without returns a copy of the items that leaves out those to drop, and calls dropped with each
+func without[T any](items []T, drop func(T) bool, dropped func(T)) []T {
+	var kept []T
+	for _, item := range items {
+		if drop(item) {
+			dropped(item)
+		} else {
+			kept = append(kept, item)
+		}
+	}
+	return kept
+}
+
 // releaseColumnDependents drops the policies of a table that read a column and the foreign keys of
 // other columns that reference it, which PostgreSQL does not drop along with the column
 func (g *Generator) releaseColumnDependents(table *Table, column Ident) []statement {
 	var ddls []statement
-	table.policies = slices.DeleteFunc(slices.Clone(table.policies), func(policy Policy) bool {
-		if !g.exprReadsColumn(policy.using, column) && !g.exprReadsColumn(policy.withCheck, column) {
+	table.policies = without(table.policies, func(policy Policy) bool {
+		return g.exprReadsColumn(policy.using, column) || g.exprReadsColumn(policy.withCheck, column)
+	}, func(policy Policy) {
+		ddls = append(ddls, dropPolicyStatement{d: g.dialect, name: policy.name, table: table.name})
+	})
+	primaryKey := table.PrimaryKey()
+	referencesColumn := func(foreignKey ForeignKey) bool {
+		if foreignKey.constraintName.IsEmpty() || !g.qualifiedNamesEqual(foreignKey.referenceTableName, table.name) {
 			return false
 		}
-		ddls = append(ddls, dropPolicyStatement{d: g.dialect, name: policy.name, table: table.name})
-		return true
-	})
-	isColumn := func(name Ident) bool { return g.identsEqual(name, column) }
-	primaryKey := table.PrimaryKey()
+		if len(foreignKey.referenceColumns) == 0 {
+			return primaryKey != nil && g.indexReadsColumn(*primaryKey, column)
+		}
+		return slices.ContainsFunc(foreignKey.referenceColumns, func(name Ident) bool { return g.identsEqual(name, column) })
+	}
 	for _, referencing := range g.currentTables {
-		referencing.foreignKeys = slices.DeleteFunc(slices.Clone(referencing.foreignKeys), func(foreignKey ForeignKey) bool {
-			if foreignKey.constraintName.IsEmpty() || !g.qualifiedNamesEqual(foreignKey.referenceTableName, table.name) {
-				return false
-			}
-			references := slices.ContainsFunc(foreignKey.referenceColumns, isColumn)
-			if len(foreignKey.referenceColumns) == 0 {
-				references = primaryKey != nil && g.indexReadsColumn(*primaryKey, column)
-			}
-			if !references {
-				return false
-			}
+		referencing.foreignKeys = without(referencing.foreignKeys, referencesColumn, func(foreignKey ForeignKey) {
 			ddls = append(ddls, g.alterTable(referencing.name, dropConstraintAction{name: foreignKey.constraintName}))
 			g.forgetComments("OBJECT_CONSTRAINT", referencing.name, foreignKey.constraintName)
-			return true
 		})
 	}
 	return ddls
@@ -214,36 +239,22 @@ func (g *Generator) forgetColumn(table *Table, column *Column) {
 			g.forgetComments("OBJECT_CONSTRAINT", table.name, other.check.constraintName)
 		}
 	}
-	table.indexes = slices.DeleteFunc(slices.Clone(table.indexes), func(index Index) bool {
-		if !g.indexReadsColumn(index, column.name) {
-			return false
-		}
+	table.indexes = without(table.indexes, func(index Index) bool { return g.indexReadsColumn(index, column.name) }, func(index Index) {
 		g.forgetComments("OBJECT_INDEX", table.name, index.name)
 		g.forgetComments("OBJECT_CONSTRAINT", table.name, index.name)
-		return true
 	})
-	table.checks = slices.DeleteFunc(slices.Clone(table.checks), func(check CheckDefinition) bool {
-		if !g.exprReadsColumn(check.definition, column.name) {
-			return false
-		}
+	table.checks = without(table.checks, func(check CheckDefinition) bool { return g.exprReadsColumn(check.definition, column.name) }, func(check CheckDefinition) {
 		g.forgetComments("OBJECT_CONSTRAINT", table.name, check.constraintName)
-		return true
 	})
-	table.foreignKeys = slices.DeleteFunc(slices.Clone(table.foreignKeys), func(foreignKey ForeignKey) bool {
-		if !slices.ContainsFunc(foreignKey.indexColumns, isColumn) {
-			return false
-		}
+	table.foreignKeys = without(table.foreignKeys, func(foreignKey ForeignKey) bool { return slices.ContainsFunc(foreignKey.indexColumns, isColumn) }, func(foreignKey ForeignKey) {
 		g.forgetComments("OBJECT_CONSTRAINT", table.name, foreignKey.constraintName)
-		return true
 	})
-	table.exclusions = slices.DeleteFunc(slices.Clone(table.exclusions), func(exclusion Exclusion) bool {
-		if !g.exprReadsColumn(exclusion.where, column.name) && !slices.ContainsFunc(exclusion.exclusions, func(pair ExclusionPair) bool {
+	table.exclusions = without(table.exclusions, func(exclusion Exclusion) bool {
+		return g.exprReadsColumn(exclusion.where, column.name) || slices.ContainsFunc(exclusion.exclusions, func(pair ExclusionPair) bool {
 			return g.exprReadsColumn(pair.expression, column.name)
-		}) {
-			return false
-		}
+		})
+	}, func(exclusion Exclusion) {
 		g.forgetComments("OBJECT_CONSTRAINT", table.name, exclusion.constraintName)
-		return true
 	})
 	g.forgetComments("OBJECT_COLUMN", table.name, column.name)
 	for _, priv := range g.currentPrivileges {

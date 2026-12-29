@@ -1890,7 +1890,7 @@ func (d *PostgresDatabase) getColumnsForTables(tableNames []string) (map[string]
 		col.Nullable = isNullable == "YES"
 		col.dataType = dataType
 		col.formattedDataType = formattedDataType
-		if generatedExpr != nil && generatedType != nil {
+		if generatedExpr != nil {
 			col.GeneratedExpr = *generatedExpr
 			col.GeneratedType = *generatedType
 		}
