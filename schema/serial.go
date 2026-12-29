@@ -227,7 +227,7 @@ func isWiderInteger(a, b string) bool {
 	width := func(typeName string) int {
 		return slices.Index([]string{"smallint", "integer", "bigint"}, normalizeTypeName(typeName, GeneratorModePostgres))
 	}
-	return width(a) > width(b)
+	return width(b) >= 0 && width(a) > width(b)
 }
 
 // appendSerialTypeChange changes the width of a serial column and of its sequence. The type that

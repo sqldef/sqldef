@@ -182,16 +182,30 @@ func (d *PostgresDatabase) generatedColumnLimits(table QualifiedName, column str
 		JOIN pg_namespace n ON n.oid = c.relnamespace
 		WHERE c.oid IN (SELECT oid FROM views) OR EXISTS (
 			SELECT 1
-			FROM pg_constraint f
-			JOIN attributes a ON a.attrelid = f.confrelid AND a.attnum = ANY (f.confkey)
-			WHERE f.contype = 'f' AND f.conparentid = 0 AND f.conrelid = c.oid
-		) OR EXISTS (
-			SELECT 1
 			FROM pg_policy p
 			JOIN pg_depend d ON d.classid = 'pg_policy'::regclass AND d.objid = p.oid AND d.refclassid = 'pg_class'::regclass
 			JOIN attributes a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
 			WHERE p.polrelid = c.oid
 		)
+		ORDER BY 1, 2
+	`, name, column)
+	if err != nil {
+		return limits, err
+	}
+	limits.Referencing, err = d.queryNames(`
+		WITH RECURSIVE columns AS (
+			SELECT $1::regclass::oid AS oid
+			UNION
+			SELECT i.inhrelid
+			FROM pg_inherits i
+			JOIN columns c ON c.oid = i.inhparent
+		)
+		SELECT DISTINCT n.nspname, r.relname
+		FROM columns c
+		JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = $2 AND NOT a.attisdropped
+		JOIN pg_constraint f ON f.contype = 'f' AND f.conparentid = 0 AND f.confrelid = c.oid AND a.attnum = ANY (f.confkey)
+		JOIN pg_class r ON r.oid = f.conrelid
+		JOIN pg_namespace n ON n.oid = r.relnamespace
 		ORDER BY 1, 2
 	`, name, column)
 	if err != nil {
@@ -226,6 +240,23 @@ func (d *PostgresDatabase) generatedColumnLimits(table QualifiedName, column str
 			FROM views v
 			JOIN pg_type row ON row.typrelid = v.oid
 			JOIN pg_type t ON t.oid IN (row.oid, row.typarray)
+		), row_types AS (
+			SELECT t.oid
+			FROM columns c
+			JOIN pg_type t ON t.typrelid = c.oid
+			UNION
+			SELECT t.oid
+			FROM row_types r
+			CROSS JOIN LATERAL (
+				SELECT typarray FROM pg_type WHERE oid = r.oid AND typarray <> 0
+				UNION ALL
+				SELECT oid FROM pg_type WHERE typbasetype = r.oid
+				UNION ALL
+				SELECT c.reltype
+				FROM pg_attribute a
+				JOIN pg_class c ON c.oid = a.attrelid AND c.relkind = 'c'
+				WHERE a.atttypid = r.oid AND a.attnum > 0 AND NOT a.attisdropped
+			) t (oid)
 		)
 		SELECT EXISTS (
 			SELECT 1
@@ -275,8 +306,19 @@ func (d *PostgresDatabase) generatedColumnLimits(table QualifiedName, column str
 			JOIN pg_depend d ON d.classid = 'pg_class'::regclass AND d.refclassid = 'pg_class'::regclass AND d.refobjid = a.attrelid AND d.refobjsubid = a.attnum AND d.deptype = 'a'
 			JOIN pg_class s ON s.oid = d.objid AND s.relkind = 'S'
 			WHERE a.attrelid = $1::regclass AND a.attname = $2
+		), EXISTS (
+			SELECT 1
+			FROM pg_attribute a
+			JOIN pg_class c ON c.oid = a.attrelid AND c.relkind IN ('r', 'm', 'p')
+			WHERE a.atttypid IN (SELECT oid FROM row_types) AND a.attnum > 0 AND NOT a.attisdropped
+		), EXISTS (
+			SELECT 1
+			FROM columns c
+			JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = $2 AND NOT a.attisdropped
+			JOIN pg_depend d ON d.classid = 'pg_constraint'::regclass AND d.refclassid = 'pg_class'::regclass AND d.refobjid = a.attrelid AND d.refobjsubid = a.attnum
+			JOIN pg_constraint con ON con.oid = d.objid AND NOT con.convalidated
 		)
-	`, name, column).Scan(&limits.OtherReaders, &limits.PartitionDependents, &limits.PartitionIndexes, &limits.OwnsSequence)
+	`, name, column).Scan(&limits.OtherReaders, &limits.PartitionDependents, &limits.PartitionIndexes, &limits.OwnsSequence, &limits.InRowType, &limits.Unvalidated)
 }
 
 func (d *PostgresDatabase) queryNames(query string, args ...any) ([]QualifiedName, error) {
@@ -301,7 +343,7 @@ func (d *PostgresDatabase) queryNames(query string, args ...any) ([]QualifiedNam
 func (d *PostgresDatabase) columnDependents(table QualifiedName, column string) ([]database.PostgresColumnDependent, error) {
 	// to_jsonb reads the columns of the catalogs that only some versions have
 	rows, err := d.db.Query(`
-		WITH columns AS (
+		WITH RECURSIVE columns AS (
 			SELECT c.oid, a.attnum, a.attacl, a.attoptions, a.attstorage, typ.typstorage, to_jsonb(a)->>'attcompression' AS attcompression,
 				format('%s ALTER COLUMN %I SET', c.oid::regclass, a.attname) AS set_column
 			FROM pg_class c
@@ -313,13 +355,30 @@ func (d *PostgresDatabase) columnDependents(table QualifiedName, column string) 
 			SELECT DISTINCT d.classid, d.objid
 			FROM columns c
 			JOIN pg_depend d ON d.refclassid = 'pg_class'::regclass AND d.refobjid = c.oid AND d.refobjsubid = c.attnum
+		), tables AS (
+			SELECT oid
+			FROM columns
+			UNION
+			SELECT i.inhrelid
+			FROM pg_inherits i
+			JOIN tables t ON t.oid = i.inhparent
+		), views AS (
+			SELECT r.ev_class AS oid
+			FROM tables t
+			JOIN pg_attribute a ON a.attrelid = t.oid AND a.attname = $3 AND NOT a.attisdropped
+			JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.refclassid = 'pg_class'::regclass AND d.refobjid = a.attrelid AND d.refobjsubid = a.attnum
+			JOIN pg_rewrite r ON r.oid = d.objid AND r.rulename = '_RETURN'
+			UNION
+			SELECT r.ev_class
+			FROM views v
+			JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.refclassid = 'pg_class'::regclass AND d.refobjid = v.oid
+			JOIN pg_rewrite r ON r.oid = d.objid AND r.rulename = '_RETURN'
 		), indexes AS (
-			SELECT i.*, ic.relname, con.oid AS conoid
+			SELECT i.*, ic.relname, ic.relnamespace, ic.reloptions, ic.reltablespace, con.oid AS conoid
 			FROM pg_index i
-			JOIN columns c ON c.oid = i.indrelid
 			JOIN pg_class ic ON ic.oid = i.indexrelid
 			LEFT JOIN pg_constraint con ON con.conindid = i.indexrelid AND con.conrelid = i.indrelid AND con.contype IN ('p', 'u', 'x')
-			WHERE EXISTS (
+			WHERE i.indrelid IN (SELECT oid FROM views) OR i.indrelid IN (SELECT oid FROM columns) AND EXISTS (
 				SELECT 1
 				FROM dependents d
 				WHERE d.classid = 'pg_class'::regclass AND d.objid = i.indexrelid OR d.classid = 'pg_constraint'::regclass AND d.objid = con.oid
@@ -360,6 +419,36 @@ func (d *PostgresDatabase) columnDependents(table QualifiedName, column string) 
 				CASE WHEN acl.is_grantable THEN ' WITH GRANT OPTION' ELSE '' END),
 				CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(acl.grantee)::text END, false, '', 0, ''
 			FROM columns c, aclexplode(c.attacl) acl
+			UNION ALL
+			SELECT 9, 0, 0, format('ALTER %s %I.%s %s', CASE c.relkind WHEN 'm' THEN 'MATERIALIZED VIEW' ELSE 'VIEW' END, c.relnamespace::regnamespace, chr(1), setting.action), '', false, 'view', c.oid, c.relname::text
+			FROM views v
+			JOIN pg_class c ON c.oid = v.oid
+			CROSS JOIN LATERAL (
+				SELECT format('SET (%s)', string_agg(format('%s = %L', option_name, option_value), ', '))
+				FROM pg_options_to_table(c.reloptions)
+				HAVING count(*) > 0
+				UNION ALL
+				SELECT format('SET TABLESPACE %I', spcname) FROM pg_tablespace WHERE oid = c.reltablespace
+				UNION ALL
+				SELECT format('ALTER COLUMN %I SET DEFAULT %s', a.attname, pg_get_expr(def.adbin, def.adrelid))
+				FROM pg_attrdef def
+				JOIN pg_attribute a ON a.attrelid = def.adrelid AND a.attnum = def.adnum
+				WHERE def.adrelid = c.oid
+			) setting (action)
+			UNION ALL
+			SELECT 9, 'pg_class'::regclass, i.indexrelid, format('ALTER INDEX %I.%s %s', i.relnamespace::regnamespace, chr(1), setting.action), '', false, 'index setting', i.indrelid, i.relname::text
+			FROM indexes i
+			CROSS JOIN LATERAL (
+				SELECT format('SET (%s)', string_agg(format('%s = %L', option_name, option_value), ', '))
+				FROM pg_options_to_table(i.reloptions)
+				HAVING count(*) > 0
+				UNION ALL
+				SELECT format('SET TABLESPACE %I', spcname) FROM pg_tablespace WHERE oid = i.reltablespace
+				UNION ALL
+				SELECT format('ALTER COLUMN %s SET STATISTICS %s', a.attnum, to_jsonb(a)->>'attstattarget')
+				FROM pg_attribute a
+				WHERE a.attrelid = i.indexrelid AND (to_jsonb(a)->>'attstattarget')::int >= 0
+			) setting (action)
 			UNION ALL
 			SELECT 9, 'pg_class'::regclass, i.indexrelid, format('ALTER TABLE %s %s %s', i.indrelid::regclass, mark.name, chr(1)), '', false, 'index', i.indrelid, i.relname::text
 			FROM indexes i, (VALUES ('REPLICA IDENTITY USING INDEX'), ('CLUSTER ON')) mark (name)

@@ -3781,6 +3781,101 @@ CREATE TABLE items () INHERITS (other.items);
 	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, "CREATE TABLE items (price integer, total bigint GENERATED ALWAYS AS (price + 2) STORED);\n", config))
 }
 
+func TestPsqldefLeavesGeneratedColumnItCannotPutBack(t *testing.T) {
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true, TargetSchema: []string{"public"}}
+	for name, tt := range map[string]struct{ current, desired string }{
+		"check that is not valid": {`
+CREATE TABLE items (price integer, total integer GENERATED ALWAYS AS (price) STORED);
+INSERT INTO items VALUES (-1);
+ALTER TABLE items ADD CONSTRAINT positive CHECK (total > 0) NOT VALID;
+`, "CREATE TABLE items (price integer, total numeric GENERATED ALWAYS AS (price) STORED, CONSTRAINT positive CHECK (total > 0));\n"},
+		"row type": {`
+CREATE TABLE items (price integer, total integer GENERATED ALWAYS AS (price) STORED);
+CREATE SCHEMA other;
+CREATE TYPE other.pair AS (items public.items[]);
+CREATE TABLE other.refs (pair other.pair);
+`, "CREATE TABLE items (price integer, total integer GENERATED ALWAYS AS (price + 1) STORED);\n"},
+		"type of column read by unmanaged view": {`
+CREATE TABLE items (price integer, total integer GENERATED ALWAYS AS (price) STORED);
+CREATE SCHEMA other;
+CREATE VIEW other.totals AS SELECT total FROM items;
+`, "CREATE TABLE items (price integer, total bigint GENERATED ALWAYS AS (price) STORED);\n"},
+		"type of column that owns a sequence": {`
+CREATE TABLE items (price integer, total numeric(10, 0) GENERATED ALWAYS AS (price * 1.15) STORED);
+CREATE SEQUENCE totals OWNED BY items.total;
+`, "CREATE TABLE items (price integer, total numeric(10, 2) GENERATED ALWAYS AS (price * 1.15) STORED);\nCREATE SEQUENCE totals;\n"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetTestDatabase()
+			mustPgExec(testDatabaseName, tt.current)
+			assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, tt.desired, config))
+		})
+	}
+}
+
+func TestPsqldefLeavesGeneratedColumnThatPolicyReadsInOtherCase(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, `CREATE TABLE items ("firstName" text, "fullName" text GENERATED ALWAYS AS (upper("firstName")) STORED);
+CREATE POLICY named ON items USING ("fullName" <> '');
+`)
+	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, `CREATE TABLE items (firstName text, fullName varchar(10) GENERATED ALWAYS AS (lower(firstName)) STORED);
+CREATE POLICY named ON items USING (fullName <> '');
+`, database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}))
+}
+
+func TestPsqldefWidenGeneratedColumnInPlace(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TABLE items (price integer, total integer GENERATED ALWAYS AS (price) STORED);\nCREATE SEQUENCE totals OWNED BY items.total;\n")
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	schema := "CREATE TABLE items (price integer, total bigint GENERATED ALWAYS AS (price) STORED);\nCREATE SEQUENCE totals;\n"
+	assert.Equal(t, wrapWithTransaction(`ALTER TABLE "public"."items" ALTER COLUMN "total" TYPE bigint;`+"\n"), assertApplyOutputWithConfig(t, schema, config))
+	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, schema, config))
+}
+
+func TestPsqldefRecreateGeneratedColumnWithSettingsOfViewsAndIndexes(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, `CREATE TABLE items (price integer, total integer GENERATED ALWAYS AS (price) STORED);
+CREATE INDEX totals_index ON items (total) WITH (fillfactor = 70);
+CREATE INDEX twice_index ON items ((total * 2));
+ALTER INDEX twice_index ALTER COLUMN 1 SET STATISTICS 5;
+CREATE VIEW totals WITH (security_barrier = true) AS SELECT total FROM items;
+ALTER VIEW totals ALTER COLUMN total SET DEFAULT 1;
+CREATE MATERIALIZED VIEW stored_totals WITH (fillfactor = 60) AS SELECT total FROM items;
+CREATE INDEX stored_index ON stored_totals (total) WITH (fillfactor = 50);
+`)
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	schema := `CREATE TABLE items (price integer, total numeric GENERATED ALWAYS AS (price + 1) STORED);
+CREATE INDEX totals_index ON items (total);
+CREATE INDEX twice_index ON items ((total * 2));
+CREATE VIEW totals AS SELECT total FROM items;
+CREATE MATERIALIZED VIEW stored_totals AS SELECT total FROM items;
+CREATE INDEX stored_index ON stored_totals (total);
+`
+	output := assertApplyOutputWithConfig(t, schema, config)
+	for _, statement := range []string{
+		`ALTER INDEX public.totals_index SET (fillfactor = '70');`,
+		`ALTER INDEX public.twice_index ALTER COLUMN 1 SET STATISTICS 5;`,
+		`ALTER VIEW public.totals SET (security_barrier = 'true');`,
+		`ALTER VIEW public.totals ALTER COLUMN total SET DEFAULT 1;`,
+		`ALTER MATERIALIZED VIEW public.stored_totals SET (fillfactor = '60');`,
+		`ALTER INDEX public.stored_index SET (fillfactor = '50');`,
+	} {
+		assert.Contains(t, output, statement)
+	}
+	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, schema, config))
+}
+
+func TestPsqldefKeepsMatchFullUnlessWrittenOtherwise(t *testing.T) {
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	schema := "CREATE TABLE items (a integer, b integer, PRIMARY KEY (a, b));\nCREATE TABLE refs (a integer, b integer, CONSTRAINT ref FOREIGN KEY (a, b) REFERENCES items (a, b)%s);\n"
+	for match, keeps := range map[string]bool{"": true, " MATCH SIMPLE": false} {
+		resetTestDatabase()
+		mustPgExec(testDatabaseName, fmt.Sprintf(schema, " MATCH FULL"))
+		output := assertApplyOutputWithConfig(t, fmt.Sprintf(schema, match+" ON DELETE CASCADE"), config)
+		assert.Equal(t, keeps, strings.Contains(output, "MATCH FULL"), output)
+	}
+}
+
 func TestPsqldefLeavesInheritedGeneratedColumn(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, `

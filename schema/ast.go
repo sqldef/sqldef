@@ -396,6 +396,7 @@ type ForeignKey struct {
 	referenceTableName QualifiedName
 	referenceColumns   []Ident
 	matchFull          bool
+	hasMatch           bool // MATCH is written, SIMPLE or not
 	inline             bool // REFERENCES of a column
 	onDelete           string
 	onUpdate           string

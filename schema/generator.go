@@ -6152,8 +6152,8 @@ func (g *Generator) isPartitionTrigger(trigger *Trigger) bool {
 	}) || g.isPartitionTrigger(&Trigger{name: trigger.name, tableName: parent})
 }
 
-// keepMatchFull has the desired foreign keys keep the MATCH FULL that only the database has when they are
-// added again, as MATCH is not compared
+// keepMatchFull has the desired foreign keys without a MATCH keep the MATCH FULL of the database when they
+// are added again, as MATCH is not compared
 func (g *Generator) keepMatchFull(desiredDDLs []DDL, currentTables []*Table, foreignKeysToSkippedTables []*AddForeignKey) {
 	for _, ddl := range desiredDDLs {
 		create, ok := ddl.(*CreateTable)
@@ -6176,7 +6176,7 @@ func (g *Generator) keepMatchFull(desiredDDLs []DDL, currentTables []*Table, for
 			}
 		}
 		keep := func(foreignKey *ForeignKey) {
-			foreignKey.matchFull = foreignKey.matchFull || slices.ContainsFunc(currentForeignKeys, func(current ForeignKey) bool {
+			foreignKey.matchFull = foreignKey.matchFull || !foreignKey.hasMatch && slices.ContainsFunc(currentForeignKeys, func(current ForeignKey) bool {
 				if foreignKey.constraintName.IsEmpty() {
 					return current.matchFull && slices.EqualFunc(current.indexColumns, foreignKey.indexColumns, g.identsEqual)
 				}

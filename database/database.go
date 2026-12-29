@@ -136,12 +136,19 @@ type PostgresGeneratedColumnLimits struct {
 	// Relatives are the tables that inherit the column from the table or the other way around,
 	// partitions aside
 	Relatives []QualifiedName
-	// Readers are the tables with a foreign key to the column and the views that read it, which
-	// PostgreSQL does not drop the column with
+	// Readers are the views and the tables with a policy that read the column, which PostgreSQL neither
+	// drops the column with nor changes its type with
 	Readers []QualifiedName
+	// Referencing are the tables with a foreign key to the column, which PostgreSQL does not drop it with
+	Referencing []QualifiedName
 	// OtherReaders is set where something else that psqldef can't create again keeps the column from
 	// being dropped, such as a function with an SQL body or a publication
 	OtherReaders bool
+	// InRowType is set where a table has a column of the row type of the table, which PostgreSQL does not
+	// write the stored values of a column again with
+	InRowType bool
+	// Unvalidated is set where a constraint that is NOT VALID reads the column, which psqldef can't write
+	Unvalidated bool
 	// OwnsSequence is set where a sequence is OWNED BY the column, which PostgreSQL drops with it
 	OwnsSequence bool
 	// PartitionDependents is set where a partition has an index, a constraint or a setting for the
@@ -163,8 +170,8 @@ type PostgresColumnDependent struct {
 	OfType    bool     // The statement only suits the type that the column has
 	Late      bool     // The statement needs what is created after the columns
 
-	// The object that the statement changes, if psqldef creates it: a trigger, a policy or an index. The
-	// statement has PostgresObjectNamePlaceholder for its name, which the schema may have in another case.
+	// The object that the statement changes, if psqldef creates it: a trigger, a policy, a view, an index,
+	// or "index setting" for one that only suits the same index. The statement has PostgresObjectNamePlaceholder for its name, which the schema may have in another case.
 	ObjectType  string
 	ObjectTable QualifiedName
 	ObjectName  string

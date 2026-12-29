@@ -263,7 +263,7 @@ func (g *Generator) releasePostgresGeneratedColumns(desiredDDLs []DDL) ([]statem
 			index, ok := ddl.(*CreateIndex)
 			return ok && g.qualifiedNamesEqual(index.tableName, create.table.name) && isIndexOnOnly(index.statement)
 		})
-		tableDDLs, err := g.releaseGeneratedColumnsOf(current, &create.table, createsIndexOnOnly)
+		tableDDLs, err := g.releaseGeneratedColumnsOf(current, &create.table, desiredDDLs, createsIndexOnOnly)
 		if err != nil {
 			return nil, err
 		}
@@ -430,6 +430,19 @@ func (r *columnNameResolver) resolveSource(generated *Generated) string {
 	return source
 }
 
+// hasViewOptions reports whether a statement creates a view WITH options
+func hasViewOptions(statement string) bool {
+	tokenizer := parser.NewTokenizer(statement, parser.ParserModePostgres)
+	for {
+		switch token, _ := tokenizer.Scan(); token {
+		case parser.WITH:
+			return true
+		case 0, parser.AS:
+			return false
+		}
+	}
+}
+
 // isIndexOnOnly reports whether a statement creates an index ON ONLY a partitioned table
 func isIndexOnOnly(statement string) bool {
 	tokenizer := parser.NewTokenizer(statement, parser.ParserModePostgres)
@@ -443,7 +456,7 @@ func isIndexOnOnly(statement string) bool {
 	}
 }
 
-func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table, createsIndexOnOnly bool) ([]statement, error) {
+func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table, desiredDDLs []DDL, createsIndexOnOnly bool) ([]statement, error) {
 	type release struct {
 		change generatedColumnChange
 		// desired is nil for a column to be removed
@@ -484,11 +497,20 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table, createsIn
 					if change == generatedColumnSetExpression && limits.NoVirtualSetExpression && desiredColumn.generated.generatedType == GeneratedTypeVirtual {
 						change = generatedColumnRecreate
 					}
+					isUnmanaged := func(name QualifiedName) bool { return !g.managesRelation(name) }
+					hasOtherReaders := limits.OtherReaders || slices.ContainsFunc(limits.Readers, isUnmanaged)
+					writesValues := change != generatedColumnDropExpression && desiredColumn.generated != nil && desiredColumn.generated.generatedType == GeneratedTypeStored
 					reason := ""
-					if limits.PartitionExpressions && desiredColumn.generated != nil {
+					if limits.InRowType && writesValues {
+						reason = "a table has a column of the row type of its table"
+					} else if limits.PartitionExpressions && desiredColumn.generated != nil {
 						reason = "a partition has an expression of its own for it"
-					} else if change == generatedColumnRecreate && (limits.OtherReaders || slices.ContainsFunc(limits.Readers, func(reader QualifiedName) bool { return !g.managesRelation(reader) })) {
+					} else if change == generatedColumnRecreate && (hasOtherReaders || slices.ContainsFunc(limits.Referencing, isUnmanaged)) {
 						reason = "something that psqldef doesn't create again reads it"
+					} else if change == generatedColumnRecreate && limits.Unvalidated {
+						reason = "a constraint that is NOT VALID reads it, which PostgreSQL would check"
+					} else if change == generatedColumnRecreate && g.isReadInOtherCase(current, desired, desiredColumn, desiredDDLs) {
+						reason = "the schema has a statement to create again that reads a column in another case without quotes"
 					} else if change == generatedColumnRecreate && limits.OwnsSequence {
 						reason = "a sequence is owned by it, which would be dropped along with it"
 					} else if change == generatedColumnRecreate && (limits.PartitionDependents || limits.PartitionIndexes && createsIndexOnOnly) {
@@ -498,8 +520,9 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table, createsIn
 					}
 					if reason != "" {
 						if currentColumn.generated != nil && desiredColumn.generated != nil && currentColumn.generated.generatedType == desiredColumn.generated.generatedType &&
-							g.haveSameGenerationExpression(current, desired, currentColumn, desiredColumn) {
-							// ALTER COLUMN TYPE changes the type alone in place
+							g.haveSameGenerationExpression(current, desired, currentColumn, desiredColumn) &&
+							(g.haveSameColumnType(currentColumn, desiredColumn) || !hasOtherReaders && !limits.InRowType && !currentColumn.array && !desiredColumn.array && isWiderInteger(desiredColumn.typeName, currentColumn.typeName)) {
+							// ALTER COLUMN TYPE casts the stored values in place, which are the same as generated again
 							left = append(left, currentColumn)
 							continue
 						}
@@ -727,9 +750,33 @@ func (g *Generator) createdDependent(currentTable *Table, dependent database.Pos
 			}
 		}
 		return "", false
-	case "index":
-		for _, index := range g.desiredTableOf(currentTable).indexes {
+	case "view":
+		for _, view := range g.desiredViews {
+			if g.qualifiedNamesEqual(view.name, dependent.ObjectTable) {
+				return createdName(view.name.Name, true), !hasViewOptions(view.statement)
+			}
+		}
+		return "", false
+	case "index", "index setting":
+		var indexes, currentIndexes []Index
+		if view := g.findViewByName(g.desiredViews, dependent.ObjectTable); view != nil {
+			indexes = view.indexes
+			if view := g.findViewByName(g.currentViews, dependent.ObjectTable); view != nil {
+				currentIndexes = view.indexes
+			}
+		} else if g.sameTable(currentTable.name, dependent.ObjectTable) {
+			indexes, currentIndexes = g.desiredTableOf(currentTable).indexes, currentTable.indexes
+		} else {
+			return "", false
+		}
+		for _, index := range indexes {
 			if isObject(index.name) {
+				if dependent.ObjectType == "index setting" && (len(index.options) > 0 || !slices.ContainsFunc(currentIndexes, func(current Index) bool {
+					return g.identsEqual(current.name, index.name) && current.AccessMethod() == index.AccessMethod() && len(current.columns) == len(index.columns)
+				})) {
+					// The schema has its own, or another index
+					return "", false
+				}
 				return createdName(index.name, index.constraint || index.primary), true
 			}
 		}
@@ -997,6 +1044,38 @@ func (g *Generator) releaseForeignKeysTo(table *Table, column Ident, keep func(*
 		})
 	}
 	return ddls
+}
+
+// isReadInOtherCase reports whether a statement of the schema that reads a column has the name of one in a
+// case that PostgreSQL does not find, as psqldef writes the statement as it is
+func (g *Generator) isReadInOtherCase(current, desired *Table, column *Column, desiredDDLs []DDL) bool {
+	resolver := columnNameResolver{g: g, current: current, desired: desired}
+	return slices.ContainsFunc(desiredDDLs, func(ddl DDL) bool {
+		switch ddl := ddl.(type) {
+		case *CreateIndex:
+			if !g.qualifiedNamesEqual(ddl.tableName, desired.name) {
+				return false
+			}
+		case *AddPolicy:
+			if !g.qualifiedNamesEqual(ddl.tableName, desired.name) {
+				return false
+			}
+		case *Trigger:
+			if !g.qualifiedNamesEqual(ddl.tableName, desired.name) {
+				return false
+			}
+		case *View:
+		default:
+			return false
+		}
+		reads, inOtherCase := false, false
+		parser.ReplaceIdentifiers(ddl.Statement(), parser.ParserModePostgres, func(name Ident) string {
+			reads = reads || g.identsEqual(name, column.name)
+			inOtherCase = inOtherCase || resolver.actualName(name) != ""
+			return ""
+		})
+		return reads && inOtherCase
+	})
 }
 
 func (g *Generator) managesRelation(name QualifiedName) bool {
