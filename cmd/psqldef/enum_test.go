@@ -388,23 +388,41 @@ func TestPsqldefEnumRecreationNextToOtherFailure(t *testing.T) {
 }
 
 func TestPsqldefEnumRecreationRunsBeforeApplyOnce(t *testing.T) {
-	for name, test := range map[string]struct{ kinds, moods, want string }{
-		"RejectedType":       {"'b'", "'ok'", "{b}{sad,ok}1"},
-		"NewValueOfOtherOne": {"'a', 'b', 'new'", "'sad'", "{a,b,new}{sad}1"},
+	const tables = "CREATE TABLE c (n int); CREATE TABLE t (k kind, m mood DEFAULT 'sad'"
+	for name, test := range map[string]struct {
+		desired, want string
+		fails         bool
+	}{
+		"OtherTypeAlone":     {desired: "CREATE TYPE kind AS ENUM ('b'); CREATE TYPE mood AS ENUM ('ok');" + tables + ");", want: "{b}{sad,ok}1"},
+		"OtherChanges":       {desired: "CREATE TYPE kind AS ENUM ('b'); CREATE TYPE mood AS ENUM ('ok');" + tables + ", note text);", want: "{a,b}{sad,ok}1"},
+		"NewValueOfOtherOne": {desired: "CREATE TYPE kind AS ENUM ('a', 'b', 'new'); CREATE TYPE mood AS ENUM ('sad');" + strings.Replace(tables, "k kind", "k kind DEFAULT 'new'", 1) + ");", want: "{a,b}{sad,ok}0", fails: true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			resetTestDatabase()
-			mustPgExec(testDatabaseName, "CREATE TYPE kind AS ENUM ('a', 'b'); CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE TABLE c (n int); CREATE TABLE t (k kind, m mood DEFAULT 'sad'); INSERT INTO c VALUES (0);")
+			mustPgExec(testDatabaseName, "CREATE TYPE kind AS ENUM ('a', 'b'); CREATE TYPE mood AS ENUM ('sad', 'ok');"+tables+"); INSERT INTO c VALUES (0);")
 
-			kindDefault := ""
-			if strings.Contains(test.kinds, "new") {
-				kindDefault = "DEFAULT 'new'"
-			}
-			tu.WriteFile("schema.sql", fmt.Sprintf("CREATE TYPE kind AS ENUM (%s); CREATE TYPE mood AS ENUM (%s); CREATE TABLE c (n int); CREATE TABLE t (k kind %s, m mood DEFAULT 'sad');", test.kinds, test.moods, kindDefault))
-			tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--enable-drop", "--before-apply", "SET lock_timeout = '9s' -- a\n; SET statement_timeout = '9s'; UPDATE c SET n = n + 1")...)
+			tu.WriteFile("schema.sql", test.desired)
+			_, err := tu.Execute("./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--enable-drop", "--before-apply", "SET lock_timeout = '9s' -- a\n; UPDATE c SET n = n + 1")...)
+			assert.Equal(t, test.fails, err != nil)
 			got, err := pgQuery(testDatabaseName, "SELECT concat(enum_range(NULL::kind), enum_range(NULL::mood), n) FROM c")
 			require.NoError(t, err)
 			assert.Equal(t, test.want, strings.TrimSpace(got))
+		})
+	}
+}
+
+func TestPsqldefEnumRecreationNextToNamesakesInLegacyMode(t *testing.T) {
+	for name, tables := range map[string]string{
+		"Column": `CREATE TABLE t (id int, "Id" text, m mood); CREATE UNIQUE INDEX i ON t (id) WHERE m = 'ok';`,
+		"Table":  `CREATE TABLE t (id int, m mood); CREATE TABLE "T" (id int, m mood); CREATE UNIQUE INDEX i ON t (id) WHERE m = 'ok';`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetTestDatabase()
+			mustPgExec(testDatabaseName, "CREATE TYPE mood AS ENUM ('sad', 'ok');"+tables)
+			tu.WriteFile("schema.sql", "CREATE TYPE mood AS ENUM ('ok');"+tables)
+			out := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--enable-drop")...)
+			assert.Contains(t, out, "-- Skipped: CREATE TYPE")
+			assert.Contains(t, out, "legacy_ignore_quotes cannot tell apart")
 		})
 	}
 }

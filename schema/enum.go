@@ -225,6 +225,9 @@ func (r *enumRecreation) prepare(values []string) (string, error) {
 	if len(r.leaving) > 0 {
 		return r.leaving[0] + " still has the type before this run. Run again after it.", nil
 	}
+	if table := r.tableWithNamesakes(); table != "" {
+		return "The database has names that differ only in case in or next to " + table + ", which legacy_ignore_quotes cannot tell apart.", nil
+	}
 	if name := r.nameInOtherCase(); r.legacyIgnoreQuotes && name != "" {
 		return "The schema file has " + name + " in another case than the database, where legacy_ignore_quotes cannot restore its defaults and constraints.", nil
 	}
@@ -286,6 +289,27 @@ func (r *enumRecreation) prepare(values []string) (string, error) {
 	r.access = access
 	r.chooseOldName()
 	return obstacle, nil
+}
+
+// tableWithNamesakes returns the name of a table to change that shares its name with another one,
+// or has columns that do, if case does not count, or ""
+func (r *enumRecreation) tableWithNamesakes() string {
+	for _, table := range r.currentTables {
+		if len(r.columns[table]) == 0 && !slices.ContainsFunc(r.dependents, func(dependent enumDependent) bool { return dependent.table == table }) {
+			continue
+		}
+		for _, other := range r.currentTables {
+			if other != table && r.qualifiedNamesEqual(other.name, table.name) {
+				return table.name.RawString()
+			}
+		}
+		for _, column := range getSortedColumns(table.columns) {
+			if r.findColumnByName(table.columns, column.name) != column {
+				return table.name.RawString()
+			}
+		}
+	}
+	return ""
 }
 
 // nameInOtherCase returns the name of a table with a constraint or a default to restore, or of the

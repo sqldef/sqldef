@@ -166,13 +166,19 @@ func RunDDLs(generatorMode schema.GeneratorMode, db database.Database, sqlParser
 	// The settings of --before-apply must not reach the next export and run
 	db.DB().SetMaxIdleConns(0)
 
+	// Its updates must run once, so that no more than one of the following runs may commit them
+	updatesBefore := options.Config.PostgresUpdatesBefore
 	// The only type is to blame, unless another one that is not created again has new values
 	retries := len(recreatedEnums) > 1 || database.IsUseOfNewEnumValue(err)
 	const reason = "PostgreSQL rejected the migration that creates it again: "
+	untried := "PostgreSQL rejected the whole migration. The type is tried alone after the other changes: "
+	if updatesBefore {
+		untried = "PostgreSQL rejected the whole migration. Run psqldef again to try the type alone if this run ends without it: "
+	}
 	kept := map[string]string{}
 	for _, name := range recreatedEnums {
 		if retries {
-			kept[name] = "PostgreSQL rejected the whole migration. The type is tried alone after the other changes: " + err.Error()
+			kept[name] = untried + err.Error()
 		} else {
 			kept[name] = reason + err.Error()
 		}
@@ -180,37 +186,36 @@ func RunDDLs(generatorMode schema.GeneratorMode, db database.Database, sqlParser
 	generate := func(kept map[string]string) ([]string, []string, error) {
 		return schema.GenerateIdempotentDDLsKeepingEnumTypes(generatorMode, sqlParser, options.DesiredDDLs, currentDDLs, options.Config, db.GetDefaultSchema(), kept)
 	}
-	beforeApply := options.BeforeApply
 	run := func(ddls []string) error {
-		err := database.RunDDLs(db, ddls, beforeApply, ddlSuffix, logger)
-		if err == nil {
-			// Its other statements are committed now. A setting may end with a line comment.
-			beforeApply = strings.Join(options.Config.PostgresSettings, "\n;\n")
-		}
-		return err
+		return database.RunDDLs(db, ddls, options.BeforeApply, ddlSuffix, logger)
 	}
 
 	others, _, err := generate(kept)
 	if err != nil {
 		return err
 	}
-	// Also tells whether the types are to blame, before their tables are written again
-	err = run(others)
-	if database.IsUseOfNewEnumValue(err) {
-		// The new values of a type that is not created again have to be committed before their use
-		if err := run(throughAddedEnumValues(others)); err != nil {
-			return err
-		}
-		if currentDDLs, err = db.ExportDDLs(); err != nil {
-			return err
-		}
-		if others, _, err = generate(kept); err != nil {
-			return err
-		}
+	hasOthers := slices.ContainsFunc(others, func(ddl string) bool { return !database.IsCommentedOut(ddl) })
+	if hasOthers || !retries || !updatesBefore {
+		// Also tells whether the types are to blame, before their tables are written again
 		err = run(others)
-	}
-	if err != nil || !retries {
-		return err
+		if database.IsUseOfNewEnumValue(err) && !updatesBefore {
+			// The new values of a type that is not created again have to be committed before their use
+			if err := run(throughAddedEnumValues(others)); err != nil {
+				return err
+			}
+			if currentDDLs, err = db.ExportDDLs(); err != nil {
+				return err
+			}
+			if others, _, err = generate(kept); err != nil {
+				return err
+			}
+			err = run(others)
+		}
+		if updatesBefore && database.IsUseOfNewEnumValue(err) {
+			// One of the types may be the one with the new value
+		} else if err != nil || updatesBefore || !retries {
+			return err
+		}
 	}
 
 	for _, name := range recreatedEnums {
@@ -229,9 +234,12 @@ func RunDDLs(generatorMode schema.GeneratorMode, db database.Database, sqlParser
 		if err := run(ddls); database.IsRejection(err) {
 			kept[name] = reason + err.Error()
 			slog.Warn("An enum type is not created again to remove or reorder its values.", "type", name, "reason", kept[name])
-		} else if err != nil {
+		} else if err != nil || updatesBefore {
 			return err
 		}
+	}
+	if updatesBefore {
+		return run(others)
 	}
 	return nil
 }
