@@ -3663,6 +3663,40 @@ CREATE FUNCTION get_totals() RETURNS SETOF all_totals LANGUAGE sql STABLE AS $$ 
 	assertApplyOutputWithEnableDrop(t, strings.Replace(schema, "price * 2", "price * 3", 1), nothingModified)
 }
 
+func TestPsqldefPartitionTriggerOfSkippedTable(t *testing.T) {
+	if strings.HasPrefix(mustGetServerVersion(), "13.") {
+		t.Skip("PostgreSQL 13 has the copies as internal triggers, which psqldef does not export")
+	}
+	resetTestDatabase()
+	partition := "CREATE TABLE items_1 PARTITION OF items FOR VALUES FROM (0) TO (10);\n"
+	function := "CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;\n"
+	trigger := "CREATE TRIGGER items_touch AFTER UPDATE ON %s FOR EACH ROW EXECUTE FUNCTION touch();\n"
+	mustPgExec(testDatabaseName, "CREATE TABLE items (id integer) PARTITION BY RANGE (id);\n"+partition+function+fmt.Sprintf(trigger, "items")+
+		"COMMENT ON TRIGGER items_touch ON items_1 IS 'mine';\n")
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true, SkipTables: []string{`public\.items`}}
+	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, partition+function+fmt.Sprintf(trigger, "items_1")+"COMMENT ON TRIGGER items_touch ON items_1 IS 'mine';\n", config))
+}
+
+func TestPsqldefRecreateGeneratedColumnAndRestoreNamesInAnotherCase(t *testing.T) {
+	schema := `CREATE TABLE items (price integer, total %s GENERATED ALWAYS AS (price) STORED NOT NULL);
+CREATE UNIQUE INDEX myIndex ON items (total);
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE TRIGGER myTrigger AFTER UPDATE ON items FOR EACH ROW WHEN (NEW.total > 1) EXECUTE FUNCTION touch();
+CREATE POLICY myPolicy ON items USING (total > 1);
+`
+	for _, legacyIgnoreQuotes := range []bool{true, false} {
+		resetTestDatabase()
+		mustPgExec(testDatabaseName, fmt.Sprintf(schema, "integer")+`ALTER TABLE items DISABLE TRIGGER myTrigger;
+ALTER TABLE items REPLICA IDENTITY USING INDEX myIndex;
+COMMENT ON POLICY myPolicy ON items IS 'mine';
+`)
+		output := assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "bigint"), database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: legacyIgnoreQuotes})
+		for _, statement := range []string{"DISABLE TRIGGER", "REPLICA IDENTITY USING INDEX myindex", "COMMENT ON POLICY mypolicy"} {
+			assert.Contains(t, output, statement)
+		}
+	}
+}
+
 func TestPsqldefLeavesInheritedGeneratedColumn(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, `

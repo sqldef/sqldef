@@ -538,7 +538,9 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 				}
 				// PostgreSQL drops its copy, which has the name, along with it
 				interDDLs = append(interDDLs, dropTriggerStatement{d: g.dialect, name: source.name, table: source.tableName})
-				g.currentTriggers = slices.DeleteFunc(g.currentTriggers, func(trigger *Trigger) bool { return trigger == source })
+				g.currentTriggers = without(g.currentTriggers, func(trigger *Trigger) bool {
+					return trigger == source || g.sourceOfPartitionTrigger(trigger) == source
+				}, func(*Trigger) {})
 			}
 			triggerDDLs, err := g.generateDDLsForCreateTrigger(desired.name, desired)
 			if err != nil {
@@ -649,7 +651,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	// Triggers must be dropped before their associated tables to avoid "relation does not exist" errors
 	for _, currentTrigger := range g.currentTriggers {
 		desiredTrigger := g.findTrigger(g.desiredTriggers, currentTrigger)
-		if desiredTrigger == nil {
+		if desiredTrigger == nil && !g.isTriggerCopy(currentTrigger) {
 			switch g.mode {
 			case GeneratorModePostgres, GeneratorModeSQLite3, GeneratorModeMssql:
 				ddls = append(ddls, dropTriggerStatement{d: g.dialect, name: currentTrigger.name, table: currentTrigger.tableName})
@@ -6269,6 +6271,16 @@ func (g *Generator) sourceOfPartitionTrigger(trigger *Trigger) *Trigger {
 		return nil
 	}
 	return g.findTrigger(g.currentTriggers, &Trigger{name: trigger.name, tableName: table})
+}
+
+// isTriggerCopy reports whether PostgreSQL made a current trigger of a partition for that of the
+// partitioned table, along with which it drops it
+func (g *Generator) isTriggerCopy(trigger *Trigger) bool {
+	if _, ok := g.config.PostgresPartitionTriggers[trigger.tableName.Schema.Name+"."+trigger.tableName.Name.Name+"."+trigger.name.Name.Name]; ok {
+		return true
+	}
+	partition := g.findPartitionOfByName(g.currentPartitionOfs, trigger.tableName)
+	return partition != nil && g.findTrigger(g.currentTriggers, &Trigger{name: trigger.name, tableName: partition.parentTable}) != nil
 }
 
 // sameTable reports whether two names are those of one table, which this run may rename

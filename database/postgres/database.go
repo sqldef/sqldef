@@ -1186,6 +1186,7 @@ func (d *PostgresDatabase) triggers() ([]string, error) {
 		       t.tgname AS trigger_name,
 		       pg_get_triggerdef(t.oid) AS trigger_def,
 		       obj_description(t.oid, 'pg_trigger') AS trigger_comment,
+		       t.tgisinternal,
 		       COALESCE(pn.nspname, '') AS parent_schema,
 		       COALESCE(pc.relname, '') AS parent_table
 		FROM pg_catalog.pg_trigger t
@@ -1213,11 +1214,14 @@ func (d *PostgresDatabase) triggers() ([]string, error) {
 		var triggerSchema, tableName, triggerName, triggerDef string
 		var triggerComment sql.NullString
 		var parentSchema, parentTable string
-		if err := rows.Scan(&triggerSchema, &tableName, &triggerName, &triggerDef, &triggerComment, &parentSchema, &parentTable); err != nil {
+		var isInternal bool
+		if err := rows.Scan(&triggerSchema, &tableName, &triggerName, &triggerDef, &triggerComment, &isInternal, &parentSchema, &parentTable); err != nil {
 			return nil, err
 		}
 		if parentTable != "" {
 			d.partitionTriggers[triggerSchema+"."+tableName+"."+triggerName] = QualifiedName{Schema: NewIdentWithQuoteDetected(parentSchema), Name: NewIdentWithQuoteDetected(parentTable)}
+		}
+		if isInternal {
 			continue
 		}
 		if d.config.TargetSchema != nil && !slices.Contains(d.config.TargetSchema, triggerSchema) {

@@ -361,17 +361,17 @@ func (d *PostgresDatabase) columnDependents(table QualifiedName, column string) 
 				CASE WHEN acl.grantee = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(acl.grantee)::text END, false, '', 0, ''
 			FROM columns c, aclexplode(c.attacl) acl
 			UNION ALL
-			SELECT 9, 'pg_class'::regclass, i.indexrelid, format('ALTER TABLE %s %s %I', i.indrelid::regclass, mark.name, i.relname), '', false, 'index', i.indrelid, i.relname::text
+			SELECT 9, 'pg_class'::regclass, i.indexrelid, format('ALTER TABLE %s %s %s', i.indrelid::regclass, mark.name, chr(1)), '', false, 'index', i.indrelid, i.relname::text
 			FROM indexes i, (VALUES ('REPLICA IDENTITY USING INDEX'), ('CLUSTER ON')) mark (name)
 			WHERE CASE mark.name WHEN 'CLUSTER ON' THEN i.indisclustered ELSE i.indisreplident END
 			UNION ALL
-			SELECT 9, 0, 0, format('ALTER TABLE ONLY %s %s TRIGGER %I', c.oid::regclass,
-				CASE t.tgenabled WHEN 'D' THEN 'DISABLE' WHEN 'R' THEN 'ENABLE REPLICA' ELSE 'ENABLE ALWAYS' END, t.tgname), '', false, 'trigger', c.oid, t.tgname::text
+			SELECT 9, 0, 0, format('ALTER TABLE ONLY %s %s TRIGGER %s', c.oid::regclass,
+				CASE t.tgenabled WHEN 'D' THEN 'DISABLE' WHEN 'R' THEN 'ENABLE REPLICA' ELSE 'ENABLE ALWAYS' END, chr(1)), '', false, 'trigger', c.oid, t.tgname::text
 			FROM columns c
 			JOIN pg_trigger t ON t.tgrelid = c.oid AND NOT t.tgisinternal AND t.tgenabled <> 'O'
 			JOIN dependents d ON d.classid = 'pg_trigger'::regclass AND d.objid = t.oid
 			UNION ALL
-			SELECT 10, 0, 0, format('COMMENT ON POLICY %I ON %s IS %L', p.polname, p.polrelid::regclass, obj_description(p.oid, 'pg_policy')), '', false, 'policy', p.polrelid, p.polname::text
+			SELECT 10, 0, 0, format('COMMENT ON POLICY %s ON %s IS %L', chr(1), p.polrelid::regclass, obj_description(p.oid, 'pg_policy')), '', false, 'policy', p.polrelid, p.polname::text
 			FROM dependents d
 			JOIN pg_policy p ON d.classid = 'pg_policy'::regclass AND p.oid = d.objid
 			WHERE obj_description(p.oid, 'pg_policy') IS NOT NULL

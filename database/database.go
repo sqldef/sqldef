@@ -122,7 +122,7 @@ type GeneratorConfig struct {
 	// between, as schema.table.constraint, which PostgreSQL adds and drops along with the foreign keys
 	PostgresForeignKeyCopies map[string]bool
 	// PostgresPartitionTriggers has the copies of triggers of partitioned tables on their partitions,
-	// as schema.table.trigger, which the export leaves out, with the table that each comes from
+	// as schema.table.trigger, with the table that each comes from
 	PostgresPartitionTriggers map[string]QualifiedName
 }
 
@@ -152,6 +152,9 @@ type PostgresGeneratedColumnLimits struct {
 	PartitionIndexes bool
 }
 
+// PostgresObjectNamePlaceholder is a character that no name has
+const PostgresObjectNamePlaceholder = "\x01"
+
 // PostgresColumnDependent is a statement that brings back what is dropped with a column
 type PostgresColumnDependent struct {
 	Statement string
@@ -160,7 +163,8 @@ type PostgresColumnDependent struct {
 	OfType    bool     // The statement only suits the type that the column has
 	Late      bool     // The statement needs what is created after the columns
 
-	// The object that the statement changes, if psqldef creates it: a trigger, a policy or an index
+	// The object that the statement changes, if psqldef creates it: a trigger, a policy or an index. The
+	// statement has PostgresObjectNamePlaceholder for its name, which the schema may have in another case.
 	ObjectType  string
 	ObjectTable QualifiedName
 	ObjectName  string

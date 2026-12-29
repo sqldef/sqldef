@@ -662,6 +662,18 @@ func (g *Generator) releaseUnreadDependents(currentTable, desiredTable *Table, c
 		if dependent.Grantee != "" && isManagedGrantee(g.config, dependent.Grantee) {
 			continue
 		}
+		if g.config.EnableDrop && slices.ContainsFunc(dependent.Columns, func(name string) bool { return !kept[name] }) {
+			// PostgreSQL drops it with the other column
+			continue
+		}
+		name, isCreated := g.createdDependent(currentTable, dependent)
+		if !isCreated {
+			continue
+		}
+		if database.NeedsQuoting(name) {
+			name = parser.QuotePostgresIdent(name)
+		}
+		dependent.Statement = strings.Replace(dependent.Statement, database.PostgresObjectNamePlaceholder, name, 1)
 		var statement statement = rawStatement(dependent.Statement)
 		released := &g.releasedDependents
 		if dependent.Late {
@@ -669,13 +681,6 @@ func (g *Generator) releaseUnreadDependents(currentTable, desiredTable *Table, c
 		}
 		if slices.Contains(*released, statement) {
 			// Another column that is created again has it too
-			continue
-		}
-		if g.config.EnableDrop && slices.ContainsFunc(dependent.Columns, func(name string) bool { return !kept[name] }) {
-			// PostgreSQL drops it with the other column
-			continue
-		}
-		if !g.createsDependent(currentTable, dependent) {
 			continue
 		}
 		if renamed || slices.ContainsFunc(dependent.Columns, func(name string) bool { return renamedColumns[name] }) {
@@ -692,25 +697,44 @@ func (g *Generator) releaseUnreadDependents(currentTable, desiredTable *Table, c
 	return nil
 }
 
-// createsDependent reports whether the desired schema has the object that a statement changes, if any
-func (g *Generator) createsDependent(currentTable *Table, dependent database.PostgresColumnDependent) bool {
-	isObject := func(name Ident) bool { return name.Name == dependent.ObjectName }
+// createdDependent returns the name with which the object that a statement changes is created again, if
+// any, and whether the desired schema has it
+func (g *Generator) createdDependent(currentTable *Table, dependent database.PostgresColumnDependent) (string, bool) {
+	isObject := func(name Ident) bool { return g.identsEqual(name, NewIdentWithQuoteDetected(dependent.ObjectName)) }
+	// createdName is the name that a statement of the schema gives, or one that psqldef writes
+	createdName := func(name Ident, isWritten bool) string {
+		if name.Quoted || isWritten && g.legacyIgnoreQuotes {
+			return name.Name
+		}
+		return parser.FoldASCII(name.Name)
+	}
 	switch dependent.ObjectType {
 	case "trigger":
-		return slices.ContainsFunc(g.desiredTriggers, func(trigger *Trigger) bool {
-			return isObject(trigger.name.Name) && g.sameTable(trigger.tableName, dependent.ObjectTable)
-		})
-	case "policy":
-		table := g.findTableByName(g.desiredTables, dependent.ObjectTable)
-		return table != nil && slices.ContainsFunc(table.policies, func(policy Policy) bool { return isObject(policy.name) })
-	case "index":
-		if slices.ContainsFunc(g.desiredTableOf(currentTable).indexes, func(index Index) bool { return isObject(index.name) }) {
-			return true
+		for _, trigger := range g.desiredTriggers {
+			if isObject(trigger.name.Name) && g.sameTable(trigger.tableName, dependent.ObjectTable) {
+				return createdName(trigger.name.Name, true), true
+			}
 		}
-		slog.Warn("An index is dropped with a column and has no name in the schema, which loses what this statement created", "statement", dependent.Statement)
-		return false
+		return "", false
+	case "policy":
+		if table := g.findTableByName(g.desiredTables, dependent.ObjectTable); table != nil {
+			for _, policy := range table.policies {
+				if isObject(policy.name) {
+					return createdName(policy.name, false), true
+				}
+			}
+		}
+		return "", false
+	case "index":
+		for _, index := range g.desiredTableOf(currentTable).indexes {
+			if isObject(index.name) {
+				return createdName(index.name, index.constraint || index.primary), true
+			}
+		}
+		slog.Warn("An index is dropped with a column and has no name in the schema, which loses what this statement created", "statement", strings.Replace(dependent.Statement, database.PostgresObjectNamePlaceholder, dependent.ObjectName, 1))
+		return "", false
 	}
-	return true
+	return "", true
 }
 
 // appendGeneratedColumnExpression appends the statement that changes the expression of a generated
@@ -908,6 +932,9 @@ func (g *Generator) releaseColumnDependents(table *Table, column Ident) []statem
 			return slices.ContainsFunc(event.columns, func(name Ident) bool { return g.identsEqual(name, column) })
 		}))
 	}, func(trigger *Trigger) {
+		if g.isTriggerCopy(trigger) {
+			return
+		}
 		ddls = append(ddls, dropTriggerStatement{d: g.dialect, name: trigger.name, table: trigger.tableName})
 		g.forgetComments("OBJECT_TRIGGER", trigger.tableName, trigger.name.Name)
 	})
