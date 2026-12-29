@@ -2200,6 +2200,10 @@ func normalizeComparisonExpr(e *parser.ComparisonExpr, mode GeneratorMode, recur
 	left := recur(e.Left, mode)
 	right := recur(e.Right, mode)
 	op := normalizeOperator(e.Operator, mode)
+	if e.Escape != nil && !forComparison {
+		// Only the keyword LIKE takes an ESCAPE
+		op = e.Operator
+	}
 	anyFlag := e.Any
 	allFlag := e.All
 

@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"reflect"
 	"slices"
+	"strings"
 
 	"github.com/sqldef/sqldef/v3/parser"
 	"github.com/sqldef/sqldef/v3/util"
@@ -320,23 +321,91 @@ func (g *Generator) releaseColumnDependents(table *Table, column Ident) []statem
 		ddls = append(ddls, dropTriggerStatement{d: g.dialect, name: trigger.name, table: trigger.tableName})
 		g.forgetComments("OBJECT_TRIGGER", table.name, trigger.name.Name)
 	})
-	primaryKey := table.PrimaryKey()
+	// A foreign key depends on the unique index of the columns it references, which the column may be in
 	referencesColumn := func(foreignKey ForeignKey) bool {
 		if foreignKey.constraintName.IsEmpty() || !g.qualifiedNamesEqual(foreignKey.referenceTableName, table.name) {
 			return false
 		}
-		if len(foreignKey.referenceColumns) == 0 {
-			return primaryKey != nil && g.indexReadsColumn(*primaryKey, column)
-		}
-		return slices.ContainsFunc(foreignKey.referenceColumns, func(name Ident) bool { return g.identsEqual(name, column) })
+		return slices.ContainsFunc(foreignKey.referenceColumns, func(name Ident) bool { return g.identsEqual(name, column) }) ||
+			slices.ContainsFunc(table.indexes, func(index Index) bool {
+				return (index.primary || index.unique) && g.indexReadsColumn(index, column) && len(index.columns) == len(foreignKey.referenceColumns) &&
+					!slices.ContainsFunc(foreignKey.referenceColumns, func(name Ident) bool {
+						return !slices.ContainsFunc(index.columns, func(key IndexColumn) bool { return g.exprReadsColumn(key.columnExpr, name) })
+					})
+			})
 	}
 	for _, referencing := range g.currentTables {
 		referencing.foreignKeys = without(referencing.foreignKeys, referencesColumn, func(foreignKey ForeignKey) {
 			ddls = append(ddls, g.alterTable(referencing.name, dropConstraintAction{name: foreignKey.constraintName}))
 			g.forgetComments("OBJECT_CONSTRAINT", referencing.name, foreignKey.constraintName)
+			g.restoreForeignKeyWithoutColumns(referencing, table, foreignKey)
 		})
 	}
 	return ddls
+}
+
+// restoreForeignKeyWithoutColumns adds a dropped foreign key back where the desired column has it as
+// REFERENCES without the columns, which is not among the foreign keys to compare
+func (g *Generator) restoreForeignKeyWithoutColumns(referencing, referenced *Table, foreignKey ForeignKey) {
+	desired := g.desiredTableOf(referencing)
+	desiredReferenced := g.desiredTableOf(referenced)
+	if desired == nil || desiredReferenced == nil || len(foreignKey.indexColumns) != 1 {
+		return
+	}
+	for _, column := range desired.columns {
+		current := g.currentColumn(referencing, column)
+		// The pgquery parser keeps the schema of a type in references, with a dot after it
+		if column.references.IsEmpty() || strings.HasSuffix(column.references.Name, ".") || current == nil || !g.identsEqual(current.name, foreignKey.indexColumns[0]) {
+			continue
+		}
+		restored := foreignKey
+		restored.indexColumns = []Ident{column.name}
+		restored.referenceTableName = desiredReferenced.name
+		restored.referenceColumns = util.TransformSlice(foreignKey.referenceColumns, func(name Ident) Ident {
+			for _, referencedColumn := range desiredReferenced.columns {
+				if current := g.currentColumn(referenced, referencedColumn); current != nil && g.identsEqual(current.name, name) {
+					return referencedColumn.name
+				}
+			}
+			return name
+		})
+		g.releasedForeignKeys = append(g.releasedForeignKeys, g.alterTable(desired.name, addForeignKeyAction{foreignKey: restored}))
+	}
+}
+
+// desiredTableOf returns the desired table that a current one becomes, or nil
+func (g *Generator) desiredTableOf(current *Table) *Table {
+	for _, desired := range g.desiredTables {
+		if g.sameTable(current.name, desired.name) {
+			return desired
+		}
+	}
+	return nil
+}
+
+// dropChecksForSetExpression drops the CHECKs that change or go away and read a generated column
+// whose expression changes in place, as PostgreSQL checks the new values against them
+func (g *Generator) dropChecksForSetExpression(currentTable, desiredTable *Table) ([]statement, error) {
+	ddls := []statement{}
+	plan := g.postgresCheckMatchPlan(currentTable, desiredTable)
+	for _, desired := range getSortedColumns(desiredTable.columns) {
+		column := g.currentColumn(currentTable, desired)
+		if column == nil || g.heldBackColumns[desired] != nil || g.postgresGeneratedColumnChange(currentTable, desiredTable, column, desired) != generatedColumnSetExpression {
+			continue
+		}
+		for i, current := range plan.current {
+			if plan.dropped[i] || !g.exprReadsColumn(current.check.definition, column.name) || !g.postgresCheckNeedsDrop(plan, i) {
+				continue
+			}
+			drop, err := g.generatePostgresCheckDropDDL(currentTable, current.check)
+			if err != nil {
+				return nil, err
+			}
+			ddls = append(ddls, drop)
+			plan.dropped[i] = true
+		}
+	}
+	return ddls, nil
 }
 
 // forgetColumn removes a dropped column from the current schema with what PostgreSQL drops along

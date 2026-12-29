@@ -934,3 +934,33 @@ func TestParseIndexColumnWithPgquery(t *testing.T) {
 		assert.True(t, indexSpec.Included[1].Quoted)
 	})
 }
+
+func TestPgqueryKeepsPrecedence(t *testing.T) {
+	t.Setenv("PSQLDEF_PARSER", "pgquery")
+	for expr, expected := range map[string]string{
+		"(a + b) * 2":                "(a + b) * 2",
+		"a + b * 2":                  "a + b * 2",
+		"a - (b - 1)":                "a - (b - 1)",
+		"NOT (a > 5 AND b > 5)":      "not (a > 5 and b > 5)",
+		"(a > 5 OR b > 5) AND a < 9": "(a > 5 or b > 5) and a < 9",
+		"(a > 5 AND b > 5) IS NULL":  "(a > 5 and b > 5) is null",
+		"a NOT IN (1, 2)":            "a <> ALL (ARRAY[1, 2])",
+		"~(a | b)":                   "~(a | b)",
+		"-(-a)":                      "-(-a)",
+	} {
+		statements, err := NewParser().Parse("CREATE TABLE t (g integer GENERATED ALWAYS AS (" + expr + ") STORED)")
+		require.NoError(t, err)
+		ddl := statements[0].Statement.(*parser.DDL)
+		assert.Equal(t, expected, parser.String(ddl.TableSpec.Columns[0].Type.Generated.Expr))
+	}
+}
+
+func TestParseStatementsForEitherParser(t *testing.T) {
+	t.Setenv("PSQLDEF_PARSER", "")
+	statements, err := NewParser().Parse(`
+CREATE TABLE a (n integer, g integer GENERATED ALWAYS AS (n * 2) VIRTUAL);
+CREATE TABLE b (j jsonb CHECK (j @> '{"a": ";"}'));
+`)
+	require.NoError(t, err)
+	assert.Len(t, statements, 2)
+}

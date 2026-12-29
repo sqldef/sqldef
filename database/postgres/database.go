@@ -1279,6 +1279,23 @@ func (d *PostgresDatabase) exportTableDDL(table string, cache *TableDDLComponent
 	return d.buildExportTableDDL(components), nil
 }
 
+// canParseGeneratedColumn reports whether an exported generated column can be read back. One that
+// can't would keep psqldef from handling the rest of the schema.
+func canParseGeneratedColumn(expr, generatedType string) bool {
+	p := NewParser()
+	ddl := fmt.Sprintf("CREATE TABLE t (c integer GENERATED ALWAYS AS (%s) %s)", expr, generatedType)
+	if p.mode != PsqldefParserModePgquery {
+		if _, err := p.parser.Parse(ddl); err == nil {
+			return true
+		}
+	}
+	if p.mode == PsqldefParserModeGeneric {
+		return false
+	}
+	_, err := p.parsePgquery(ddl)
+	return err == nil
+}
+
 func (d *PostgresDatabase) buildExportTableDDL(components TableDDLComponents) string {
 	var queryBuilder strings.Builder
 	schema, table := splitTableName(components.TableName, components.DefaultSchema)
@@ -1893,6 +1910,11 @@ func (d *PostgresDatabase) getColumnsForTables(tableNames []string) (map[string]
 		if generatedExpr != nil {
 			col.GeneratedExpr = *generatedExpr
 			col.GeneratedType = *generatedType
+			if !canParseGeneratedColumn(col.GeneratedExpr, col.GeneratedType) {
+				slog.Warn("psqldef can't read the expression of a generated column, so it handles the column as a regular one",
+					"table", tableName, "column", colName, "expression", col.GeneratedExpr)
+				col.GeneratedExpr = ""
+			}
 		}
 		if idGen != nil {
 			col.IdentityGeneration = *idGen

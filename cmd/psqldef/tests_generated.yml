@@ -287,7 +287,9 @@ GeneratedColumnExpressions:
       js_path text GENERATED ALWAYS AS (json_extract_path_text(js, 'a', 'b')) STORED,
       size text GENERATED ALWAYS AS (CASE WHEN a > 5 THEN 'large' END) STORED,
       escaped boolean GENERATED ALWAYS AS (t LIKE 'a!%' ESCAPE '!') STORED,
-      jsonb_default jsonb GENERATED ALWAYS AS (COALESCE(j, '{"b":1, "a":2}')) STORED,
+      js_path_cast text GENERATED ALWAYS AS (json_extract_path_text(js, VARIADIC ARRAY['a', 'b']::text[])) STORED,
+      qualified integer GENERATED ALWAYS AS (exprs.a * 2) STORED,
+      jsonb_default jsonb GENERATED ALWAYS AS (COALESCE(j, '{"b":1.50e1, "a":2}')) STORED,
       jsonb_first jsonb GENERATED ALWAYS AS (jsonb_path_query_first(j, '$.a [*] ? (@.b > 1)')) STORED
     );
 
@@ -626,3 +628,173 @@ AddGeneratedColumnsWithEveryPartOfTheirExpressions:
     ALTER TABLE public.items DROP COLUMN size;
     ALTER TABLE public.items DROP COLUMN matched;
     ALTER TABLE public.items DROP COLUMN outside;
+
+RecreateGeneratedColumnReferencedWithoutColumns:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (
+      price integer,
+      total integer GENERATED ALWAYS AS (price * 2) STORED PRIMARY KEY
+    );
+    CREATE TABLE refs (
+      item_id integer REFERENCES items
+    );
+  desired: |
+    CREATE TABLE items (
+      price integer,
+      total bigint GENERATED ALWAYS AS (price * 3) STORED PRIMARY KEY
+    );
+    CREATE TABLE refs (
+      item_id integer REFERENCES items
+    );
+  up: |
+    ALTER TABLE public.refs DROP CONSTRAINT refs_item_id_fkey;
+    ALTER TABLE public.items DROP COLUMN total;
+    ALTER TABLE public.items ADD COLUMN total bigint GENERATED ALWAYS AS (price * 3) STORED NOT NULL;
+    ALTER TABLE public.items ADD PRIMARY KEY (total);
+    ALTER TABLE public.refs ADD CONSTRAINT refs_item_id_fkey FOREIGN KEY (item_id) REFERENCES public.items (total) ON DELETE NO ACTION ON UPDATE NO ACTION;
+  down: |
+    ALTER TABLE public.refs DROP CONSTRAINT refs_item_id_fkey;
+    ALTER TABLE public.items DROP COLUMN total;
+    ALTER TABLE public.items ADD COLUMN total integer GENERATED ALWAYS AS (price * 2) STORED NOT NULL;
+    ALTER TABLE public.items ADD PRIMARY KEY (total);
+    ALTER TABLE public.refs ADD CONSTRAINT refs_item_id_fkey FOREIGN KEY (item_id) REFERENCES public.items (total) ON DELETE NO ACTION ON UPDATE NO ACTION;
+
+RecreateGeneratedColumnIncludedInReferencedKey:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (
+      id integer NOT NULL,
+      price integer,
+      total integer GENERATED ALWAYS AS (price * 2) STORED,
+      CONSTRAINT items_id_key UNIQUE (id) INCLUDE (total)
+    );
+    CREATE TABLE refs (
+      item_id integer,
+      CONSTRAINT refs_item_id_fkey FOREIGN KEY (item_id) REFERENCES items (id)
+    );
+  desired: |
+    CREATE TABLE items (
+      id integer NOT NULL,
+      price integer,
+      total bigint GENERATED ALWAYS AS (price * 3) STORED,
+      CONSTRAINT items_id_key UNIQUE (id) INCLUDE (total)
+    );
+    CREATE TABLE refs (
+      item_id integer,
+      CONSTRAINT refs_item_id_fkey FOREIGN KEY (item_id) REFERENCES items (id)
+    );
+  up: |
+    ALTER TABLE public.refs DROP CONSTRAINT refs_item_id_fkey;
+    ALTER TABLE public.items DROP COLUMN total;
+    ALTER TABLE public.items ADD COLUMN total bigint GENERATED ALWAYS AS (price * 3) STORED;
+    ALTER TABLE public.items ADD CONSTRAINT items_id_key UNIQUE (id) INCLUDE (total);
+    ALTER TABLE public.refs ADD CONSTRAINT refs_item_id_fkey FOREIGN KEY (item_id) REFERENCES public.items (id);
+  down: |
+    ALTER TABLE public.refs DROP CONSTRAINT refs_item_id_fkey;
+    ALTER TABLE public.items DROP COLUMN total;
+    ALTER TABLE public.items ADD COLUMN total integer GENERATED ALWAYS AS (price * 2) STORED;
+    ALTER TABLE public.items ADD CONSTRAINT items_id_key UNIQUE (id) INCLUDE (total);
+    ALTER TABLE public.refs ADD CONSTRAINT refs_item_id_fkey FOREIGN KEY (item_id) REFERENCES public.items (id);
+
+RecreateGeneratedColumnReadByTriggerNamedLikeAnother:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE FUNCTION noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TABLE items (
+      price integer,
+      total integer GENERATED ALWAYS AS (price * 2) STORED
+    );
+    CREATE TABLE others (
+      total integer
+    );
+    CREATE TRIGGER changed AFTER UPDATE ON others FOR EACH ROW WHEN (OLD.total IS DISTINCT FROM NEW.total) EXECUTE FUNCTION noop();
+    CREATE TRIGGER changed AFTER UPDATE ON items FOR EACH ROW WHEN (OLD.total IS DISTINCT FROM NEW.total) EXECUTE FUNCTION noop();
+  desired: |
+    CREATE FUNCTION noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TABLE items (
+      price integer,
+      total bigint GENERATED ALWAYS AS (price * 3) STORED
+    );
+    CREATE TABLE others (
+      total integer
+    );
+    CREATE TRIGGER changed AFTER UPDATE ON others FOR EACH ROW WHEN (OLD.total IS DISTINCT FROM NEW.total) EXECUTE FUNCTION noop();
+    CREATE TRIGGER changed AFTER UPDATE ON items FOR EACH ROW WHEN (OLD.total IS DISTINCT FROM NEW.total) EXECUTE FUNCTION noop();
+  up: |
+    DROP TRIGGER changed ON public.items;
+    ALTER TABLE public.items DROP COLUMN total;
+    ALTER TABLE public.items ADD COLUMN total bigint GENERATED ALWAYS AS (price * 3) STORED;
+    CREATE TRIGGER changed after update ON public.items FOR EACH ROW WHEN (OLD.total is distinct from NEW.total) EXECUTE FUNCTION noop();
+  down: |
+    DROP TRIGGER changed ON public.items;
+    ALTER TABLE public.items DROP COLUMN total;
+    ALTER TABLE public.items ADD COLUMN total integer GENERATED ALWAYS AS (price * 2) STORED;
+    CREATE TRIGGER changed after update ON public.items FOR EACH ROW WHEN (OLD.total is distinct from NEW.total) EXECUTE FUNCTION noop();
+
+SetGeneratedExpressionWithNotNullAndCheck:
+  legacy_ignore_quotes: false
+  min_version: "17.0"
+  current: |
+    CREATE TABLE items (
+      price integer,
+      total integer GENERATED ALWAYS AS (price * 2) STORED,
+      CONSTRAINT items_total_check CHECK (total < 10),
+      CONSTRAINT items_price_check CHECK (price > 0)
+    );
+  desired: |
+    CREATE TABLE items (
+      price integer,
+      total integer GENERATED ALWAYS AS (COALESCE(price, 0) * 20) STORED NOT NULL,
+      CONSTRAINT items_total_check CHECK (total < 1000),
+      CONSTRAINT items_price_check CHECK (price > 0)
+    );
+  up: |
+    ALTER TABLE public.items DROP CONSTRAINT items_total_check;
+    ALTER TABLE public.items ALTER COLUMN total SET EXPRESSION AS (coalesce(price, 0) * 20);
+    ALTER TABLE public.items ALTER COLUMN total SET NOT NULL;
+    ALTER TABLE public.items ADD CONSTRAINT items_total_check CHECK (total < 1000);
+  down: |
+    ALTER TABLE public.items DROP CONSTRAINT items_total_check;
+    ALTER TABLE public.items ALTER COLUMN total DROP NOT NULL;
+    ALTER TABLE public.items ALTER COLUMN total SET EXPRESSION AS (price * 2);
+    ALTER TABLE public.items ADD CONSTRAINT items_total_check CHECK (total < 10);
+
+AddCheckWithLikeEscape:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (
+      name text
+    );
+  desired: |
+    CREATE TABLE items (
+      name text,
+      CONSTRAINT items_name_check CHECK (name NOT LIKE 'a!%' ESCAPE '!')
+    );
+  up: |
+    ALTER TABLE public.items ADD CONSTRAINT items_name_check CHECK (name not like 'a!%' ESCAPE '!');
+  down: |
+    ALTER TABLE public.items DROP CONSTRAINT items_name_check;
+
+RecreateGeneratedColumnReadByCheckOfQuotedColumnInLegacyMode:
+  legacy_ignore_quotes: true
+  current: |
+    CREATE TABLE "Items" (
+      "Price" integer,
+      "Total" integer GENERATED ALWAYS AS ("Price" * 2) STORED,
+      CONSTRAINT "TotalCheck" CHECK ("Total" > 0)
+    );
+  desired: |
+    CREATE TABLE "Items" (
+      "Price" integer,
+      "Total" bigint GENERATED ALWAYS AS ("Price" * 3) STORED,
+      CONSTRAINT "TotalCheck" CHECK ("Total" > 0)
+    );
+  up: |
+    ALTER TABLE "public"."Items" DROP COLUMN "Total";
+    ALTER TABLE "public"."Items" ADD COLUMN "Total" bigint GENERATED ALWAYS AS ("Price" * 3) STORED;
+    ALTER TABLE "public"."Items" ADD CONSTRAINT "TotalCheck" CHECK ("Total" > 0);
+  down: |
+    ALTER TABLE "public"."Items" DROP COLUMN "Total";
+    ALTER TABLE "public"."Items" ADD COLUMN "Total" integer GENERATED ALWAYS AS ("Price" * 2) STORED;
+    ALTER TABLE "public"."Items" ADD CONSTRAINT "TotalCheck" CHECK ("Total" > 0);

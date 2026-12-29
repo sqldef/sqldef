@@ -3,6 +3,7 @@ package schema
 import (
 	"encoding/json"
 	"maps"
+	"math/big"
 	"reflect"
 	"regexp"
 	"slices"
@@ -603,7 +604,7 @@ func canonicalLiteral(val *parser.SQLVal, typ string) *parser.SQLVal {
 		if decoder.Decode(&parsed) != nil {
 			return val
 		}
-		encoded, err := json.Marshal(parsed)
+		encoded, err := json.Marshal(withPlainNumbers(parsed))
 		if err != nil {
 			panic(err)
 		}
@@ -618,6 +619,31 @@ func canonicalLiteral(val *parser.SQLVal, typ string) *parser.SQLVal {
 		})
 	}
 	return &canonical
+}
+
+// withPlainNumbers returns a JSON value with its numbers without exponents, as numeric writes them
+func withPlainNumbers(value any) any {
+	switch v := value.(type) {
+	case map[string]any:
+		for key, member := range v {
+			v[key] = withPlainNumbers(member)
+		}
+	case []any:
+		for i, element := range v {
+			v[i] = withPlainNumbers(element)
+		}
+	case json.Number:
+		mantissa, exponent, ok := strings.Cut(strings.ToLower(v.String()), "e")
+		exp, err := strconv.Atoi(exponent)
+		// numeric has no larger ones
+		if !ok || err != nil || exp > 131072 || exp < -16383 {
+			return v
+		}
+		number, _ := new(big.Rat).SetString(v.String())
+		_, fraction, _ := strings.Cut(mantissa, ".")
+		return json.Number(number.FloatString(max(0, len(fraction)-exp)))
+	}
+	return value
 }
 
 // jsonPathToken matches a quoted member name that needs no quotes, a string or a run of spaces
@@ -890,10 +916,18 @@ func (g *Generator) resolveExpressionTypes() {
 
 func (g *Generator) resolveTableExpressionTypes(tc *typeContext, table *Table) {
 	scope := tc.tableScope(table)
-	add := func(expr parser.Expr) {
+	addPolicy := func(expr parser.Expr) {
 		if expr != nil && hashableExpr(expr) {
 			g.typedExprs[expr] = resolveForms(tc, func() parser.Expr {
 				resolved, _ := tc.resolve(tc.asStored(expr), scope)
+				return resolved
+			})
+		}
+	}
+	add := func(expr parser.Expr) {
+		if expr != nil && hashableExpr(expr) {
+			g.typedExprs[expr] = resolveForms(tc, func() parser.Expr {
+				resolved, _ := tc.resolve(tc.asStored(withoutColumnQualifiers(expr)), scope)
 				return resolved
 			})
 		}
@@ -922,8 +956,8 @@ func (g *Generator) resolveTableExpressionTypes(tc *typeContext, table *Table) {
 		add(exclusion.where)
 	}
 	for _, policy := range table.policies {
-		add(policy.using)
-		add(policy.withCheck)
+		addPolicy(policy.using)
+		addPolicy(policy.withCheck)
 	}
 }
 
@@ -1023,6 +1057,33 @@ func funcCall(name string, args ...parser.Expr) *parser.FuncExpr {
 	})}
 }
 
+// withoutColumnQualifiers returns an expression without the names of the table before its columns,
+// which PostgreSQL leaves out where an expression reads one table
+func withoutColumnQualifiers(expr parser.Expr) parser.Expr {
+	if name, ok := expr.(*parser.ColName); ok {
+		return &parser.ColName{Name: name.Name}
+	}
+	return mapChildExprs(expr, withoutColumnQualifiers)
+}
+
+// variadicElements returns the elements of an array passed as VARIADIC, each with a cast of the array
+func variadicElements(arg parser.Expr) ([]parser.Expr, bool) {
+	switch e := unwrapParenExpr(arg).(type) {
+	case *parser.ArrayConstructor:
+		return e.Elements, e.Variadic
+	case *parser.CastExpr:
+		elementType, isArray := arrayElementType(e.Type)
+		elements, ok := variadicElements(e.Expr)
+		if !isArray || !ok {
+			return nil, false
+		}
+		return util.TransformSlice(elements, func(element parser.Expr) parser.Expr {
+			return &parser.CastExpr{Expr: element, Type: elementType}
+		}), true
+	}
+	return nil, false
+}
+
 func (tc *typeContext) callAsStored(e *parser.FuncExpr) parser.Expr {
 	call := *e
 	// A function of the default schema goes without its schema, unless a built-in one has its name
@@ -1034,8 +1095,8 @@ func (tc *typeContext) callAsStored(e *parser.FuncExpr) parser.Expr {
 		return &call
 	}
 	// PostgreSQL writes f(a, b) as f(VARIADIC ARRAY[a, b]) where f takes an array of them
-	if array, ok := args[len(args)-1].(*parser.ArrayConstructor); ok && array.Variadic {
-		call.Exprs = funcCall("", append(slices.Clone(args[:len(args)-1]), array.Elements...)...).Exprs
+	if elements, ok := variadicElements(args[len(args)-1]); ok {
+		call.Exprs = funcCall("", append(slices.Clone(args[:len(args)-1]), elements...)...).Exprs
 	}
 	// The generic parser reads POSITION((x) IN (y)) as a call with the argument x IN (y)
 	if len(args) == 1 && call.Qualifier.IsEmpty() && tc.functionKey(call.Name) == "position" {

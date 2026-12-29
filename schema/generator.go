@@ -61,6 +61,8 @@ type postgresCheckMatchPlan struct {
 	currentToDesired []int
 	desiredToCurrent []int
 	generated        bool
+	// dropped are the current ones that are dropped ahead of the changes to columns
+	dropped map[int]bool
 }
 
 type postgresIndexMatchPlan struct {
@@ -112,6 +114,9 @@ type Generator struct {
 	desiredTriggers []*Trigger
 	currentTriggers []*Trigger
 
+	// releasedForeignKeys add back the foreign keys dropped to recreate a column that they reference,
+	// where the desired schema has them in a form that is not compared
+	releasedForeignKeys []statement
 	// heldBackColumns are the current columns, by the desired ones, that keep their generation
 	// expression, or the lack of one, as enable_drop holds the change back
 	heldBackColumns map[*Column]*Column
@@ -574,12 +579,13 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	ddls = append(ddls, indexDDLs...)
 	ddls = append(ddls, indexCommentDDLs...) // Index comments must come after CREATE INDEX
 	ddls = append(ddls, foreignKeyDDLs...)
+	ddls = append(ddls, g.releasedForeignKeys...)
 	ddls = append(ddls, exclusionDDLs...)
 
 	// Clean up obsoleted triggers BEFORE dropping tables
 	// Triggers must be dropped before their associated tables to avoid "relation does not exist" errors
 	for _, currentTrigger := range g.currentTriggers {
-		desiredTrigger := g.findTriggerByName(g.desiredTriggers, currentTrigger.name)
+		desiredTrigger := g.findTrigger(g.desiredTriggers, currentTrigger)
 		if desiredTrigger == nil {
 			switch g.mode {
 			case GeneratorModePostgres, GeneratorModeSQLite3, GeneratorModeMssql:
@@ -1145,7 +1151,10 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 	mergedIndexes := desired.table.indexes
 	var indexPlan *postgresIndexMatchPlan
 	if g.mode == GeneratorModePostgres {
-		g.postgresCheckMatchPlan(&currentTable, &desired.table)
+		var err error
+		if ddls, err = g.dropChecksForSetExpression(&currentTable, &desired.table); err != nil {
+			return nil, nil, err
+		}
 		indexPlan = g.postgresTableIndexPlan(&currentTable)
 		mergedIndexes = slices.Clone(desired.table.indexes)
 	}
@@ -1212,12 +1221,14 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 							g.alterTable(desired.table.name, alterColumnTypeAction{column: g.withKeptCollation(*renameFromColumn, desiredColumn)}))
 					}
 
-					if !g.isPrimaryKey(*renameFromColumn, currentTable) {
-						if g.notNull(*renameFromColumn) && !g.notNull(desiredColumn) {
-							ddls = append(ddls, g.alterTable(desired.table.name, alterColumnNotNullAction{column: desiredColumn.name, notNull: false}))
-						} else if !g.notNull(*renameFromColumn) && g.notNull(desiredColumn) {
-							ddls = append(ddls, g.alterTable(desired.table.name, alterColumnNotNullAction{column: desiredColumn.name, notNull: true}))
-						}
+					changesNotNull := !g.isPrimaryKey(*renameFromColumn, currentTable)
+					if changesNotNull && g.notNull(*renameFromColumn) && !g.notNull(desiredColumn) {
+						ddls = append(ddls, g.alterTable(desired.table.name, alterColumnNotNullAction{column: desiredColumn.name, notNull: false}))
+					}
+					// Only the new expression may give the nulls, or the lack of them, that NOT NULL is changed for
+					ddls = g.appendGeneratedColumnExpression(ddls, &currentTable, &desired.table, renameFromColumn, &desiredColumn)
+					if changesNotNull && !g.notNull(*renameFromColumn) && g.notNull(desiredColumn) {
+						ddls = append(ddls, g.alterTable(desired.table.name, alterColumnNotNullAction{column: desiredColumn.name, notNull: true}))
 					}
 
 					// A change of IDENTITY is left to the next run, and it has to come before the default
@@ -1228,8 +1239,6 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 						}
 						ddls = append(ddls, g.alterTable(desired.table.name, action))
 					}
-
-					ddls = g.appendGeneratedColumnExpression(ddls, &currentTable, &desired.table, renameFromColumn, &desiredColumn)
 				case GeneratorModeMysql:
 					// MySQL uses CHANGE COLUMN for rename
 					action, err := g.changeColumn(renameFromColumn.name, desiredColumn, true, columnPosition{})
@@ -1429,12 +1438,13 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 				}
 
 				// Step 4: Handle NOT NULL changes unrelated to IDENTITY
-				if !addingIdentity && !removingIdentity && !g.isPrimaryKey(*currentColumn, currentTable) {
-					if g.notNull(*currentColumn) && !g.notNull(desiredColumn) {
-						ddls = append(ddls, g.alterTable(desired.table.name, alterColumnNotNullAction{column: desiredColumn.name, notNull: false}))
-					} else if !g.notNull(*currentColumn) && g.notNull(desiredColumn) {
-						ddls = append(ddls, g.alterTable(desired.table.name, alterColumnNotNullAction{column: desiredColumn.name, notNull: true}))
-					}
+				changesNotNull := !addingIdentity && !removingIdentity && !g.isPrimaryKey(*currentColumn, currentTable)
+				if changesNotNull && g.notNull(*currentColumn) && !g.notNull(desiredColumn) {
+					ddls = append(ddls, g.alterTable(desired.table.name, alterColumnNotNullAction{column: desiredColumn.name, notNull: false}))
+				}
+				ddls = g.appendGeneratedColumnExpression(ddls, &currentTable, &desired.table, currentColumn, &desiredColumn)
+				if changesNotNull && !g.notNull(*currentColumn) && g.notNull(desiredColumn) {
+					ddls = append(ddls, g.alterTable(desired.table.name, alterColumnNotNullAction{column: desiredColumn.name, notNull: true}))
 				}
 
 				// Step 5: After removing IDENTITY, drop NOT NULL if needed
@@ -1461,8 +1471,6 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 					}
 					ddls = append(ddls, g.alterTable(desired.table.name, action))
 				}
-
-				ddls = g.appendGeneratedColumnExpression(ddls, &currentTable, &desired.table, currentColumn, &desiredColumn)
 
 				// TODO: support adding a column's `references`
 			case GeneratorModeMssql:
@@ -3097,7 +3105,7 @@ func transitionTableNamesEqual(a, b Ident) bool {
 
 func (g *Generator) generateDDLsForCreateTrigger(triggerName QualifiedName, desiredTrigger *Trigger) ([]statement, error) {
 	var ddls []statement
-	currentTrigger := g.findTriggerByName(g.currentTriggers, triggerName)
+	currentTrigger := g.findTrigger(g.currentTriggers, desiredTrigger)
 
 	if currentTrigger == nil {
 		// Trigger not found, add trigger.
@@ -3117,7 +3125,7 @@ func (g *Generator) generateDDLsForCreateTrigger(triggerName QualifiedName, desi
 	}
 
 	// Only add to desiredTriggers if it doesn't already exist (it may have been pre-populated from aggregation)
-	if g.findTriggerByName(g.desiredTriggers, desiredTrigger.name) == nil {
+	if g.findTrigger(g.desiredTriggers, desiredTrigger) == nil {
 		g.desiredTriggers = append(g.desiredTriggers, desiredTrigger)
 	}
 
@@ -5536,6 +5544,7 @@ func flattenPostgresChecks(table *Table) []postgresCheckEntry {
 
 func (g *Generator) buildPostgresCheckMatchPlan(currentTable, desiredTable *Table) *postgresCheckMatchPlan {
 	plan := &postgresCheckMatchPlan{
+		dropped: map[int]bool{},
 		current: flattenPostgresChecks(currentTable),
 		desired: flattenPostgresChecks(desiredTable),
 	}
@@ -5645,7 +5654,7 @@ func (g *Generator) generatePostgresCheckDDLs(currentTable, desiredTable *Table)
 	plan := g.postgresCheckMatchPlan(currentTable, desiredTable)
 	ddls := []statement{}
 	for currentIndex, current := range plan.current {
-		if !g.postgresCheckNeedsDrop(plan, currentIndex) {
+		if plan.dropped[currentIndex] || !g.postgresCheckNeedsDrop(plan, currentIndex) {
 			continue
 		}
 		dropDDL, err := g.generatePostgresCheckDropDDL(desiredTable, current.check)
@@ -6024,13 +6033,23 @@ func (g *Generator) findViewByName(views []*View, name QualifiedName) *View {
 	return nil
 }
 
-func (g *Generator) findTriggerByName(triggers []*Trigger, name QualifiedName) *Trigger {
+func (g *Generator) findTrigger(triggers []*Trigger, target *Trigger) *Trigger {
 	for _, trigger := range triggers {
-		if g.qualifiedNamesEqual(trigger.name, name) {
+		// The triggers of different tables may have the same name in PostgreSQL
+		if g.qualifiedNamesEqual(trigger.name, target.name) && (g.mode != GeneratorModePostgres || g.sameTable(trigger.tableName, target.tableName)) {
 			return trigger
 		}
 	}
 	return nil
+}
+
+// sameTable reports whether two names are those of one table, which this run may rename
+func (g *Generator) sameTable(a, b QualifiedName) bool {
+	renames := func(from, to QualifiedName) bool {
+		desired := g.findTableByName(g.desiredTables, to)
+		return desired != nil && !desired.renamedFrom.IsEmpty() && g.qualifiedNamesEqual(g.normalizeOldObjectName(desired.renamedFrom, to), from)
+	}
+	return g.qualifiedNamesEqual(a, b) || renames(a, b) || renames(b, a)
 }
 
 // findType finds a type by matching both schema and name with quote-aware comparison.
@@ -6871,12 +6890,33 @@ func (d dialect) normalizeCheckExprString(expr parser.Expr) string {
 		normalized = unwrapOutermostParenExpr(normalized)
 		// In quote-aware mode, use formatExprQuoteAware to preserve quoting in column names
 		// In legacy mode, use parser.String for backward compatibility (no quoting in expressions)
-		if !d.legacyIgnoreQuotes {
+		// unless a name would lose its case
+		if !d.legacyIgnoreQuotes || hasQuotedColumn(normalized) {
+			d.legacyIgnoreQuotes = false
 			return d.formatExprQuoteAware(normalized)
 		}
 		return parser.String(normalized)
 	}
 	return parser.String(expr)
+}
+
+// hasQuotedColumn reports whether an expression names a column that needs quotes
+func hasQuotedColumn(expr parser.Expr) bool {
+	found := false
+	var visit func(v reflect.Value)
+	visit = func(v reflect.Value) {
+		v = unwrapInterface(v)
+		if found || !v.IsValid() || v.Kind() == reflect.Pointer && v.IsNil() {
+			return
+		}
+		if name, ok := v.Interface().(*parser.ColName); ok {
+			found = name.Name.Quoted
+			return
+		}
+		visitChildren(v, visit)
+	}
+	visit(reflect.ValueOf(expr))
+	return found
 }
 
 // formatExprQuoteAware formats an expression with quote-aware column name handling.

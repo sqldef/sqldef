@@ -100,6 +100,11 @@ func (p PostgresParser) Parse(sql string) ([]database.DDLStatement, error) {
 func (p PostgresParser) parsePgquery(sql string) ([]database.DDLStatement, error) {
 	result, err := go_pgquery.Parse(sql)
 	if err != nil {
+		if p.mode == PsqldefParserModeAuto {
+			if statements, ok := p.parseEachStatement(sql); ok {
+				return statements, nil
+			}
+		}
 		return nil, err
 	}
 
@@ -163,6 +168,76 @@ func (p PostgresParser) parsePgquery(sql string) ([]database.DDLStatement, error
 	}
 
 	return statements, nil
+}
+
+// parseEachStatement parses statements where neither parser takes all of them, such as one with a
+// VIRTUAL generated column, which pgquery does not know, next to one that only pgquery does
+func (p PostgresParser) parseEachStatement(sql string) ([]database.DDLStatement, bool) {
+	var statements []database.DDLStatement
+	chunks := strings.Split(sql, ";")
+	start := 0
+	// A semicolon may be inside a statement, so a chunk that does not parse goes on to the next one
+	for end := 1; end <= len(chunks); end++ {
+		chunk := strings.Join(chunks[start:end], ";")
+		parsed, err := p.parser.Parse(chunk)
+		if err != nil {
+			if _, pgqueryErr := go_pgquery.Parse(chunk); pgqueryErr != nil {
+				continue
+			}
+			if parsed, err = p.parsePgquery(chunk); err != nil {
+				return nil, false
+			}
+		}
+		statements = append(statements, parsed...)
+		start = end
+	}
+	return statements, start == len(chunks)
+}
+
+// precedence returns how tightly the operator of an expression binds in PostgreSQL
+func precedence(expr parser.Expr) int {
+	operator := func(op string) int {
+		switch op {
+		case "<", ">", "=", "<=", ">=", "<>", "!=":
+			return 5
+		case "~~", "!~~", "~~*", "!~~*", "in", "not in":
+			return 6
+		case "+", "-":
+			return 8
+		case "*", "/", "%":
+			return 9
+		case "^":
+			return 10
+		}
+		return 7
+	}
+	switch e := expr.(type) {
+	case *parser.OrExpr:
+		return 1
+	case *parser.AndExpr:
+		return 2
+	case *parser.NotExpr:
+		return 3
+	case *parser.IsExpr:
+		return 4
+	case *parser.ComparisonExpr:
+		return operator(e.Operator)
+	case *parser.UnaryExpr:
+		if e.Operator == "-" || e.Operator == "+" {
+			return 12
+		}
+		return 7
+	}
+	return 100
+}
+
+// operand returns an operand with the parentheses that pgquery drops, where it binds less tightly
+// than the operator needs
+func operand(expr parser.Expr, needed int) parser.Expr {
+	if precedence(expr) < needed {
+		return &parser.ParenExpr{Expr: expr}
+	}
+	return expr
 }
 
 func (p PostgresParser) parseStmt(node *pgquery.Node) (parser.Statement, error) {
@@ -708,7 +783,7 @@ func (p PostgresParser) parseExpr(stmt *pgquery.Node) (parser.Expr, error) {
 
 		if node.BoolExpr.Boolop == pgquery.BoolExprType_NOT_EXPR {
 			return &parser.NotExpr{
-				Expr: expr,
+				Expr: operand(expr, 4),
 			}, nil
 		}
 
@@ -721,8 +796,8 @@ func (p PostgresParser) parseExpr(stmt *pgquery.Node) (parser.Expr, error) {
 			switch node.BoolExpr.Boolop {
 			case pgquery.BoolExprType_AND_EXPR:
 				expr = &parser.AndExpr{
-					Left:  expr,
-					Right: right,
+					Left:  operand(expr, 2),
+					Right: operand(right, 2),
 				}
 			case pgquery.BoolExprType_OR_EXPR:
 				expr = &parser.OrExpr{
@@ -842,6 +917,7 @@ func (p PostgresParser) parseExpr(stmt *pgquery.Node) (parser.Expr, error) {
 		if err != nil {
 			return nil, err
 		}
+		expr = operand(expr, 5)
 
 		switch node.NullTest.Nulltesttype {
 		case pgquery.NullTestType_IS_NOT_NULL:
@@ -912,16 +988,33 @@ func (p PostgresParser) parseExpr(stmt *pgquery.Node) (parser.Expr, error) {
 			pgquery.A_Expr_Kind_AEXPR_OP_ALL,
 			pgquery.A_Expr_Kind_AEXPR_OP_ANY,
 			pgquery.A_Expr_Kind_AEXPR_IN:
-			left, err := p.parseExpr(node.AExpr.GetLexpr())
-			if err != nil {
-				return nil, err
-			}
 			right, err := p.parseExpr(node.AExpr.GetRexpr())
 			if err != nil {
 				return nil, err
 			}
-			// IN operator is internally converted to = ANY (ARRAY[...]) in PostgreSQL
-			anyFlag := node.AExpr.Kind == pgquery.A_Expr_Kind_AEXPR_OP_ANY || node.AExpr.Kind == pgquery.A_Expr_Kind_AEXPR_IN
+			if node.AExpr.GetLexpr() == nil {
+				unary := &parser.UnaryExpr{Operator: op}
+				unary.Expr = operand(right, precedence(unary)+1)
+				return unary, nil
+			}
+			left, err := p.parseExpr(node.AExpr.GetLexpr())
+			if err != nil {
+				return nil, err
+			}
+			binding := precedence(&parser.ComparisonExpr{Operator: op})
+			if binding < 7 {
+				// The comparison operators do not associate
+				left = operand(left, binding+1)
+			} else {
+				left = operand(left, binding)
+			}
+			// PostgreSQL stores IN as = ANY (ARRAY[...]) and NOT IN as <> ALL (ARRAY[...])
+			isIn := node.AExpr.Kind == pgquery.A_Expr_Kind_AEXPR_IN
+			anyFlag := node.AExpr.Kind == pgquery.A_Expr_Kind_AEXPR_OP_ANY || isIn && op != "<>"
+			allFlag := node.AExpr.Kind == pgquery.A_Expr_Kind_AEXPR_OP_ALL || isIn && op == "<>"
+			if !anyFlag && !allFlag {
+				right = operand(right, binding+1)
+			}
 
 			// For IN expressions, convert ValTuple to ArrayConstructor
 			if node.AExpr.Kind == pgquery.A_Expr_Kind_AEXPR_IN {
@@ -945,7 +1038,7 @@ func (p PostgresParser) parseExpr(stmt *pgquery.Node) (parser.Expr, error) {
 				Operator: op,
 				Left:     left,
 				Right:    right,
-				All:      node.AExpr.Kind == pgquery.A_Expr_Kind_AEXPR_OP_ALL,
+				All:      allFlag,
 				Any:      anyFlag,
 			}, nil
 		default:
@@ -971,6 +1064,7 @@ func (p PostgresParser) parseExpr(stmt *pgquery.Node) (parser.Expr, error) {
 		if err != nil {
 			return nil, err
 		}
+		expr = operand(expr, 5)
 
 		switch node.BooleanTest.Booltesttype {
 		case pgquery.BoolTestType_IS_TRUE:
