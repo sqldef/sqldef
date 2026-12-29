@@ -638,7 +638,7 @@ func canonicalStorageParamInteger(s string) string {
 %type <str> charset
 %type <str> set_session_or_global
 %type <convertType> convert_type simple_convert_type named_convert_type keyword_convert_type
-%type <columnType> column_type
+%type <columnType> column_type column_deferrable
 %type <str> type_modifier_list type_modifier spatial_keyword
 %type <columnType> bool_type numeric_type time_type char_type spatial_type
 %type <str> int_type_keyword float_type_keyword decimal_type_keyword money_type_keyword numeric_bool_literal_type
@@ -657,10 +657,10 @@ func canonicalStorageParamInteger(s string) string {
 %type <exclusionDefinition> exclude_definition
 %type <exclusionPairs> exclude_element_list
 %type <exclusionPair> exclude_element
-%type <foreignKeyDefinition> foreign_key_definition foreign_key_without_options
-%type <ident> reference_option match_type_opt
+%type <foreignKeyDefinition> foreign_key_definition foreign_key_without_options column_reference
+%type <ident> reference_option on_delete on_update match_type_opt
 %type <ident> sql_id_opt grantee
-%type <idents> sql_id_list grantee_list
+%type <idents> sql_id_list reference_columns_opt grantee_list
 %type <privilege> privilege
 %type <privileges> privilege_list
 %type <str> index_or_key
@@ -4471,76 +4471,37 @@ column_definition_type:
     $1.Comment = newStrVal(yylex, $3)
     $$ = $1
   }
-| column_definition_type REFERENCES table_name
+| column_definition_type column_reference
   {
-    $1.References = $3
+    $1.setReference($2, ColumnType{})
     $$ = $1
   }
-// PostgreSQL: inline foreign key with constraint options
-| column_definition_type REFERENCES table_name '(' column_list ')' match_type_opt deferrable_opt initially_deferred_opt
+| column_definition_type column_reference column_deferrable
   {
-    $1.References           = $3
-    $1.ReferenceNames       = $5
-    $1.ReferenceMatch       = $7
-    $1.ReferenceDeferrable  = $8
-    $1.ReferenceInitDeferred = $9
+    $1.setReference($2, $3)
     $$ = $1
   }
-| column_definition_type REFERENCES table_name '(' column_list ')' match_type_opt ON DELETE reference_option fk_defer_opts
+| column_definition_type column_reference NOT FOR REPLICATION
   {
-    $1.References            = $3
-    $1.ReferenceNames        = $5
-    $1.ReferenceMatch        = $7
-    $1.ReferenceOnDelete     = $10
-    if $11.constraintOpts != nil {
-      $1.ReferenceDeferrable  = NewBoolVal($11.constraintOpts.Deferrable)
-      $1.ReferenceInitDeferred = NewBoolVal($11.constraintOpts.InitiallyDeferred)
-    }
+    $1.setReference($2, ColumnType{})
     $$ = $1
   }
-| column_definition_type REFERENCES table_name '(' column_list ')' match_type_opt ON UPDATE reference_option fk_defer_opts
+| column_definition_type column_reference column_deferrable NOT FOR REPLICATION
   {
-    $1.References            = $3
-    $1.ReferenceNames        = $5
-    $1.ReferenceMatch        = $7
-    $1.ReferenceOnUpdate     = $10
-    if $11.constraintOpts != nil {
-      $1.ReferenceDeferrable  = NewBoolVal($11.constraintOpts.Deferrable)
-      $1.ReferenceInitDeferred = NewBoolVal($11.constraintOpts.InitiallyDeferred)
-    }
+    $1.setReference($2, $3)
     $$ = $1
   }
-| column_definition_type REFERENCES table_name '(' column_list ')' match_type_opt ON DELETE reference_option ON UPDATE reference_option fk_defer_opts
+// The parser cannot tell this NOT from that of NOT DEFERRABLE and NOT FOR REPLICATION until the next token
+| column_definition_type column_reference NOT NULL
   {
-    $1.References            = $3
-    $1.ReferenceNames        = $5
-    $1.ReferenceMatch        = $7
-    $1.ReferenceOnDelete     = $10
-    $1.ReferenceOnUpdate     = $13
-    if $14.constraintOpts != nil {
-      $1.ReferenceDeferrable  = NewBoolVal($14.constraintOpts.Deferrable)
-      $1.ReferenceInitDeferred = NewBoolVal($14.constraintOpts.InitiallyDeferred)
-    }
+    $1.setReference($2, ColumnType{})
+    $1.NotNull = NewBoolVal(true)
     $$ = $1
   }
-| column_definition_type REFERENCES table_name '(' column_list ')' match_type_opt ON UPDATE reference_option ON DELETE reference_option fk_defer_opts
+| column_definition_type column_reference column_deferrable NOT NULL
   {
-    $1.References            = $3
-    $1.ReferenceNames        = $5
-    $1.ReferenceMatch        = $7
-    $1.ReferenceOnUpdate     = $10
-    $1.ReferenceOnDelete     = $13
-    if $14.constraintOpts != nil {
-      $1.ReferenceDeferrable  = NewBoolVal($14.constraintOpts.Deferrable)
-      $1.ReferenceInitDeferred = NewBoolVal($14.constraintOpts.InitiallyDeferred)
-    }
-    $$ = $1
-  }
-// for MSSQL: column-level FOREIGN KEY REFERENCES syntax
-| column_definition_type FOREIGN key_kw REFERENCES table_name '(' column_list ')'
-  {
-    $1.References     = $5
-    $1.ReferenceNames = $7
+    $1.setReference($2, $3)
+    $1.NotNull = NewBoolVal(true)
     $$ = $1
   }
 // for MySQL, PostgreSQL, and SQLite3
@@ -6315,26 +6276,26 @@ foreign_key_definition:
   }
 
 foreign_key_without_options:
-  CONSTRAINT sql_id_opt FOREIGN key_kw sql_id_opt '(' sql_id_list ')' REFERENCES table_name '(' sql_id_list ')' match_type_opt
+  CONSTRAINT sql_id_opt FOREIGN key_kw sql_id_opt '(' sql_id_list ')' REFERENCES table_name reference_columns_opt match_type_opt
   {
     $$ = &ForeignKeyDefinition{
       ConstraintName: $2,
       IndexName: $5,
       IndexColumns: $7,
       ReferenceName: $10,
-      ReferenceColumns: $12,
-      Match: $14,
+      ReferenceColumns: $11,
+      Match: $12,
     }
   }
 /* For SQLite3 // SQLite Syntax: table-constraint https://www.sqlite.org/syntax/table-constraint.html */
-| FOREIGN key_kw sql_id_opt '(' sql_id_list ')' REFERENCES table_name '(' sql_id_list ')' match_type_opt
+| FOREIGN key_kw sql_id_opt '(' sql_id_list ')' REFERENCES table_name reference_columns_opt match_type_opt
   {
     $$ = &ForeignKeyDefinition{
       IndexName: $3,
       IndexColumns: $5,
       ReferenceName: $8,
-      ReferenceColumns: $10,
-      Match: $12,
+      ReferenceColumns: $9,
+      Match: $10,
     }
   }
 /* PostgreSQL 18+ temporal FK: FOREIGN KEY (col, PERIOD range_col) REFERENCES ... (col, PERIOD range_col) */
@@ -6360,6 +6321,72 @@ foreign_key_without_options:
       Period: true,
       Match: $18,
     }
+  }
+
+column_reference:
+  REFERENCES table_name reference_columns_opt match_type_opt
+  {
+    $$ = &ForeignKeyDefinition{ReferenceName: $2, ReferenceColumns: $3, Match: $4}
+  }
+| REFERENCES table_name reference_columns_opt match_type_opt on_delete
+  {
+    $$ = &ForeignKeyDefinition{ReferenceName: $2, ReferenceColumns: $3, Match: $4, OnDelete: $5}
+  }
+| REFERENCES table_name reference_columns_opt match_type_opt on_update
+  {
+    $$ = &ForeignKeyDefinition{ReferenceName: $2, ReferenceColumns: $3, Match: $4, OnUpdate: $5}
+  }
+| REFERENCES table_name reference_columns_opt match_type_opt on_delete on_update
+  {
+    $$ = &ForeignKeyDefinition{ReferenceName: $2, ReferenceColumns: $3, Match: $4, OnDelete: $5, OnUpdate: $6}
+  }
+| REFERENCES table_name reference_columns_opt match_type_opt on_update on_delete
+  {
+    $$ = &ForeignKeyDefinition{ReferenceName: $2, ReferenceColumns: $3, Match: $4, OnUpdate: $5, OnDelete: $6}
+  }
+// for MSSQL: column-level FOREIGN KEY REFERENCES syntax
+| FOREIGN key_kw column_reference
+  {
+    $$ = $3
+  }
+
+// These are apart from column_reference to keep the precedence of UPDATE from deciding what follows a
+// reference.
+on_delete:
+  ON DELETE reference_option
+  {
+    $$ = $3
+  }
+
+on_update:
+  ON UPDATE reference_option
+  {
+    $$ = $3
+  }
+
+column_deferrable:
+  deferrable_clause
+  {
+    $$ = ColumnType{ReferenceDeferrable: $1}
+  }
+| deferrable_clause initially_clause
+  {
+    $$ = ColumnType{ReferenceDeferrable: $1, ReferenceInitDeferred: $2}
+  }
+| initially_clause
+  {
+    $$ = ColumnType{ReferenceInitDeferred: $1}
+  }
+
+// Without the columns, the foreign key references the primary key of the table.
+reference_columns_opt:
+  /* empty */
+  {
+    $$ = nil
+  }
+| '(' sql_id_list ')'
+  {
+    $$ = $2
   }
 
 reference_option:

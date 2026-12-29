@@ -1637,6 +1637,18 @@ type ConstraintOptions struct {
 	InitiallyDeferred bool // for Postgres
 }
 
+// setReference sets an inline foreign key. options has only the DEFERRABLE and INITIALLY clauses, and
+// keeps apart those that are left out.
+func (ct *ColumnType) setReference(reference *ForeignKeyDefinition, options ColumnType) {
+	ct.References = reference.ReferenceName
+	ct.ReferenceNames = reference.ReferenceColumns
+	ct.ReferenceMatch = reference.Match
+	ct.ReferenceOnDelete = reference.OnDelete
+	ct.ReferenceOnUpdate = reference.OnUpdate
+	ct.ReferenceDeferrable = options.ReferenceDeferrable
+	ct.ReferenceInitDeferred = options.ReferenceInitDeferred
+}
+
 type ForeignKeyDefinition struct {
 	ConstraintName    Ident
 	IndexName         Ident
@@ -1662,7 +1674,9 @@ func (fk *ForeignKeyDefinition) Format(buf *nodeBuffer) {
 	}
 	formatFKColumnList(buf, fk.IndexColumns, fk.Period)
 	buf.Printf(" references %v", fk.ReferenceName)
-	formatFKColumnList(buf, fk.ReferenceColumns, fk.Period)
+	if len(fk.ReferenceColumns) > 0 {
+		formatFKColumnList(buf, fk.ReferenceColumns, fk.Period)
+	}
 	// Match / OnDelete / OnUpdate are fixed SQL keyword sequences (e.g.
 	// "MATCH FULL", "SET NULL"), not user identifiers, so emit Name directly
 	// to avoid Ident.Format quoting space-containing values.

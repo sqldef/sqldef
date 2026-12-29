@@ -435,14 +435,9 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 		typeName := parsedCol.Type.Type
 		typeIdent := parsedCol.Type.TypeIdent
 		timezone := castBool(parsedCol.Type.Timezone)
-		// references is used for:
-		// 1. Schema-qualified type names (e.g., "public." for public.mytype) - stored with trailing dot
-		// 2. Simple REFERENCES clause without column names (e.g., "REFERENCES table_name")
+		// references holds the schema of a qualified type name with a trailing dot (e.g., "public." for public.mytype)
 		var references Ident
-
-		// For simple REFERENCES (without column names), store the table name in references
-		// This is separate from the ForeignKey logic which handles REFERENCES with explicit columns
-		if !parsedCol.Type.References.Name.IsEmpty() && len(parsedCol.Type.ReferenceNames) == 0 {
+		if isTypeSchema(parsedCol.Type) {
 			references = parsedCol.Type.References.Name
 		}
 
@@ -529,13 +524,13 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 
 	// Convert inline foreign key references to ForeignKey objects
 	// This handles syntax like: column_name TYPE REFERENCES table_name(column_name)
-	// Note: We only convert when reference columns are explicitly specified.
-	// If not specified (e.g., "REFERENCES table_name"), we leave it as-is
-	// for the database-specific parser to handle (it will infer the primary key).
 	for _, parsedCol := range stmt.TableSpec.Columns {
-		// Skip if no inline foreign key reference or if it's missing column names
-		// (empty ReferenceNames means it will use the primary key, which is database-specific)
-		if parsedCol.Type.References.Name.IsEmpty() || len(parsedCol.Type.ReferenceNames) == 0 {
+		if parsedCol.Type.References.Name.IsEmpty() || isTypeSchema(parsedCol.Type) {
+			continue
+		}
+		// The columns left out are those of the primary key, see resolveReferenceColumns. MySQL ignores
+		// such a reference, and SQLite cannot alter foreign keys.
+		if len(parsedCol.Type.ReferenceNames) == 0 && mode != GeneratorModePostgres && mode != GeneratorModeMssql {
 			continue
 		}
 
@@ -589,9 +584,7 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 		}
 		foreignKeys = append(foreignKeys, foreignKey)
 
-		// Clear the references field from the column since it's now represented as a foreign key
-		// This prevents it from being used for type qualification
-		column.references = Ident{}
+		// Clear the options from the column since it's now represented as a foreign key
 		column.referenceDeferrable = nil
 		column.referenceInitiallyDeferred = nil
 	}
@@ -1167,6 +1160,13 @@ func normalizeColNameToQualifiedName(mode GeneratorMode, colName *parser.ColName
 		Schema: schemaIdent,
 		Name:   colName.Name,
 	}
+}
+
+// isTypeSchema reports whether References holds the schema of the column type, which the pgquery parser
+// stores there with a trailing dot, rather than a referenced table.
+func isTypeSchema(columnType parser.ColumnType) bool {
+	name := columnType.References.Name
+	return !name.Quoted && strings.HasSuffix(name.Name, ".") && len(columnType.ReferenceNames) == 0
 }
 
 func normalizedTable(mode GeneratorMode, tableName Ident, defaultSchema string) Ident {

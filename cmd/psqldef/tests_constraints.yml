@@ -1667,7 +1667,318 @@ DropReferences:
     ALTER TABLE "public"."b" DROP CONSTRAINT "b_a_id_fkey";
     ALTER TABLE "public"."b" DROP CONSTRAINT "b_a_my_text_fkey";
   down: |
+    ALTER TABLE "public"."b" ADD FOREIGN KEY ("a_id") REFERENCES "public"."a" ("a_id");
     ALTER TABLE "public"."b" ADD FOREIGN KEY ("a_my_text") REFERENCES "public"."a" ("my_text");
+
+RetargetReferenceWithoutColumns:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE members (
+      member_id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      name text,
+      ref_id int REFERENCES accounts
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE members (
+      member_id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      name text,
+      ref_id int REFERENCES members
+    );
+  up: |
+    ALTER TABLE public.users ADD FOREIGN KEY (ref_id) REFERENCES public.members (member_id);
+    ALTER TABLE public.users DROP CONSTRAINT users_ref_id_fkey;
+  down: |
+    ALTER TABLE public.users ADD FOREIGN KEY (ref_id) REFERENCES public.accounts (id);
+    ALTER TABLE public.users DROP CONSTRAINT users_ref_id_fkey1;
+
+RetargetReferenceWithoutColumnsWithOptions:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE members (
+      member_id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      name text,
+      ref_id int REFERENCES accounts ON DELETE CASCADE ON UPDATE SET NULL DEFERRABLE INITIALLY DEFERRED
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE members (
+      member_id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      name text,
+      ref_id int REFERENCES members ON DELETE CASCADE ON UPDATE SET NULL DEFERRABLE INITIALLY DEFERRED
+    );
+  up: |
+    ALTER TABLE public.users ADD FOREIGN KEY (ref_id) REFERENCES public.members (member_id) ON DELETE CASCADE ON UPDATE SET NULL DEFERRABLE INITIALLY DEFERRED;
+    ALTER TABLE public.users DROP CONSTRAINT users_ref_id_fkey;
+  down: |
+    ALTER TABLE public.users ADD FOREIGN KEY (ref_id) REFERENCES public.accounts (id) ON DELETE CASCADE ON UPDATE SET NULL DEFERRABLE INITIALLY DEFERRED;
+    ALTER TABLE public.users DROP CONSTRAINT users_ref_id_fkey1;
+
+RetargetTableForeignKeyWithoutColumns:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE members (
+      member_id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      ref_id int,
+      CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES accounts
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE members (
+      member_id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      ref_id int,
+      CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES members
+    );
+  up: |
+    ALTER TABLE public.users DROP CONSTRAINT users_ref;
+    ALTER TABLE public.users ADD CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES public.members (member_id);
+  down: |
+    ALTER TABLE public.users DROP CONSTRAINT users_ref;
+    ALTER TABLE public.users ADD CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES public.accounts (id);
+
+RetargetReferenceWithoutColumnsFromDroppedTable:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      name text,
+      ref_id int REFERENCES accounts
+    );
+  desired: |
+    CREATE TABLE members (
+      member_id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      name text,
+      ref_id int REFERENCES members
+    );
+  up: |
+    CREATE TABLE members (
+      member_id int NOT NULL PRIMARY KEY
+    );
+    ALTER TABLE public.users ADD FOREIGN KEY (ref_id) REFERENCES public.members (member_id);
+    ALTER TABLE public.users DROP CONSTRAINT users_ref_id_fkey;
+    DROP TABLE public.accounts;
+  down: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    ALTER TABLE public.users ADD FOREIGN KEY (ref_id) REFERENCES public.accounts (id);
+    ALTER TABLE public.users DROP CONSTRAINT users_ref_id_fkey1;
+    DROP TABLE public.members;
+
+AddColumnWithReferenceWithoutColumns:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      name text
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      name text,
+      ref_id int REFERENCES accounts NOT NULL
+    );
+  up: |
+    ALTER TABLE public.users ADD COLUMN ref_id integer NOT NULL;
+    ALTER TABLE public.users ADD FOREIGN KEY (ref_id) REFERENCES public.accounts (id);
+  down: |
+    ALTER TABLE public.users DROP CONSTRAINT users_ref_id_fkey;
+    ALTER TABLE public.users DROP COLUMN ref_id;
+
+AddForeignKeyWithoutColumnsToCompositePrimaryKey:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL,
+      region int NOT NULL,
+      PRIMARY KEY (region, id)
+    );
+    CREATE TABLE users (
+      ref_region int,
+      ref_id int
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL,
+      region int NOT NULL,
+      PRIMARY KEY (region, id)
+    );
+    CREATE TABLE users (
+      ref_region int,
+      ref_id int,
+      FOREIGN KEY (ref_region, ref_id) REFERENCES accounts
+    );
+  up: |
+    ALTER TABLE public.users ADD FOREIGN KEY (ref_region, ref_id) REFERENCES public.accounts (region, id);
+  down: |
+    ALTER TABLE public.users DROP CONSTRAINT users_ref_region_ref_id_fkey;
+
+ChangePrimaryKeyReferencedWithoutColumns:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL,
+      code int NOT NULL,
+      PRIMARY KEY (id)
+    );
+    CREATE TABLE users (
+      name text,
+      ref_id int REFERENCES accounts
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL,
+      code int NOT NULL,
+      PRIMARY KEY (code)
+    );
+    CREATE TABLE users (
+      name text,
+      ref_id int REFERENCES accounts
+    );
+  up: |
+    ALTER TABLE public.users DROP CONSTRAINT users_ref_id_fkey;
+    ALTER TABLE public.accounts DROP CONSTRAINT accounts_pkey;
+    ALTER TABLE public.accounts ADD PRIMARY KEY (code);
+    ALTER TABLE public.users ADD FOREIGN KEY (ref_id) REFERENCES public.accounts (code);
+  down: |
+    ALTER TABLE public.users DROP CONSTRAINT users_ref_id_fkey;
+    ALTER TABLE public.accounts DROP CONSTRAINT accounts_pkey;
+    ALTER TABLE public.accounts ADD PRIMARY KEY (id);
+    ALTER TABLE public.users ADD FOREIGN KEY (ref_id) REFERENCES public.accounts (id);
+
+RenameTableReferencedWithoutColumns:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      name text,
+      ref_id int REFERENCES accounts
+    );
+  desired: |
+    CREATE TABLE members ( -- @renamed from=accounts
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      name text,
+      ref_id int REFERENCES members
+    );
+  up: |
+    ALTER TABLE public.accounts RENAME TO members;
+  down: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    ALTER TABLE public.users ADD FOREIGN KEY (ref_id) REFERENCES public.accounts (id);
+    ALTER TABLE public.users DROP CONSTRAINT users_ref_id_fkey;
+    DROP TABLE public.members;
+
+RenameTableReferencedWithColumns:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      name text,
+      ref_id int REFERENCES accounts (id)
+    );
+  desired: |
+    CREATE TABLE members ( -- @renamed from=accounts
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      name text,
+      ref_id int REFERENCES members (id)
+    );
+  up: |
+    ALTER TABLE public.accounts RENAME TO members;
+  down: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    ALTER TABLE public.users ADD FOREIGN KEY (ref_id) REFERENCES public.accounts (id);
+    ALTER TABLE public.users DROP CONSTRAINT users_ref_id_fkey;
+    DROP TABLE public.members;
+
+RenameReferencingColumnKeepsForeignKey:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      name text,
+      ref_id int REFERENCES accounts
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      name text,
+      account_id int REFERENCES accounts -- @renamed from=ref_id
+    );
+  up: |
+    ALTER TABLE public.users RENAME COLUMN ref_id TO account_id;
+  down: |
+    ALTER TABLE public.users ADD COLUMN ref_id integer;
+    ALTER TABLE public.users ADD FOREIGN KEY (ref_id) REFERENCES public.accounts (id);
+    ALTER TABLE public.users DROP CONSTRAINT users_ref_id_fkey;
+    ALTER TABLE public.users DROP COLUMN account_id;
+
+UnnamedTemporalForeignKeyIsKept:
+  legacy_ignore_quotes: false
+  min_version: "18"
+  desired: |
+    CREATE EXTENSION btree_gist;
+    CREATE TABLE rooms (
+      id int,
+      valid daterange,
+      PRIMARY KEY (id, valid WITHOUT OVERLAPS)
+    );
+    CREATE TABLE bookings (
+      room_id int,
+      valid daterange,
+      FOREIGN KEY (room_id, PERIOD valid) REFERENCES rooms (id, PERIOD valid)
+    );
+
 ReferencesWithOnDeleteCascade:
   desired: |
     CREATE TABLE customers (

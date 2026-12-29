@@ -499,3 +499,65 @@ ChangeCheckConstraintOperatorGrouping:
     ALTER TABLE products DROP CONSTRAINT `products_check`;
     ALTER TABLE products ADD CONSTRAINT products_check CHECK ((price + qty) * 2 < 100);
   min_version: '8.0.16'
+
+RetargetUnnamedForeignKey:
+  flavor: "!tidb" # TiDB generates another name
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE members (
+      member_id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      name varchar(20),
+      ref_id int,
+      FOREIGN KEY (ref_id) REFERENCES accounts (id)
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE members (
+      member_id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      name varchar(20),
+      ref_id int,
+      FOREIGN KEY (ref_id) REFERENCES members (member_id)
+    );
+  up: |
+    ALTER TABLE users ADD CONSTRAINT users_ref_id_fk FOREIGN KEY (ref_id) REFERENCES members (member_id);
+    ALTER TABLE users DROP FOREIGN KEY `users_ibfk_1`;
+  down: |
+    ALTER TABLE users DROP FOREIGN KEY `users_ref_id_fk`;
+    ALTER TABLE users ADD CONSTRAINT users_ref_id_fk FOREIGN KEY (ref_id) REFERENCES accounts (id);
+
+RenameTableAlongWithDroppingForeignKeyToIt:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      ref_id int,
+      CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES accounts (id)
+    );
+  desired: |
+    CREATE TABLE members ( -- @renamed from=accounts
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      ref_id int
+    );
+  up: |
+    ALTER TABLE accounts RENAME TO members;
+    ALTER TABLE users DROP FOREIGN KEY `users_ref`;
+    ALTER TABLE `users` DROP INDEX `users_ref`;
+  down: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    ALTER TABLE users ADD CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES accounts (id);
+    DROP TABLE `members`;
