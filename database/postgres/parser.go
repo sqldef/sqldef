@@ -158,6 +158,7 @@ func (p PostgresParser) parsePgquery(sql string) ([]database.DDLStatement, error
 			slog.Debug("generic parser also failed for Ignore-d statement, keeping Ignore", "error", retryErr.Error())
 		}
 
+		p.readGenerationSources(stmt, ddl)
 		statements = append(statements, database.DDLStatement{
 			DDL:       ddl,
 			Statement: stmt,
@@ -227,18 +228,14 @@ func (p PostgresParser) parseEachStatement(sql string, fallback func(statement s
 	return statements, parse(sql[start:])
 }
 
-// parseGenerationExpressionsApart parses a CREATE TABLE with the generic parser but for the generation
-// expressions that it does not take, so that pgquery does not read the rest of the table
-func (p PostgresParser) parseGenerationExpressionsApart(statement string) ([]database.DDLStatement, error) {
+// generationExpressionRanges returns where the generation expressions of a CREATE TABLE start and end
+func generationExpressionRanges(statement string) ([][2]int, error) {
 	scanned, err := go_pgquery.Scan(statement)
 	if err != nil {
 		return nil, err
 	}
 	tokens := scanned.Tokens
-	var expressions []parser.Expr
-	var sources []string
-	var rest strings.Builder
-	copied := 0
+	var ranges [][2]int
 	for i := 3; i < len(tokens); i++ {
 		if tokens[i-3].Token != pgquery.Token_GENERATED || tokens[i-2].Token != pgquery.Token_ALWAYS || tokens[i-1].Token != pgquery.Token_AS || tokens[i].Token != pgquery.Token_ASCII_40 {
 			continue
@@ -256,7 +253,49 @@ func (p PostgresParser) parseGenerationExpressionsApart(statement string) ([]dat
 				depth--
 			}
 		}
-		end := int(tokens[i].Start)
+		ranges = append(ranges, [2]int{start, int(tokens[i].Start)})
+	}
+	return ranges, nil
+}
+
+// readGenerationSources gives the generated columns that pgquery has read their expressions as written, as
+// the conversion of its tree loses some of them, such as the fields of an interval
+func (p PostgresParser) readGenerationSources(stmt parser.Statement, statement string) {
+	ddl, ok := stmt.(*parser.DDL)
+	if !ok || ddl.TableSpec == nil {
+		return
+	}
+	var generated []*parser.GeneratedColumn
+	for _, column := range ddl.TableSpec.Columns {
+		if column.Type.Generated != nil {
+			generated = append(generated, column.Type.Generated)
+		}
+	}
+	ranges, err := generationExpressionRanges(statement)
+	if err != nil || len(ranges) != len(generated) {
+		return
+	}
+	for i, span := range ranges {
+		generated[i].Source = strings.TrimSpace(statement[span[0]:span[1]])
+		if expr, err := p.parseGenerationExpression(generated[i].Source); err == nil {
+			generated[i].Expr = expr
+		}
+	}
+}
+
+// parseGenerationExpressionsApart parses a CREATE TABLE with the generic parser but for the generation
+// expressions that it does not take, so that pgquery does not read the rest of the table
+func (p PostgresParser) parseGenerationExpressionsApart(statement string) ([]database.DDLStatement, error) {
+	ranges, err := generationExpressionRanges(statement)
+	if err != nil {
+		return nil, err
+	}
+	var expressions []parser.Expr
+	var sources []string
+	var rest strings.Builder
+	copied := 0
+	for _, span := range ranges {
+		start, end := span[0], span[1]
 		expr, err := p.parseGenerationExpression(statement[start:end])
 		if err != nil {
 			return nil, err

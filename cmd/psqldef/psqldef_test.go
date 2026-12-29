@@ -3893,6 +3893,61 @@ func TestPsqldefReferencesToTableThatNoSchemaHas(t *testing.T) {
 	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, schema, config))
 }
 
+func TestPsqldefViewOfOverlappingRanges(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TABLE items (r int4range, s int4range, f integer);\nCREATE VIEW crossings AS SELECT f, r && s AS x FROM items;\n")
+	schema := "CREATE TABLE items (r int4range, s int4range, f integer);\nCREATE VIEW crossings AS SELECT f, s && r AS x FROM items;\n"
+	config := database.GeneratorConfig{LegacyIgnoreQuotes: true}
+	output := assertApplyOutputWithConfig(t, schema, config)
+	assert.Contains(t, output, "CREATE OR REPLACE VIEW")
+	assert.NotContains(t, output, "DROP VIEW")
+	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, schema, config))
+}
+
+func TestPsqldefViewOfAllColumnsInAnotherOrder(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TABLE items (a integer, b integer GENERATED ALWAYS AS (a + 1) STORED, c integer);\nCREATE VIEW every AS SELECT * FROM items;\n")
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	schema := "CREATE TABLE items (a integer, b bigint GENERATED ALWAYS AS (a + 1) STORED, added integer, c integer);\nCREATE VIEW every AS SELECT * FROM items;\n"
+	assertApplyOutputWithConfig(t, schema, config)
+	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, schema, config))
+}
+
+func TestPsqldefGeneratedColumnWithIntervalOfPgquery(t *testing.T) {
+	resetTestDatabase()
+	// The generic parser cannot read the foreign key
+	t.Setenv("PSQLDEF_PARSER", "")
+	schema := `CREATE TABLE parents (a integer, b integer, PRIMARY KEY (a, b));
+CREATE TABLE items (a integer, b integer, ts timestamp, g timestamp GENERATED ALWAYS AS (ts + interval %s) STORED, FOREIGN KEY (a, b) REFERENCES parents);
+`
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "'1 day'"))
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	assert.Contains(t, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "'2' day"), config), "ts + interval '2' day")
+	assert.NotContains(t, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "'2' day"), config), "interval")
+}
+
+func TestPsqldefRestoresDisabledTriggerBeforeConcurrentIndexes(t *testing.T) {
+	resetTestDatabase()
+	schema := `CREATE TABLE items (a integer, g integer GENERATED ALWAYS AS (%s) STORED);
+CREATE INDEX first_index ON items (g);
+CREATE INDEX second_index ON items (g, a);
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE TRIGGER touched AFTER INSERT ON items FOR EACH ROW WHEN (NEW.g > 0) EXECUTE FUNCTION touch();
+`
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "a")+"ALTER TABLE items DISABLE TRIGGER touched;\nALTER INDEX first_index SET (fillfactor = 50);\n")
+	output := assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "a::bigint * 2"), database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true, CreateIndexConcurrently: true})
+	if !strings.Contains(output, "DROP COLUMN") {
+		// SET EXPRESSION keeps them
+		return
+	}
+	last := 0
+	for _, statement := range []string{`CREATE TRIGGER "touched"`, "DISABLE TRIGGER touched", "CREATE INDEX CONCURRENTLY first_index", "ALTER INDEX public.first_index SET", "CREATE INDEX CONCURRENTLY second_index"} {
+		at := strings.Index(output, statement)
+		assert.Greater(t, at, last, statement+"\n"+output)
+		last = at
+	}
+}
+
 func TestPsqldefLeavesInheritedGeneratedColumn(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, `

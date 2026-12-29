@@ -436,6 +436,10 @@ func (tc *typeContext) resolveNode(expr parser.Expr, scope columnScope) (parser.
 		resolved := &parser.BinaryExpr{Operator: e.Operator, Left: left, Right: right}
 		args, t, ok := tc.resolveOperator(e.Operator, []parser.Expr{left, right}, []exprType{lt, rt})
 		if !ok {
+			if e.Operator == parser.OverlapStr {
+				// It is boolean for every type, such as the ranges, whose operators take any of them
+				return resolved, boolType
+			}
 			return resolved, exprType{}
 		}
 		resolved.Left, resolved.Right = args[0], args[1]
@@ -1198,7 +1202,7 @@ func (tc *typeContext) fromRelations(tableExpr parser.TableExpr, ctes map[string
 func (tc *typeContext) relationColumns(name QualifiedName) ([]relationColumn, bool) {
 	if table := tc.g.findTableByName(tc.tables, name); table != nil {
 		columns := make([]relationColumn, 0, len(table.columns))
-		for _, column := range getSortedColumns(table.columns) {
+		for _, column := range getSortedColumns(tc.g.asStored(table).columns) {
 			t, _ := tc.columnType(column)
 			columns = append(columns, relationColumn{name: column.name, typ: t, collated: column.collate != "" || tc.collatedDomains[t.name]})
 		}

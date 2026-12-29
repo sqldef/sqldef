@@ -680,7 +680,7 @@ func (g *Generator) releaseUnreadDependents(currentTable, desiredTable *Table, c
 				// It comes back as the schema has it
 				continue
 			}
-			g.releasedLateDependents = append(g.releasedLateDependents, g.alterTable(add.tableName, addForeignKeyAction{foreignKey: add.foreignKey}))
+			g.releasedLateDependents = append(g.releasedLateDependents, lateDependent{statement: g.alterTable(add.tableName, addForeignKeyAction{foreignKey: add.foreignKey})})
 		}
 	}
 	for _, dependent := range dependents {
@@ -700,11 +700,7 @@ func (g *Generator) releaseUnreadDependents(currentTable, desiredTable *Table, c
 		}
 		dependent.Statement = strings.Replace(dependent.Statement, database.PostgresObjectNamePlaceholder, name, 1)
 		var statement statement = rawStatement(dependent.Statement)
-		released := &g.releasedDependents
-		if dependent.Late {
-			released = &g.releasedLateDependents
-		}
-		if slices.Contains(*released, statement) {
+		if slices.Contains(g.releasedDependents, statement) || slices.ContainsFunc(g.releasedLateDependents, func(late lateDependent) bool { return late.statement == statement }) {
 			// Another column that is created again has it too
 			continue
 		}
@@ -717,9 +713,38 @@ func (g *Generator) releaseUnreadDependents(currentTable, desiredTable *Table, c
 			slog.Warn("A column is dropped and created again with another type, which loses what this statement created", "statement", dependent.Statement)
 			continue
 		}
-		*released = append(*released, statement)
+		if !dependent.Late {
+			g.releasedDependents = append(g.releasedDependents, statement)
+			continue
+		}
+		late := lateDependent{statement: statement}
+		if dependent.ObjectType == "index" || dependent.ObjectType == "index setting" {
+			late.table, late.index = dependent.ObjectTable, NewIdentWithQuoteDetected(dependent.ObjectName)
+		}
+		g.releasedLateDependents = append(g.releasedLateDependents, late)
 	}
 	return nil
+}
+
+// lateDependent is a statement that brings back a setting of what is created after the columns
+type lateDependent struct {
+	statement statement
+	// The index that the statement changes, if any
+	table QualifiedName
+	index Ident
+}
+
+// takeLateDependents returns the statements of the late dependents that match, which are not returned again
+func (g *Generator) takeLateDependents(matches func(lateDependent) bool) []statement {
+	var statements []statement
+	g.releasedLateDependents = slices.DeleteFunc(g.releasedLateDependents, func(late lateDependent) bool {
+		if !matches(late) {
+			return false
+		}
+		statements = append(statements, late.statement)
+		return true
+	})
+	return statements
 }
 
 func (g *Generator) hasDesiredComment(objectType string, object ...Ident) bool {

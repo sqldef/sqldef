@@ -117,7 +117,9 @@ type Generator struct {
 	// releasedDependents bring back what the schema does not have and PostgreSQL drops with a column to
 	// recreate. The late ones need the indexes, the constraints, the triggers or the policies.
 	releasedDependents     []statement
-	releasedLateDependents []statement
+	releasedLateDependents []lateDependent
+	// storedTables are the desired tables with their columns in the order of the database
+	storedTables map[*Table]*Table
 	// sameGenerationExpressions caches whether desired generated columns have their current expressions
 	sameGenerationExpressions map[*Generated]bool
 	// heldBackColumns are the current columns, by the desired ones, that keep their generation
@@ -321,6 +323,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	}
 	if mode == GeneratorModePostgres {
 		generator.desiredSizedVarcharColumns = sizedVarcharColumns(desiredAggregated.Tables, mode)
+		generator.orderColumnsAsStored()
 		generator.resolveExpressionTypes()
 	}
 	// Build index-to-table mapping before any tables are dropped
@@ -376,6 +379,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 		if interDDLs, err = g.releasePostgresGeneratedColumns(desiredDDLs); err != nil {
 			return nil, err
 		}
+		g.orderColumnsAsStored()
 	}
 
 	// Incrementally examine desiredDDLs
@@ -465,12 +469,20 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 				return nil, err
 			}
 			indexDDLs = append(indexDDLs, idxDDLs...)
+			// Right after it, as another index that is created CONCURRENTLY may fail
+			indexDDLs = append(indexDDLs, g.takeLateDependents(func(late lateDependent) bool {
+				return g.identsEqual(late.index, desired.index.name) && g.qualifiedNamesEqual(late.table, desired.tableName)
+			})...)
 		case *AddIndex:
 			idxDDLs, err := g.generateDDLsForCreateIndex(desired.tableName, desired.index, desired)
 			if err != nil {
 				return nil, err
 			}
 			indexDDLs = append(indexDDLs, idxDDLs...)
+			// Right after it, as another index that is created CONCURRENTLY may fail
+			indexDDLs = append(indexDDLs, g.takeLateDependents(func(late lateDependent) bool {
+				return g.identsEqual(late.index, desired.index.name) && g.qualifiedNamesEqual(late.table, desired.tableName)
+			})...)
 		case *AddPrimaryKey:
 			// aggregateDDLsToSchema has already folded this into the desired table, and the
 			// primary key of a table is diffed there.
@@ -637,6 +649,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	ddls = append(ddls, viewDDLs...)
 	ddls = append(ddls, viewTriggerDDLs...)
 	ddls = append(ddls, metadataDDLs...)
+	ddls = append(ddls, g.takeLateDependents(func(lateDependent) bool { return true })...)
 	// After viewDDLs: a recreated view is owned by the connecting role until this runs.
 	ddls = append(ddls, ownerDDLs...)
 	ddls = append(ddls, sequenceOwnerDDLs...)
@@ -645,7 +658,6 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	ddls = append(ddls, foreignKeyDDLs...)
 	ddls = append(ddls, exclusionDDLs...)
 	ddls = append(ddls, constraintCommentDDLs...)
-	ddls = append(ddls, g.releasedLateDependents...)
 
 	// Clean up obsoleted triggers BEFORE dropping tables
 	// Triggers must be dropped before their associated tables to avoid "relation does not exist" errors
@@ -3138,10 +3150,49 @@ func dependsOn(name, target string, deps map[string][]string, visited map[string
 func (g *Generator) createTableLookup() TableLookupFunc {
 	return func(name QualifiedName) *Table {
 		if table := g.findTableByName(g.desiredTables, name); table != nil {
-			return table
+			return g.asStored(table)
 		}
 		return g.findTableByName(g.currentTables, name)
 	}
+}
+
+// orderColumnsAsStored keeps the desired tables with their columns in the order that the database has them
+// in, which PostgreSQL expands * to, as it adds a column after the others wherever the schema has it
+func (g *Generator) orderColumnsAsStored() {
+	g.storedTables = map[*Table]*Table{}
+	for _, desired := range g.desiredTables {
+		current := g.findTableByName(g.currentTables, desired.name)
+		if current == nil && !desired.renamedFrom.IsEmpty() {
+			current = g.findTableByName(g.currentTables, g.normalizeOldObjectName(desired.renamedFrom, desired.name))
+		}
+		if current == nil {
+			continue
+		}
+		last := 0
+		for _, column := range current.columns {
+			last = max(last, column.position)
+		}
+		stored := *desired
+		stored.columns = make(map[string]*Column, len(desired.columns))
+		for name, column := range desired.columns {
+			copied := *column
+			if was := g.currentColumn(current, column); was != nil {
+				copied.position = was.position
+			} else {
+				copied.position += last + 1
+			}
+			stored.columns[name] = &copied
+		}
+		g.storedTables[desired] = &stored
+	}
+}
+
+// asStored returns a table with its columns in the order of the database, if it has the table
+func (g *Generator) asStored(table *Table) *Table {
+	if stored := g.storedTables[table]; stored != nil {
+		return stored
+	}
+	return table
 }
 
 // normalizeTriggerForEach resolves an omitted FOR EACH clause to ROW.
