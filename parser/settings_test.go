@@ -15,6 +15,11 @@ func TestPostgresSettings(t *testing.T) {
 		"UPDATE c SET j = j #- '{a}'; SET ROLE a":                                     {"SET ROLE a"},
 		"SELECT 1 // 2; SET ROLE a":                                                   {"SET ROLE a"},
 		"/* a /* b; */ c; */ SET ROLE a; /*! */":                                      {"/* a /* b; */ c; */ SET ROLE a"},
+		"SET ROLE é":                                                                  {"SET ROLE é"},
+		"SET ROLE é; SELECT \"b":                                                      {"SET ROLE é"},
+		"SELECT $a$ b":                                                                nil,
+		"SELECT 1 /* b":                                                               nil,
+		"SELECT E'a\\":                                                                nil,
 		"UPDATE t SET a = 1; DO $$ BEGIN SET ROLE x; END $$":                          nil,
 	} {
 		if got, _ := PostgresSettings(sql); !slices.Equal(got, want) {

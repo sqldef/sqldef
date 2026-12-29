@@ -2088,7 +2088,7 @@ func (g *Generator) generateDDLsForCreateIndex(tableName QualifiedName, desiredI
 		concurrently := g.config.CreateIndexConcurrently
 		declared := desiredIndex
 		desiredIndex.name = g.keptIndexName(tableName, desiredIndex)
-		if g.recreatesIndexForEnum(tableName) {
+		if g.recreatesIndexForEnum(tableName, desiredIndex) {
 			concurrently, desiredIndex.concurrently = false, false
 		}
 		// For CREATE INDEX, handle statement regeneration based on mode

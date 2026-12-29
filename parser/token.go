@@ -1877,9 +1877,7 @@ func PostgresSettings(sql string) (settings []string, others bool) {
 			if first == "" {
 				first = strings.ToLower(val)
 			}
-			if typ == LEX_ERROR && tkn.offset() >= len(sql) {
-				return settings, true
-			}
+			// An error is an unclosed literal, which PostgreSQL rejects, or a letter outside ASCII
 			continue
 		}
 		if first == "set" || first == "reset" {

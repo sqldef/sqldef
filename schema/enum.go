@@ -219,7 +219,7 @@ func (r *enumRecreation) prepare(values []string) string {
 			return "A constraint or an index without a name in " + dependent.table.name.RawString() + " depends on the type."
 		}
 		if r.takesName(dependent) {
-			return "This run adds a constraint or an index without a name to " + dependent.table.name.RawString() + ", which could take the name of " + dependent.name.Name + ". Run again after it."
+			return "This run adds a constraint or an index without a name, which could take the name of " + dependent.name.Name + ". Run again after it."
 		}
 		if dependent.kind != enumDependentIndex {
 			continue
@@ -342,27 +342,108 @@ func (r *enumRecreation) keepName(dependent enumDependent) {
 	}
 }
 
-// takesName reports whether this run adds an unnamed constraint or index, for which PostgreSQL could
-// generate the name of a dropped dependent
+// takesName reports whether PostgreSQL could give the name of a dropped dependent to something that
+// this run adds without a name
 func (r *enumRecreation) takesName(dependent enumDependent) bool {
-	desiredTable := r.findDesiredTable(dependent.table.name)
-	if desiredTable == nil {
+	if dependent.kind == enumDependentDefault {
 		return false
 	}
-	switch dependent.kind {
-	case enumDependentCheck:
-		current := tableChecks(dependent.table)
-		return slices.ContainsFunc(tableChecks(desiredTable), func(desired *CheckDefinition) bool {
-			return desired.constraintName.IsEmpty() &&
-				!slices.ContainsFunc(current, func(check *CheckDefinition) bool { return r.areSameCheckDefinition(check, desired) })
-		})
-	case enumDependentIndex:
-		return slices.ContainsFunc(desiredTable.indexes, func(desired Index) bool {
-			return desired.name.IsEmpty() && !desired.primary &&
-				!slices.ContainsFunc(dependent.table.indexes, func(index Index) bool { return r.areSameIndexes(desiredTable.columns, index, desired) })
-		})
+	// PostgreSQL joins the name of the table, the columns and a label, and shortens the first two
+	name := strings.TrimRight(dependent.name.Name, "0123456789")
+	couldBeOf := func(table QualifiedName, labels []string) bool {
+		const minLen = 26 // of the name of a table that PostgreSQL shortens, with the longest label
+		return strings.HasPrefix(name, clipIdentifier(table.Name.Name, minLen)) &&
+			slices.ContainsFunc(labels, func(label string) bool { return strings.HasSuffix(name, "_"+label) })
+	}
+	for _, desired := range r.desiredTables {
+		current := &Table{}
+		for _, table := range r.currentTables {
+			if r.findDesiredTable(table.name) == desired {
+				current = table
+			}
+		}
+		// The names of indexes are those of their schema, and the names of checks those of their table
+		if dependent.kind == enumDependentIndex && !r.identsEqual(desired.name.Schema, dependent.table.name.Schema) ||
+			dependent.kind == enumDependentCheck && current != dependent.table {
+			continue
+		}
+		if couldBeOf(desired.name, r.generatedNameLabels(current, desired)) {
+			return true
+		}
+	}
+	for _, desired := range r.desiredViews {
+		var current []Index
+		if view := r.findViewByName(r.currentViews, desired.name); view != nil {
+			current = view.indexes
+		}
+		if dependent.kind == enumDependentIndex && r.identsEqual(desired.name.Schema, dependent.table.name.Schema) &&
+			couldBeOf(desired.name, r.generatedNameLabels(&Table{indexes: current}, &Table{indexes: desired.indexes})) {
+			return true
+		}
 	}
 	return false
+}
+
+// generatedNameLabels returns how the names end that PostgreSQL generates for what a run adds to a
+// table without a name
+func (r *enumRecreation) generatedNameLabels(current, desired *Table) []string {
+	var labels []string
+	for _, column := range desired.columns {
+		existing := &Column{}
+		for _, currentColumn := range current.columns {
+			if r.findDesiredColumn(current.name, currentColumn.name) == column {
+				existing = currentColumn
+			}
+		}
+		if column.keyOption.isUnique() && existing.name.IsEmpty() { // the diff ignores it for an existing column
+			labels = append(labels, "key")
+		}
+		if column.keyOption == ColumnKeyPrimary && existing.keyOption != ColumnKeyPrimary && current.PrimaryKey() == nil {
+			labels = append(labels, "pkey")
+		}
+		if !column.references.IsEmpty() && existing.references.IsEmpty() && !slices.ContainsFunc(current.foreignKeys, func(key ForeignKey) bool {
+			return len(key.indexColumns) == 1 && r.identsEqual(key.indexColumns[0], existing.name)
+		}) {
+			labels = append(labels, "fkey")
+		}
+		if existing.name.IsEmpty() && strings.HasSuffix(column.typeName, "serial") || existing.identity == nil && column.identity != nil {
+			labels = append(labels, "seq")
+		}
+		if column.notNull != nil && *column.notNull && (existing.notNull == nil || !*existing.notNull) {
+			labels = append(labels, "not_null")
+		}
+	}
+	for _, index := range desired.indexes {
+		if !index.name.IsEmpty() && !index.primary || slices.ContainsFunc(current.indexes, func(existing Index) bool {
+			return index.primary && existing.primary || r.areSameIndexes(desired.columns, existing, index)
+		}) {
+			continue
+		}
+		switch {
+		case index.primary:
+			labels = append(labels, "pkey")
+		case index.unique: // a constraint or an index
+			labels = append(labels, "key", "idx")
+		default:
+			labels = append(labels, "idx")
+		}
+	}
+	for _, check := range tableChecks(desired) {
+		if check.constraintName.IsEmpty() && !slices.ContainsFunc(tableChecks(current), func(existing *CheckDefinition) bool { return r.areSameCheckDefinition(existing, check) }) {
+			labels = append(labels, "check")
+		}
+	}
+	for _, key := range desired.foreignKeys {
+		if key.constraintName.IsEmpty() && !slices.ContainsFunc(current.foreignKeys, func(existing ForeignKey) bool { return r.areSameForeignKeys(existing, key) }) {
+			labels = append(labels, "fkey")
+		}
+	}
+	for _, exclusion := range desired.exclusions {
+		if exclusion.constraintName.IsEmpty() && r.findExclusionByDefinition(current.exclusions, exclusion) == nil {
+			labels = append(labels, "excl")
+		}
+	}
+	return labels
 }
 
 func tableChecks(table *Table) []*CheckDefinition {
@@ -399,12 +480,13 @@ func (g *Generator) keptIndexName(tableName QualifiedName, index Index) Ident {
 // checks dropped, and the tables without statistics.
 const concurrentIndexObstacle = "This run creates an index concurrently, which ends the transaction. Run again after it."
 
-// recreatesIndexForEnum reports whether this run drops an index of a table to create an enum type
+// recreatesIndexForEnum reports whether this run has dropped a desired index to create an enum type
 // again. It creates the index in the same transaction, as the next run would take one that
 // CREATE INDEX CONCURRENTLY leaves invalid for the desired one.
-func (g *Generator) recreatesIndexForEnum(table QualifiedName) bool {
+func (g *Generator) recreatesIndexForEnum(table QualifiedName, index Index) bool {
 	return slices.ContainsFunc(g.droppedForEnums, func(dependent enumDependent) bool {
-		return dependent.kind == enumDependentIndex && g.qualifiedNamesEqual(dependent.table.name, table)
+		return dependent.kind == enumDependentIndex && g.qualifiedNamesEqual(dependent.table.name, table) &&
+			(g.identsEqual(index.name, dependent.name) || g.identsEqual(index.renamedFrom, dependent.name))
 	})
 }
 
