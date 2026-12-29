@@ -2793,3 +2793,9 @@ func TestQuoteStringEscapes(t *testing.T) {
 		}
 	}
 }
+func TestGeneratedColumnInSpecialComment(t *testing.T) {
+	_, err := ParseDDL("CREATE TABLE t (a int, b int /*!50706 GENERATED ALWAYS AS (a * 2) STORED */)", ParserModeMysql)
+	if err != nil {
+		t.Fatal(err)
+	}
+}

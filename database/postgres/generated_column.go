@@ -12,13 +12,9 @@ import (
 	"github.com/sqldef/sqldef/v3/util"
 )
 
+// isSameGenerationExpression has PostgreSQL store both expressions in a temporary table, which is
+// always rolled back, and compares what it reads back
 func (d *PostgresDatabase) isSameGenerationExpression(table QualifiedName, column, expression string, columns map[string]string) (bool, error) {
-	return d.areSameGenerationExpressions(table, column, "", expression, columns)
-}
-
-// areSameGenerationExpressions has PostgreSQL store both expressions in a temporary table, which is
-// always rolled back, and compares what it reads back. An empty expression is that of the column.
-func (d *PostgresDatabase) areSameGenerationExpressions(table QualifiedName, column, expression, other string, columns map[string]string) (bool, error) {
 	tx, err := d.db.BeginTx(context.Background(), nil)
 	if err != nil {
 		return false, err
@@ -58,25 +54,15 @@ func (d *PostgresDatabase) areSameGenerationExpressions(table QualifiedName, col
 		`, column).Scan(&text, &tree)
 		return text, notationInTree.ReplaceAllString(tree, ""), err
 	}
-	if expression == "" {
-		if err := addColumn("sqldef_current", current); err != nil {
-			return false, err
-		}
+	if err := addColumn("sqldef_current", current); err != nil {
+		return false, err
 	}
 	for oldName, newName := range util.CanonicalMapIter(columns) {
 		if _, err := tx.Exec(fmt.Sprintf("ALTER TABLE pg_temp.sqldef_generated RENAME COLUMN %s TO %s", pq.QuoteIdentifier(oldName), pq.QuoteIdentifier(newName))); err != nil {
 			return false, err
 		}
 	}
-	if expression != "" {
-		if err := addColumn("sqldef_current", expression); err != nil {
-			return false, err
-		}
-		if current, _, err = storedExpression("sqldef_current"); err != nil {
-			return false, err
-		}
-	}
-	if err := addColumn("sqldef_desired", other); err != nil {
+	if err := addColumn("sqldef_desired", expression); err != nil {
 		if isInvalidExpression(err) {
 			// It reads what this run creates
 			return false, nil
@@ -182,6 +168,12 @@ func (d *PostgresDatabase) generatedColumnLimits(table QualifiedName, column str
 			FROM pg_constraint f
 			JOIN attributes a ON a.attrelid = f.confrelid AND a.attnum = ANY (f.confkey)
 			WHERE f.contype = 'f' AND f.conparentid = 0 AND f.conrelid = c.oid
+		) OR EXISTS (
+			SELECT 1
+			FROM pg_policy p
+			JOIN pg_depend d ON d.classid = 'pg_policy'::regclass AND d.objid = p.oid AND d.refclassid = 'pg_class'::regclass
+			JOIN attributes a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
+			WHERE p.polrelid = c.oid
 		)
 		ORDER BY 1, 2
 	`, name, column)
@@ -203,6 +195,7 @@ func (d *PostgresDatabase) generatedColumnLimits(table QualifiedName, column str
 			JOIN pg_depend d ON d.refclassid = 'pg_class'::regclass AND d.refobjid = a.attrelid AND d.refobjsubid = a.attnum
 			WHERE d.deptype = 'n' AND d.classid NOT IN ('pg_class'::regclass, 'pg_rewrite'::regclass, 'pg_constraint'::regclass,
 				'pg_trigger'::regclass, 'pg_policy'::regclass, 'pg_statistic_ext'::regclass, 'pg_attrdef'::regclass)
+				OR d.classid = 'pg_rewrite'::regclass AND EXISTS (SELECT 1 FROM pg_rewrite r WHERE r.oid = d.objid AND r.rulename <> '_RETURN')
 		)
 	`, name, column).Scan(&limits.OtherReaders)
 }

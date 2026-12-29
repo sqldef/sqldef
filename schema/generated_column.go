@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"reflect"
 	"slices"
+	"strings"
 
 	"github.com/sqldef/sqldef/v3/database"
 	"github.com/sqldef/sqldef/v3/parser"
@@ -83,10 +84,6 @@ func (g *Generator) haveSameGenerationExpression(currentTable, desiredTable *Tab
 		if err == nil && !same && desired.generated.source != "" {
 			// The parser may have misread it
 			same, err = g.config.PostgresIsSameGenerationExpression(currentTable.name, current.name.Name, desired.generated.source, renames)
-			if err == nil && !same {
-				faithful, err := g.config.PostgresAreSameGenerationExpressions(currentTable.name, current.name.Name, desired.generated.source, g.formatGenerationExpression(desiredExpr), renames)
-				desired.generated.misread = err == nil && !faithful
-			}
 		}
 		if err == nil {
 			g.sameGenerationExpressions[desired.generated] = same
@@ -402,6 +399,12 @@ func (g *Generator) releaseUnreadDependents(currentTable, desiredTable *Table, c
 			renamedColumns[was.name.Name] = !g.identsEqual(was.name, column.name)
 		}
 	}
+	for _, add := range g.foreignKeysToSkippedTables {
+		if !g.releasedForeignKeys[add] && g.qualifiedNamesEqual(add.tableName, desiredTable.name) && slices.ContainsFunc(add.foreignKey.indexColumns, func(name Ident) bool { return g.identsEqual(name, desired.name) }) {
+			g.releasedForeignKeys[add] = true
+			g.releasedLateDependents = append(g.releasedLateDependents, g.alterTable(add.tableName, addForeignKeyAction{foreignKey: add.foreignKey}))
+		}
+	}
 	for _, dependent := range dependents {
 		if dependent.Grantee != "" && isManagedGrantee(g.config, dependent.Grantee) {
 			continue
@@ -473,7 +476,11 @@ func (d dialect) generatedColumnExpr(generated *Generated) string {
 	if d.mode != GeneratorModePostgres {
 		return generated.expr
 	}
-	if generated.misread {
+	if generated.source != "" {
+		// The parser may have misread it
+		if strings.Contains(generated.source, "--") {
+			return generated.source + "\n"
+		}
 		return generated.source
 	}
 	return d.formatGenerationExpression(generated.exprAST)
@@ -524,9 +531,6 @@ func without[T any](items []T, drop func(T) bool, dropped func(T)) []T {
 // change or go away and read a generated column whose expression changes in place, as PostgreSQL checks
 // the new values against them
 func (g *Generator) releaseConstraintsForSetExpression(current, desired *Table, column Ident) []statement {
-	if !g.config.EnableDrop {
-		return nil
-	}
 	isColumn := func(name Ident) bool { return g.identsEqual(name, column) }
 	// UNIQUE and REFERENCES of a column are not among the indexes and the foreign keys to compare
 	inline := func(names []Ident, declares func(*Column) bool) bool {
@@ -548,6 +552,9 @@ func (g *Generator) releaseConstraintsForSetExpression(current, desired *Table, 
 			}
 			return Ident{}
 		})
+		if heldBack(g.config, g.generateDropIndex(current.name, index.name, index.constraint || index.primary)) {
+			return false
+		}
 		if index.primary {
 			return g.indexReadsColumn(index, column) && !g.areSamePrimaryKeys(current.columns, &index, desired.PrimaryKey())
 		}

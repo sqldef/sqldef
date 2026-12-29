@@ -679,7 +679,9 @@ func (tkn *Tokenizer) Lex(lval *yySymType) int {
 		lval.str = val
 	}
 	tkn.lastToken = val
-	tkn.recordGenerationSource(typ)
+	if tkn.mode == ParserModePostgres {
+		tkn.recordGenerationSource(typ)
+	}
 	return typ
 }
 

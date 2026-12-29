@@ -115,10 +115,6 @@ type GeneratorConfig struct {
 	// Nil in offline mode.
 	PostgresIsSameGenerationExpression func(table QualifiedName, column, expression string, columns map[string]string) (bool, error)
 
-	// PostgreSQL-specific: whether PostgreSQL would store the same expression for two expressions of a
-	// generated column of the database. Nil in offline mode.
-	PostgresAreSameGenerationExpressions func(table QualifiedName, column, a, b string, columns map[string]string) (bool, error)
-
 	// PostgreSQL-specific: the generated columns, as schema.table.column, whose expression psqldef
 	// can't read. They are exported as regular columns and left as they are.
 	PostgresUnreadableGeneratedColumns map[string]bool

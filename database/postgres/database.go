@@ -83,7 +83,6 @@ func (d *PostgresDatabase) SetGeneratorConfig(config database.GeneratorConfig) {
 	config.PostgresGeneratedColumnLimits = d.generatedColumnLimits
 	config.PostgresColumnDependents = d.columnDependents
 	config.PostgresIsSameGenerationExpression = d.isSameGenerationExpression
-	config.PostgresAreSameGenerationExpressions = d.areSameGenerationExpressions
 	d.generatorConfig = config
 	// Sync TargetSchema to d.config for backward compatibility
 	// (other methods read from d.config.TargetSchema)
@@ -1301,13 +1300,12 @@ func (d *PostgresDatabase) omitUnreadableExpressions(tableNames []string, cache 
 			continue
 		}
 		readable := func(columns []column) bool {
-			ddl, _, _ := strings.Cut(d.buildExportTableDDL(TableDDLComponents{
+			return canParse(d.buildCreateTable(TableDDLComponents{
 				TableName:        table,
 				DefaultSchema:    d.GetDefaultSchema(),
 				Columns:          columns,
 				CheckConstraints: cache.checkConstraints[table],
-			}), "\n);")
-			return canParse(ddl + "\n)")
+			}))
 		}
 		if readable(columns) {
 			continue
@@ -1347,7 +1345,7 @@ func canParse(ddl string) bool {
 	return err == nil
 }
 
-func (d *PostgresDatabase) buildExportTableDDL(components TableDDLComponents) string {
+func (d *PostgresDatabase) buildCreateTable(components TableDDLComponents) string {
 	var queryBuilder strings.Builder
 	schema, table := splitTableName(components.TableName, components.DefaultSchema)
 	fmt.Fprintf(&queryBuilder, "CREATE TABLE %s.%s (", d.quoteIdentifierIfNeeded(schema), d.quoteIdentifierIfNeeded(table))
@@ -1407,7 +1405,13 @@ func (d *PostgresDatabase) buildExportTableDDL(components TableDDLComponents) st
 	if components.StorageParams != "" {
 		fmt.Fprintf(&queryBuilder, " WITH (%s)", components.StorageParams)
 	}
-	fmt.Fprint(&queryBuilder, ";\n")
+	return queryBuilder.String()
+}
+
+func (d *PostgresDatabase) buildExportTableDDL(components TableDDLComponents) string {
+	var queryBuilder strings.Builder
+	schema, table := splitTableName(components.TableName, components.DefaultSchema)
+	fmt.Fprintf(&queryBuilder, "%s;\n", d.buildCreateTable(components))
 	for _, v := range components.IndexDefs {
 		fmt.Fprintf(&queryBuilder, "%s;\n", v)
 	}

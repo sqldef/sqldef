@@ -3251,6 +3251,59 @@ func TestPsqldefLeavesGeneratedColumnReadByPublication(t *testing.T) {
 	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, "bigint GENERATED ALWAYS AS (price * 3)"), nothingModified)
 }
 
+func TestPsqldefRecreateGeneratedColumnAsWritten(t *testing.T) {
+	resetTestDatabase()
+	schema := `CREATE TABLE items (s varchar(%d) DEFAULT 'a
+);
+b', code text GENERATED ALWAYS AS (s || U&'\0041' -- a letter
+) STORED);
+`
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, 10))
+	desired := fmt.Sprintf(schema, 20)
+	assertApplyOutputWithEnableDrop(t, desired, wrapWithTransaction(`ALTER TABLE "public"."items" DROP COLUMN "code";
+ALTER TABLE "public"."items" ALTER COLUMN "s" TYPE varchar(20);
+ALTER TABLE "public"."items" ADD COLUMN "code" text GENERATED ALWAYS AS (s || U&'\0041' -- a letter
+) STORED;
+`))
+	assertApplyOutputWithEnableDrop(t, desired, nothingModified)
+}
+
+func TestPsqldefRecreateGeneratedColumnWithReferencesToSkippedTable(t *testing.T) {
+	resetTestDatabase()
+	schema := "CREATE TABLE refs (item integer, id %s STORED, CONSTRAINT refs_id FOREIGN KEY (id) REFERENCES items (id));\n"
+	mustPgExec(testDatabaseName, "CREATE TABLE items (id integer PRIMARY KEY);\n"+fmt.Sprintf(schema, "integer GENERATED ALWAYS AS (item * 2)"))
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true, SkipTables: []string{`public\.items`}}
+	assert.Equal(t, wrapWithTransaction(`ALTER TABLE "public"."refs" DROP COLUMN "id";
+ALTER TABLE "public"."refs" ADD COLUMN "id" bigint GENERATED ALWAYS AS (item * 2) STORED;
+ALTER TABLE "public"."refs" ADD CONSTRAINT "refs_id" FOREIGN KEY ("id") REFERENCES "public"."items" ("id") ON DELETE NO ACTION ON UPDATE NO ACTION;
+`), assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "bigint GENERATED ALWAYS AS (item * 2)"), config))
+}
+
+func TestPsqldefLeavesGeneratedColumnReadByRuleOrUnmanagedPolicy(t *testing.T) {
+	for _, reader := range []string{
+		"CREATE RULE copy_total AS ON UPDATE TO items DO ALSO INSERT INTO other.totals VALUES (NEW.total);",
+		"CREATE POLICY totals_policy ON other.totals USING (total IN (SELECT total FROM public.items));",
+	} {
+		resetTestDatabase()
+		schema := "CREATE TABLE items (price integer, total %s STORED%s);\n"
+		mustPgExec(testDatabaseName, fmt.Sprintf(schema, "integer GENERATED ALWAYS AS (price * 2)", "")+"CREATE SCHEMA other;\nCREATE TABLE other.totals (total integer);\n"+reader)
+		config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true, TargetSchema: []string{"public"}}
+		assert.Equal(t, wrapWithTransaction(`ALTER TABLE "public"."items" ADD COLUMN "name" text;`+"\n"),
+			assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "bigint GENERATED ALWAYS AS (price * 3)", ", name text"), config))
+	}
+}
+
+func TestPsqldefSetExpressionAndDropUniqueWithoutEnableDrop(t *testing.T) {
+	if version, _, _ := strings.Cut(mustGetServerVersion(), "."); version < "17" {
+		t.Skip("PostgreSQL has SET EXPRESSION since 17")
+	}
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TABLE items (a integer, g integer GENERATED ALWAYS AS (a) STORED, CONSTRAINT items_g UNIQUE (g));\nINSERT INTO items VALUES (1), (2);\n")
+	assertApplyOutput(t, "CREATE TABLE items (a integer, g integer GENERATED ALWAYS AS (a * 0) STORED);\n", wrapWithTransaction(`ALTER TABLE "public"."items" DROP CONSTRAINT "items_g";
+ALTER TABLE "public"."items" ALTER COLUMN "g" SET EXPRESSION AS (a * 0);
+`))
+}
+
 func TestPsqldefLeavesInheritedGeneratedColumn(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, `

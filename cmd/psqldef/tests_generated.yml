@@ -618,9 +618,9 @@ AddGeneratedColumnsWithEveryPartOfTheirExpressions:
     );
   up: |
     ALTER TABLE public.items ADD COLUMN outside boolean GENERATED ALWAYS AS (price NOT BETWEEN 1 AND 5) STORED;
-    ALTER TABLE public.items ADD COLUMN matched boolean GENERATED ALWAYS AS (name like 'a!%' ESCAPE '!') STORED;
+    ALTER TABLE public.items ADD COLUMN matched boolean GENERATED ALWAYS AS (name LIKE 'a!%' ESCAPE '!') STORED;
     ALTER TABLE public.items ADD COLUMN size text GENERATED ALWAYS AS (CASE WHEN price > 5 THEN 'large' END) STORED;
-    ALTER TABLE public.items ADD COLUMN position integer GENERATED ALWAYS AS (position(('x') in (name))) STORED;
+    ALTER TABLE public.items ADD COLUMN position integer GENERATED ALWAYS AS (POSITION(('x') IN (name))) STORED;
     ALTER TABLE public.items ADD COLUMN path text GENERATED ALWAYS AS (json_extract_path_text(js, VARIADIC ARRAY['a', 'b'])) STORED;
   down: |
     ALTER TABLE public.items DROP COLUMN path;
@@ -751,7 +751,7 @@ SetGeneratedExpressionWithNotNullAndCheck:
     );
   up: |
     ALTER TABLE public.items DROP CONSTRAINT items_total_check;
-    ALTER TABLE public.items ALTER COLUMN total SET EXPRESSION AS (coalesce(price, 0) * 20);
+    ALTER TABLE public.items ALTER COLUMN total SET EXPRESSION AS (COALESCE(price, 0) * 20);
     ALTER TABLE public.items ALTER COLUMN total SET NOT NULL;
     ALTER TABLE public.items ADD CONSTRAINT items_total_check CHECK (total < 1000);
   down: |
@@ -1013,8 +1013,8 @@ GeneratedColumnsWithTypedLiterals:
     ALTER TABLE public.events ADD COLUMN closes timestamp GENERATED ALWAYS AS (d + time '19:00') STORED;
     ALTER TABLE public.events ADD COLUMN recent boolean GENERATED ALWAYS AS (d > date '2020-1-1') STORED;
     ALTER TABLE public.events ADD COLUMN half numeric GENERATED ALWAYS AS (n * .5) STORED;
-    ALTER TABLE public.events ADD COLUMN seconds integer GENERATED ALWAYS AS (EXTRACT(epoch FROM i * interval '1 day')) STORED;
-    ALTER TABLE public.events ADD COLUMN same integer GENERATED ALWAYS AS (- -i) STORED;
+    ALTER TABLE public.events ADD COLUMN seconds integer GENERATED ALWAYS AS (extract(epoch from i * interval '1 day')) STORED;
+    ALTER TABLE public.events ADD COLUMN same integer GENERATED ALWAYS AS (- - i) STORED;
   down: |
     ALTER TABLE public.events DROP COLUMN same;
     ALTER TABLE public.events DROP COLUMN seconds;
@@ -1352,3 +1352,11 @@ CheckWithVariadicArray:
   legacy_ignore_quotes: false
   desired: |
     CREATE TABLE items (s text, CONSTRAINT items_s CHECK (concat_ws(',', VARIADIC ARRAY['a', s]::text[]) <> 'a'));
+
+OverlapOperatorsWithOtherOperators:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE items (q tsquery, a integer[], b integer[], c boolean, d integer);
+    CREATE INDEX items_overlap ON items (d) WHERE (a && b) = true;
+    CREATE INDEX items_same ON items (d) WHERE c = (a && b) AND a && b OR NOT a && b;
+    CREATE VIEW queries AS SELECT q && q && q AS o FROM items WHERE b && (a || b);

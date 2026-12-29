@@ -143,6 +143,8 @@ type Generator struct {
 	// foreignKeysToSkippedTables are the current foreign keys, by the table that has them, that the
 	// filters leave out along with the table they reference, while the desired table may declare them
 	foreignKeysToSkippedTables []*AddForeignKey
+	// releasedForeignKeys are those of them that go with a column to be created again
+	releasedForeignKeys map[*AddForeignKey]bool
 
 	// renamedTables are the names of the tables that this run renames, before and after
 	renamedTables [][2]QualifiedName
@@ -289,6 +291,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 		heldBackColumns:           make(map[*Column]*Column),
 		sameGenerationExpressions: make(map[*Generated]bool),
 		handledForeignKeys:        make(map[string]bool),
+		releasedForeignKeys:       make(map[*AddForeignKey]bool),
 		droppedTables:             make(map[string]bool),
 		droppedColumns:            make(map[string]bool),
 		droppedIndexes:            make(map[string]bool),

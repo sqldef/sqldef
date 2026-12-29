@@ -371,7 +371,7 @@ func canonicalStorageParamInteger(s string) string {
 %left UPDATE REPLACE
 /* ---------------- End of Optional Expression Resolution ---------------------- */
 %left <str> '=' '<' '>' LE GE NE NULL_SAFE_EQUAL IS LIKE REGEXP IN
-%left <str> POSIX_REGEX POSIX_REGEX_CI POSIX_NOT_REGEX POSIX_NOT_REGEX_CI OVERLAP_OP
+%left <str> POSIX_REGEX POSIX_REGEX_CI POSIX_NOT_REGEX POSIX_NOT_REGEX_CI
 %left <str> PATTERN_LIKE PATTERN_ILIKE PATTERN_NOT_LIKE PATTERN_NOT_ILIKE
 %left <str> '|'
 %left <str> '&'
@@ -382,7 +382,7 @@ func canonicalStorageParamInteger(s string) string {
 // so that comparison operators — which are defined in condition rules over
 // value_expression — naturally take || as a sub-expression. Only the PG-mode
 // lexer emits CONCAT; other modes keep lexing || as OR.
-%left <str> CONCAT
+%left <str> CONCAT OVERLAP_OP
 %left <str> '+' '-'
 %left <str> CUSTOM_OP
 %left <str> '*' '/' DIV '%' MOD
@@ -7641,10 +7641,6 @@ compare:
   {
     $$ = PosixNotRegexCiStr
   }
-| OVERLAP_OP
-  {
-    $$ = OverlapStr
-  }
 | PATTERN_LIKE
   {
     $$ = LikeStr
@@ -7741,6 +7737,10 @@ value_expression:
 | value_expression '+' value_expression
   {
     $$ = &BinaryExpr{Left: $1, Operator: PlusStr, Right: $3}
+  }
+| value_expression OVERLAP_OP value_expression
+  {
+    $$ = &BinaryExpr{Left: $1, Operator: OverlapStr, Right: $3}
   }
 | value_expression CONCAT value_expression
   {
