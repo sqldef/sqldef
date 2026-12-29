@@ -131,9 +131,6 @@ type Generator struct {
 	desiredPartitionOfs []*CreatePartitionOf
 	currentPartitionOfs []*CreatePartitionOf
 
-	// Track FKs that have been handled during primary key changes
-	handledForeignKeys map[string]bool
-
 	// Track the current FKs that have been dropped and added again under the same name
 	// Key is made by foreignKeyKey
 	recreatedForeignKeys map[string]bool
@@ -206,6 +203,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	desiredDDLs = FilterFunctions(desiredDDLs, config, defaultSchema)
 	desiredDDLs = FilterSequences(desiredDDLs, config, defaultSchema)
 
+	resolveInlineReferences(desiredDDLs, mode, config)
 	desiredDDLs = SortTablesByDependencies(desiredDDLs, defaultSchema, mode, config.LegacyIgnoreQuotes, config.MysqlLowerCaseTableNames)
 
 	currentDDLs, err := ParseDDLs(mode, sqlParser, currentSQL, defaultSchema)
@@ -272,7 +270,6 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 		algorithm:            config.Algorithm,
 		lock:                 config.Lock,
 		config:               config,
-		handledForeignKeys:   make(map[string]bool),
 		recreatedForeignKeys: make(map[string]bool),
 		droppedTables:        make(map[string]bool),
 		droppedColumns:       make(map[string]bool),
@@ -337,6 +334,14 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	for _, ddl := range desiredDDLs {
 		switch desired := ddl.(type) {
 		case *CreateTable:
+			// The current table under this name may have to make way for this one
+			for _, desiredTable := range g.desiredTables {
+				if !desiredTable.renamedFrom.IsEmpty() &&
+					g.qualifiedNamesEqual(g.normalizeOldObjectName(desiredTable.renamedFrom, desiredTable.name), desired.table.name) {
+					interDDLs = append(interDDLs, g.generateDDLsForRenameTable(*desiredTable)...)
+				}
+			}
+			interDDLs = append(interDDLs, g.generateDDLsForRenameTable(desired.table)...)
 			if currentTable := g.findTableByName(g.currentTables, desired.table.name); currentTable != nil {
 				// Table already exists, guess required DDLs.
 				tableDDLs, mergedIndexes, err := g.generateDDLsForCreateTable(*currentTable, *desired)
@@ -352,61 +357,11 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 				}
 				g.mergeTable(currentTable, desired.table, mergedIndexes)
 			} else {
-				// Table not found. Check if it's a rename from another table.
-				if !desired.table.renamedFrom.IsEmpty() {
-					oldTableName := g.normalizeOldObjectName(desired.table.renamedFrom, desired.table.name)
-					oldTable := g.findTableByName(g.currentTables, oldTableName)
-					if oldTable != nil {
-						// Found the old table, generate rename DDL
-						renameDDL := g.generateRenameTableDDL(oldTableName, desired.table.name)
-						interDDLs = append(interDDLs, renameDDL)
-						// PostgreSQL automatically transfers comments when renaming tables
-						g.droppedTables[oldTableName.RawString()] = true
-						// Privileges are carried over to the new name as well, so from
-						// here on they are the current state of the renamed table.
-						g.renameCurrentPrivileges(oldTableName, desired.table.name)
-
-						// Update the old table's name to the new name
-						oldTable.name = desired.table.name
-						if g.mode == GeneratorModeMysql && !g.config.IsTiDB {
-							// MySQL renames the constraints called <table>_ibfk_<suffix> along with their table
-							for i := range oldTable.foreignKeys {
-								name := &oldTable.foreignKeys[i].constraintName
-								if suffix, ok := strings.CutPrefix(name.Name, oldTableName.Name.Name+"_ibfk_"); ok {
-									name.Name = desired.table.name.Name.Name + "_ibfk_" + suffix
-								}
-							}
-						}
-
-						// Now generate DDLs for any column/index changes
-						tableDDLs, mergedIndexes, err := g.generateDDLsForCreateTable(*oldTable, *desired)
-						if err != nil {
-							return nil, err
-						}
-						for _, tableDDL := range tableDDLs {
-							if addsForeignKey(tableDDL) {
-								foreignKeyDDLs = append(foreignKeyDDLs, tableDDL)
-							} else if out := bulkAlter.emit(&desired.table, tableDDL); out != nil {
-								interDDLs = append(interDDLs, out)
-							}
-						}
-						g.mergeTable(oldTable, desired.table, mergedIndexes)
-					} else {
-						// Old table not found, create as new table
-						interDDLs = append(interDDLs, rawStatement(desired.statement))
-						interDDLs = append(interDDLs, g.generateDDLsForStatisticsTargets(nil, desired.table.name)...)
-						table := desired.table // copy table
-						g.currentTables = append(g.currentTables, &table)
-						g.claimCreatedTablePostgresIndexes(table)
-					}
-				} else {
-					// Table not found and no rename, create table.
-					interDDLs = append(interDDLs, rawStatement(desired.statement))
-					interDDLs = append(interDDLs, g.generateDDLsForStatisticsTargets(nil, desired.table.name)...)
-					table := desired.table // copy table
-					g.currentTables = append(g.currentTables, &table)
-					g.claimCreatedTablePostgresIndexes(table)
-				}
+				interDDLs = append(interDDLs, rawStatement(desired.statement))
+				interDDLs = append(interDDLs, g.generateDDLsForStatisticsTargets(nil, desired.table.name)...)
+				table := desired.table // copy table
+				g.currentTables = append(g.currentTables, &table)
+				g.claimCreatedTablePostgresIndexes(table)
 			}
 			// Only add to desiredTables if it doesn't already exist (it may have been pre-populated from aggregation)
 			if g.findTableByName(g.desiredTables, desired.table.name) == nil {
@@ -733,7 +688,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 				continue
 			}
 			// For MySQL, also check if this index supports an unnamed FK (the FK index name might be the column name)
-			if g.mode == GeneratorModeMysql && g.indexSupportsUnnamedForeignKey(index, desiredTable.foreignKeys) {
+			if g.mode == GeneratorModeMysql && g.indexSupportsUnnamedForeignKey(index, *desiredTable) {
 				continue
 			}
 
@@ -1623,53 +1578,47 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 					dropFKDDLs = append(dropFKDDLs, g.alterTable(refFK.tableName, dropConstraintAction{name: refFK.foreignKey.constraintName}))
 				}
 
-				// Update the current state to reflect that we've dropped this FK
-				// This prevents duplicate FK creation when processing the referencing table
-				for _, table := range g.currentTables {
-					if g.qualifiedNamesEqual(table.name, refFK.tableName) {
-						// Remove the FK from the current table's FK list
-						newFKs := []ForeignKey{}
-						for _, fk := range table.foreignKeys {
-							if !g.identsEqual(fk.constraintName, refFK.foreignKey.constraintName) {
-								newFKs = append(newFKs, fk)
-							}
-						}
-						table.foreignKeys = newFKs
-						if g.qualifiedNamesEqual(table.name, currentTable.name) {
-							currentTable.foreignKeys = newFKs // currentTable is a copy
-						}
-						break
-					}
-				}
-
-				// Also drop the index if it exists (MySQL creates implicit indexes for FKs)
-				// PostgreSQL and SQL Server don't create implicit indexes for FKs
-				if g.mode == GeneratorModeMysql {
-					referencingTable := g.findTableByName(g.currentTables, refFK.tableName)
-					if g.findIndexByName(referencingTable.indexes, refFK.foreignKey.constraintName) != nil {
-						dropFKDDLs = append(dropFKDDLs, g.alterTable(refFK.tableName, dropIndexAction{name: refFK.foreignKey.constraintName}))
-					}
-				}
-
 				// Look for the corresponding desired foreign key to get updated columns
-				// We need to find the desired table that references our table
 				var desiredFK *ForeignKey
-				var desiredTableExists bool
-				for _, desiredTable := range g.desiredTables {
-					if g.qualifiedNamesEqual(desiredTable.name, refFK.tableName) {
-						desiredTableExists = true
-						desiredFK = g.findForeignKeyByName(desiredTable.foreignKeys, refFK.foreignKey.constraintName)
-						break
+				desiredTable := g.findTableByName(g.desiredTables, refFK.tableName)
+				if desiredTable != nil {
+					desiredFK = g.findForeignKeyByName(desiredTable.foreignKeys, refFK.foreignKey.constraintName)
+					if desiredFK == nil {
+						if unnamed := g.findMatchingDesiredForeignKey(desiredTable.foreignKeys, refFK.foreignKey); unnamed != nil {
+							named := *unnamed
+							named.constraintName = refFK.foreignKey.constraintName
+							desiredFK = &named
+						}
 					}
 				}
 
-				// Only recreate the foreign key if:
-				// 1. The referencing table exists in the desired schema, AND
-				// 2. The foreign key exists in the desired schema
-				if desiredTableExists && desiredFK != nil {
+				// Bring the current state up to date, so that the referencing table doesn't get the FK twice
+				referencingTable := g.findTableByName(g.currentTables, refFK.tableName)
+				newFKs := slices.DeleteFunc(slices.Clone(referencingTable.foreignKeys), func(fk ForeignKey) bool {
+					return g.identsEqual(fk.constraintName, refFK.foreignKey.constraintName)
+				})
+				if desiredFK != nil {
+					newFKs = append(newFKs, *desiredFK)
 					recreateFKDDLs = append(recreateFKDDLs, g.alterTable(refFK.tableName, addForeignKeyAction{foreignKey: *desiredFK}))
-					// Mark this FK as globally handled so we don't add it again in normal FK processing
-					g.handledForeignKeys[g.foreignKeyKey(refFK.tableName, desiredFK.constraintName)] = true
+				}
+				referencingTable.foreignKeys = newFKs
+				if g.qualifiedNamesEqual(referencingTable.name, currentTable.name) {
+					currentTable.foreignKeys = newFKs // currentTable is a copy
+				}
+
+				// Also drop the index that MySQL created for the FK
+				if g.mode == GeneratorModeMysql {
+					isImplicit := func(index Index) bool {
+						return g.identsEqual(index.name, refFK.foreignKey.constraintName) &&
+							(desiredTable == nil || g.findIndexByName(desiredTable.indexes, index.name) == nil)
+					}
+					if slices.ContainsFunc(referencingTable.indexes, isImplicit) {
+						dropFKDDLs = append(dropFKDDLs, g.alterTable(refFK.tableName, dropIndexAction{name: refFK.foreignKey.constraintName}))
+						referencingTable.indexes = slices.DeleteFunc(slices.Clone(referencingTable.indexes), isImplicit)
+						if g.qualifiedNamesEqual(referencingTable.name, currentTable.name) {
+							currentTable.indexes = referencingTable.indexes
+						}
+					}
 				}
 				// If the table doesn't exist in desired schema or the FK doesn't exist,
 				// we don't recreate it (it will be dropped with the table)
@@ -1858,10 +1807,7 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 			}
 		} else {
 			// Foreign key not found, add foreign key.
-			// But first check if we've already handled this FK during primary key changes
-			if !g.handledForeignKeys[g.foreignKeyKey(desired.table.name, constraintName)] {
-				ddls = append(ddls, g.alterTable(desired.table.name, addForeignKeyAction{foreignKey: fkWithName}))
-			}
+			ddls = append(ddls, g.alterTable(desired.table.name, addForeignKeyAction{foreignKey: fkWithName}))
 		}
 	}
 
@@ -2227,10 +2173,8 @@ func (g *Generator) generateDDLsForAddForeignKey(tableName QualifiedName, desire
 	currentTable := g.findTableByName(g.currentTables, tableName)
 	currentForeignKey := findForeignKey(currentTable.foreignKeys)
 	if currentForeignKey == nil {
-		// Foreign Key not found, add foreign key unless a primary key change has already recreated it
-		if !g.handledForeignKeys[g.foreignKeyKey(tableName, desiredForeignKey.constraintName)] {
-			ddls = append(ddls, g.inputAlterTable(input))
-		}
+		// Foreign Key not found, add foreign key
+		ddls = append(ddls, g.inputAlterTable(input))
 		currentTable.foreignKeys = append(currentTable.foreignKeys, desiredForeignKey)
 	} else {
 		// Foreign key found, If it's different, drop and add or alter foreign key.
@@ -5904,6 +5848,64 @@ func (g *Generator) areSameReferenceColumns(columnsA, columnsB []Ident) bool {
 	return len(columnsA) == 0 || len(columnsB) == 0 || slices.EqualFunc(columnsA, columnsB, g.identsEqual)
 }
 
+// generateDDLsForRenameTable renames the current table that desired is annotated with @renamed from, if it
+// has not been renamed yet.
+func (g *Generator) generateDDLsForRenameTable(desired Table) []statement {
+	if desired.renamedFrom.IsEmpty() || g.findTableByName(g.currentTables, desired.name) != nil {
+		return nil
+	}
+	oldTableName := g.normalizeOldObjectName(desired.renamedFrom, desired.name)
+	table := g.findTableByName(g.currentTables, oldTableName)
+	if table == nil {
+		return nil
+	}
+
+	// PostgreSQL automatically transfers comments when renaming tables
+	g.droppedTables[oldTableName.RawString()] = true
+	// Privileges are carried over to the new name as well, so from
+	// here on they are the current state of the renamed table.
+	g.renameCurrentPrivileges(oldTableName, desired.name)
+
+	table.name = desired.name
+	if g.mode == GeneratorModeMysql && !g.config.IsTiDB {
+		// MySQL renames the constraints called <table>_ibfk_<suffix> along with their table
+		for i := range table.foreignKeys {
+			name := &table.foreignKeys[i].constraintName
+			if suffix, ok := strings.CutPrefix(name.Name, oldTableName.Name.Name+"_ibfk_"); ok {
+				name.Name = desired.name.Name.Name + "_ibfk_" + suffix
+			}
+		}
+	}
+	return []statement{g.generateRenameTableDDL(oldTableName, desired.name)}
+}
+
+// resolveInlineReferences gives the foreign keys declared as `column REFERENCES table` the meaning that they
+// have on the MySQL-compatible server. PostgreSQL and SQL Server refer to the primary key, see
+// resolveReferenceColumns.
+func resolveInlineReferences(ddls []DDL, mode GeneratorMode, config database.GeneratorConfig) {
+	if mode != GeneratorModeMysql {
+		return
+	}
+	for _, ddl := range ddls {
+		stmt, ok := ddl.(*CreateTable)
+		if !ok {
+			continue
+		}
+		isBare := func(foreignKey ForeignKey) bool { return foreignKey.inline && len(foreignKey.referenceColumns) == 0 }
+		switch config.MysqlInlineReferences {
+		case database.MysqlInlineReferencesIgnored:
+			stmt.table.foreignKeys = slices.DeleteFunc(stmt.table.foreignKeys, isBare)
+		case database.MysqlInlineReferencesSameColumn:
+			for i, foreignKey := range stmt.table.foreignKeys {
+				if isBare(foreignKey) {
+					stmt.table.foreignKeys[i].referenceColumns = foreignKey.indexColumns
+				}
+			}
+		case database.MysqlInlineReferencesPrimaryKey:
+		}
+	}
+}
+
 // resolveReferenceColumns completes the foreign keys declared without the referenced columns with the
 // primary key of the referenced table. The table is looked up in fallback when ddls don't have it, and the
 // foreign key is left as it is when neither does.
@@ -6010,8 +6012,8 @@ func (g *Generator) renameInCurrentForeignKeys() {
 // This function checks if the index supports any unnamed FK by:
 // 1. Matching index name to the FK's first column (MySQL behavior)
 // 2. Matching index columns to the FK's columns (TiDB and general case)
-func (g *Generator) indexSupportsUnnamedForeignKey(index Index, foreignKeys []ForeignKey) bool {
-	for _, fk := range foreignKeys {
+func (g *Generator) indexSupportsUnnamedForeignKey(index Index, desiredTable Table) bool {
+	for _, fk := range desiredTable.foreignKeys {
 		// Only check unnamed FKs
 		if !fk.constraintName.IsEmpty() {
 			continue
@@ -6022,7 +6024,7 @@ func (g *Generator) indexSupportsUnnamedForeignKey(index Index, foreignKeys []Fo
 				return true
 			}
 			// Check if index columns match the FK columns (TiDB behavior: fk_N naming)
-			if g.indexColumnsMatchForeignKey(index, fk) {
+			if g.indexColumnsMatchForeignKey(index, desiredTable, fk) {
 				return true
 			}
 		}
@@ -6030,13 +6032,17 @@ func (g *Generator) indexSupportsUnnamedForeignKey(index Index, foreignKeys []Fo
 	return false
 }
 
-// indexColumnsMatchForeignKey checks if the index columns match the foreign key columns.
-func (g *Generator) indexColumnsMatchForeignKey(index Index, fk ForeignKey) bool {
+// indexColumnsMatchForeignKey checks if the index columns, once renamed as desired, match the foreign key columns.
+func (g *Generator) indexColumnsMatchForeignKey(index Index, desiredTable Table, fk ForeignKey) bool {
 	if len(index.columns) != len(fk.indexColumns) {
 		return false
 	}
 	for i, col := range index.columns {
-		if !g.identsEqual(NewIdentWithQuoteDetected(col.ColumnName()), fk.indexColumns[i]) {
+		if g.identsEqual(NewIdentWithQuoteDetected(col.ColumnName()), fk.indexColumns[i]) {
+			continue
+		}
+		desiredColumn := g.findColumnByName(desiredTable.columns, fk.indexColumns[i])
+		if desiredColumn == nil || !g.identsEqual(NewIdentWithQuoteDetected(col.ColumnName()), desiredColumn.renamedFrom) {
 			return false
 		}
 	}

@@ -528,9 +528,9 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 		if parsedCol.Type.References.Name.IsEmpty() || isTypeSchema(parsedCol.Type) {
 			continue
 		}
-		// The columns left out are those of the primary key, see resolveReferenceColumns. MySQL ignores
-		// such a reference, and SQLite cannot alter foreign keys.
-		if len(parsedCol.Type.ReferenceNames) == 0 && mode != GeneratorModePostgres && mode != GeneratorModeMssql {
+		// SQLite cannot alter foreign keys. For what the others refer to without the columns, see
+		// resolveInlineReferences and resolveReferenceColumns.
+		if len(parsedCol.Type.ReferenceNames) == 0 && mode == GeneratorModeSQLite3 {
 			continue
 		}
 
@@ -566,6 +566,7 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 
 		foreignKey := ForeignKey{
 			constraintName:     constraintName,
+			inline:             true,
 			indexColumns:       indexColumns,
 			referenceTableName: normalizeQualifiedName(mode, parsedCol.Type.References, defaultSchema),
 			referenceColumns:   referenceColumns,

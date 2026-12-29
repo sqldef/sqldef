@@ -730,3 +730,116 @@ AddForeignKeyWhoseGeneratedNameIsTaken:
     ALTER TABLE users DROP FOREIGN KEY `users_ref_id_2_fk`;
     ALTER TABLE `users` DROP INDEX `users_ref_id_2_fk`;
     ALTER TABLE users DROP COLUMN `ref_id`;
+
+RetargetInlineReferenceWithoutColumns:
+  legacy_ignore_quotes: false
+  flavor: mysql
+  min_version: "9.0"
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE members (
+      code int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      ref_id int REFERENCES accounts ON DELETE CASCADE
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE members (
+      code int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      ref_id int REFERENCES members ON DELETE CASCADE
+    );
+  up: |
+    ALTER TABLE users ADD CONSTRAINT users_ref_id_fk FOREIGN KEY (ref_id) REFERENCES members (code) ON DELETE CASCADE;
+    ALTER TABLE users DROP FOREIGN KEY `users_ibfk_1`;
+  down: |
+    ALTER TABLE users DROP FOREIGN KEY `users_ref_id_fk`;
+    ALTER TABLE users ADD CONSTRAINT users_ref_id_fk FOREIGN KEY (ref_id) REFERENCES accounts (id) ON DELETE CASCADE;
+
+InlineReferenceWithoutColumnsToSameNamedColumn:
+  legacy_ignore_quotes: false
+  flavor: mariadb
+  current: |
+    CREATE TABLE accounts (
+      code int NOT NULL PRIMARY KEY,
+      id int NOT NULL UNIQUE
+    );
+    CREATE TABLE users (
+      id int
+    );
+  desired: |
+    CREATE TABLE accounts (
+      code int NOT NULL PRIMARY KEY,
+      id int NOT NULL UNIQUE
+    );
+    CREATE TABLE users (
+      id int REFERENCES accounts ON DELETE CASCADE
+    );
+  up: |
+    ALTER TABLE users ADD CONSTRAINT users_id_fk FOREIGN KEY (id) REFERENCES accounts (id) ON DELETE CASCADE;
+  down: |
+    ALTER TABLE users DROP FOREIGN KEY `users_id_fk`;
+    ALTER TABLE `users` DROP INDEX `users_id_fk`;
+
+ChangePrimaryKeyReferencedByObsoleteForeignKey:
+  legacy_ignore_quotes: false
+  flavor: "!tidb"
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY,
+      code int NOT NULL
+    );
+    CREATE TABLE users (
+      account_id int,
+      CONSTRAINT users_account FOREIGN KEY (account_id) REFERENCES accounts (id)
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL,
+      code int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int
+    );
+  up: |
+    ALTER TABLE `users` DROP FOREIGN KEY `users_account`;
+    ALTER TABLE `users` DROP INDEX `users_account`;
+    ALTER TABLE accounts DROP PRIMARY KEY;
+    ALTER TABLE accounts ADD PRIMARY KEY (code);
+  down: |
+    ALTER TABLE accounts DROP PRIMARY KEY;
+    ALTER TABLE accounts ADD PRIMARY KEY (id);
+    ALTER TABLE users ADD CONSTRAINT users_account FOREIGN KEY (account_id) REFERENCES accounts (id);
+
+RenameColumnOfUnnamedForeignKey:
+  legacy_ignore_quotes: false
+  flavor: "!tidb"
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int,
+      FOREIGN KEY (account_id) REFERENCES accounts (id)
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      owner_id int, -- @renamed from=account_id
+      FOREIGN KEY (owner_id) REFERENCES accounts (id)
+    );
+  up: |
+    ALTER TABLE users CHANGE COLUMN `account_id` owner_id int;
+  down: |
+    ALTER TABLE users ADD COLUMN account_id int FIRST;
+    ALTER TABLE users ADD CONSTRAINT users_account_id_fk FOREIGN KEY (account_id) REFERENCES accounts (id);
+    ALTER TABLE users DROP FOREIGN KEY `users_ibfk_1`;
+    ALTER TABLE users DROP COLUMN `owner_id`;

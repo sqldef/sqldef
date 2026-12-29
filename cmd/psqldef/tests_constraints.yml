@@ -3934,3 +3934,68 @@ AddReferencesBetweenTablesKeepsCreationOrder:
     DROP TABLE public.topics;
     ALTER TABLE public.accounts DROP CONSTRAINT accounts_owner_id_fkey;
     ALTER TABLE public.users DROP CONSTRAINT users_account_id_fkey;
+
+ChangePrimaryKeyOfTablesReferencingEachOtherWithoutNames:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int PRIMARY KEY,
+      owner_uid int
+    );
+    CREATE TABLE users (
+      id int NOT NULL PRIMARY KEY,
+      code int NOT NULL,
+      uid int UNIQUE,
+      account_id int REFERENCES accounts
+    );
+    ALTER TABLE accounts ADD FOREIGN KEY (owner_uid) REFERENCES users (uid);
+  desired: |
+    CREATE TABLE accounts (
+      id int PRIMARY KEY,
+      owner_uid int REFERENCES users (uid)
+    );
+    CREATE TABLE users (
+      id int NOT NULL,
+      code int NOT NULL PRIMARY KEY,
+      uid int UNIQUE,
+      account_id int REFERENCES accounts
+    );
+  up: |
+    ALTER TABLE public.accounts DROP CONSTRAINT accounts_owner_uid_fkey;
+    ALTER TABLE public.users DROP CONSTRAINT users_pkey;
+    ALTER TABLE public.users ADD PRIMARY KEY (code);
+    ALTER TABLE public.accounts ADD CONSTRAINT accounts_owner_uid_fkey FOREIGN KEY (owner_uid) REFERENCES public.users (uid);
+  down: |
+    ALTER TABLE public.accounts DROP CONSTRAINT accounts_owner_uid_fkey;
+    ALTER TABLE public.users DROP CONSTRAINT users_pkey;
+    ALTER TABLE public.users ADD PRIMARY KEY (id);
+    ALTER TABLE public.accounts ADD CONSTRAINT accounts_owner_uid_fkey FOREIGN KEY (owner_uid) REFERENCES public.users (uid);
+
+RenameTableAndCreateAnotherUnderTheOldName:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int REFERENCES accounts
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int PRIMARY KEY
+    );
+    CREATE TABLE members ( -- @renamed from=accounts
+      id int PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int REFERENCES accounts
+    );
+  up: |
+    ALTER TABLE public.accounts RENAME TO members;
+    CREATE TABLE accounts (
+      id int PRIMARY KEY
+    );
+    ALTER TABLE public.users ADD FOREIGN KEY (account_id) REFERENCES public.accounts (id);
+    ALTER TABLE public.users DROP CONSTRAINT users_account_id_fkey;
+  down: |
+    DROP TABLE public.members;

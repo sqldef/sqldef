@@ -391,6 +391,7 @@ type ConstraintOptions struct {
 
 type ForeignKey struct {
 	constraintName     Ident
+	inline             bool // declared with its column
 	indexName          Ident
 	indexColumns       []Ident
 	referenceTableName QualifiedName
