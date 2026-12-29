@@ -539,18 +539,19 @@ DROP TYPE public.status_sqldef_old;
 
 - Every table with a column of the type is rewritten under an `ACCESS EXCLUSIVE` lock.
 - The migration fails and is rolled back when a row still has a removed value. Update such rows first.
-- Defaults, CHECK constraints, and partial or expression indexes that depend on the type are dropped and created again from the schema file. A CHECK constraint that is `NOT VALID` is validated then.
+- Defaults, CHECK constraints, and partial or expression indexes that depend on the type are dropped and created again from the schema file, without what the file cannot state, such as the tablespace of an index. A CHECK constraint that is `NOT VALID` is validated then.
 - The owner and the privileges of the type are not restored.
+- psqldef used to add every new value at the end of the type. If the database has values in another order than the schema file for that reason, upgrading psqldef creates the type again.
 
 The statements that create the type again are only shown as `-- Skipped:` in these cases, with the reason in a warning. Values that the schema file adds are still added:
 
 - `--enable-drop` is not given, or `disable_ddl_transaction` is set.
 - A view, a function, a trigger, a policy, a domain, a generated column, a foreign key or an EXCLUDE constraint depends on the type or on a column of the type. psqldef cannot restore everything about such an object, such as the options of a view. Drop it first, or change the type by hand.
 - A column of the type is a partition key, or has a default in a partitioned table. The same goes for every column of the type in a table with partitions when the schema file does not have its `PARTITION BY`, which `--export` leaves out.
-- With `legacy_ignore_quotes: true`, the names of two types differ only in case.
+- The type has the name of a built-in type such as `time`, or with `legacy_ignore_quotes: true` differs from another type only in the case of its name.
 - The same run drops a column of the type or gives it another type. Run psqldef again after that.
 - `create_index_concurrently` is set and a unique index has an expression or a condition that depends on the type.
-- The expression of a dependent CHECK constraint, default or index would lose quotes or casts, such as `ARRAY['active'::status]`. Write `status IN ('active')` instead of `status = ANY (ARRAY['active'::status])`.
+- The expression of a dependent CHECK constraint, default or index is one that psqldef may not write back unchanged. It can only compare columns and literals with `=`, `<>`, `<`, `>`, `<=`, `>=` or `IN`, cast them to the type or to `text`, and combine them with `AND`, `OR`, `NOT` and `IS`. For example, write `status IN ('active')` instead of `status = ANY (ARRAY['active'::status])`.
 - An object that the configuration excludes, such as a table in `skip_tables`, depends on the type.
 
 The migration fails and is rolled back, rather than skipped, when psqldef does not see that an object depends on the type:
@@ -558,7 +559,7 @@ The migration fails and is rolled back, rather than skipped, when psqldef does n
 - A composite type, a table outside `target_schema`, a child table made with `INHERITS`, or a function whose body is not a string.
 - A view with `--skip-view`, or a partitioned table with `--skip-partition`.
 - A generated column or a partition key that the schema file does not declare.
-- An expression with a chain of casts such as `'active'::status::text`, or one in a schema file that only the fallback parser reads.
+- An expression with a chain of casts such as `'active'::status::text`.
 
 ### Enum Type Renaming
 

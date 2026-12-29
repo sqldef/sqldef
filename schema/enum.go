@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/sqldef/sqldef/v3/parser"
+	"github.com/sqldef/sqldef/v3/schema/pgcatalog"
 	"github.com/sqldef/sqldef/v3/util"
 )
 
@@ -133,6 +134,9 @@ func (r *enumRecreation) obstacle() string {
 	if len(sameName) > 1 {
 		return "Another type has the same name in another case, which legacy_ignore_quotes does not tell apart."
 	}
+	if _, builtin := pgcatalog.BuiltinTypeName(r.current.name.Name.Name); builtin {
+		return "The type has the name of a built-in one, which the parser does not tell apart."
+	}
 	if len(r.leaving) > 0 {
 		return r.leaving[0] + " still has the type before this run. Run again after it."
 	}
@@ -253,8 +257,8 @@ func (r *enumRecreation) desiredObstacle(table *Table) string {
 			return false
 		})
 	}
-	unwritable := func(expr parser.Expr) bool { return concerns(expr) && r.losesText(expr) }
-	const lost = " that depends on the type would lose quotes or casts when it is created again."
+	unwritable := func(expr parser.Expr) bool { return concerns(expr) && !r.writable(table, expr) }
+	const lost = " depends on the type with an expression that sqldef may not write back unchanged."
 
 	for _, column := range getSortedColumns(table.columns) {
 		if column.generated != nil && (hasType(column) || concerns(column.generated.exprAST)) {
@@ -270,11 +274,12 @@ func (r *enumRecreation) desiredObstacle(table *Table) string {
 			return "The partitions of " + table.name.RawString() + " may have defaults of their own, which sqldef does not export."
 		}
 		if hasType(column) {
-			if _, isLiteral := plainDefault(column).expression.(*parser.SQLVal); isLiteral {
+			switch plainDefault(column).expression.(type) {
+			case *parser.SQLVal, *parser.NullVal:
 				continue
 			}
 		}
-		if unwritable(column.defaultDef.expression) {
+		if hasType(column) && !r.writable(table, column.defaultDef.expression) || unwritable(column.defaultDef.expression) {
 			return "A default of " + table.name.RawString() + lost
 		}
 	}
@@ -296,47 +301,80 @@ func (r *enumRecreation) desiredObstacle(table *Table) string {
 	return ""
 }
 
-// losesText reports whether the DDL written for an expression would lack the quotes or the casts
-// that PostgreSQL needs to read it
-func (r *enumRecreation) losesText(expr parser.Expr) bool {
-	// The literals that take their type from what they are compared with
-	implied := map[*parser.SQLVal]bool{}
-	imply := func(typed, other parser.Expr) {
-		switch unwrapParenExpr(typed).(type) {
-		case *parser.ColName, *parser.CastExpr:
-		default:
-			return
+// writable reports whether an expression of a table is one that DDL is known to state unchanged.
+// Writing others can fail, or even change what they mean, as it leaves out casts of literals, the
+// time zone of a type, ESCAPE, and in legacy mode quotes.
+func (r *enumRecreation) writable(table *Table, expr parser.Expr) bool {
+	all := func(exprs ...parser.Expr) bool {
+		return !slices.ContainsFunc(exprs, func(expr parser.Expr) bool { return !r.writable(table, expr) })
+	}
+	switch expr := expr.(type) {
+	case nil, *parser.NullVal, *parser.BoolVal, parser.BoolVal:
+		return true
+	case *parser.ParenExpr:
+		return all(expr.Expr)
+	case *parser.NotExpr:
+		return all(expr.Expr)
+	case *parser.AndExpr:
+		return all(expr.Left, expr.Right)
+	case *parser.OrExpr:
+		return all(expr.Left, expr.Right)
+	case *parser.IsExpr:
+		return all(expr.Expr)
+	case *parser.ColName:
+		return r.findColumnByName(table.columns, expr.Name) != nil &&
+			!(r.legacyIgnoreQuotes && parser.PostgresTypeNameNeedsQuotes(expr.Name.Name))
+	case *parser.CastExpr:
+		if expr.Type.Type == "text" {
+			return all(expr.Expr)
 		}
-		literals := []parser.Expr{other}
-		if tuple, ok := other.(parser.ValTuple); ok {
-			literals = tuple
+		return r.castsToDesired(expr.Type) && !r.desired.name.Name.Quoted && !r.desired.name.Schema.Quoted && all(expr.Expr)
+	case *parser.SQLVal:
+		return expr.DroppedCast == nil
+	case *parser.ComparisonExpr:
+		if expr.All || expr.Any || expr.Escape != nil {
+			return false
 		}
-		for _, literal := range literals {
-			if literal, ok := unwrapParenExpr(literal).(*parser.SQLVal); ok {
-				implied[literal] = true
-			}
+		switch expr.Operator {
+		case parser.EqualStr, parser.NotEqualStr, parser.LessThanStr, parser.GreaterThanStr, parser.LessEqualStr, parser.GreaterEqualStr:
+			return all(r.withoutImpliedCast(table, expr.Left, expr.Right), r.withoutImpliedCast(table, expr.Right, expr.Left))
+		case parser.InStr, parser.NotInStr:
+			tuple, ok := expr.Right.(parser.ValTuple)
+			return ok && all(expr.Left) && !slices.ContainsFunc(tuple, func(element parser.Expr) bool {
+				return !all(r.withoutImpliedCast(table, element, expr.Left))
+			})
 		}
 	}
-	anyNode(expr, func(node any) bool {
-		if comparison, ok := node.(*parser.ComparisonExpr); ok {
-			imply(comparison.Left, comparison.Right)
-			imply(comparison.Right, comparison.Left)
+	return false
+}
+
+// withoutImpliedCast returns a literal without its cast to the type of what it is compared with
+func (r *enumRecreation) withoutImpliedCast(table *Table, expr, other parser.Expr) parser.Expr {
+	literal, ok := unwrapParenExpr(expr).(*parser.SQLVal)
+	if !ok || literal.DroppedCast == nil {
+		return expr
+	}
+	isText := literal.DroppedCast.Type == "text"
+	implied := false
+	switch other := unwrapParenExpr(other).(type) {
+	case *parser.ColName:
+		if column := r.findColumnByName(table.columns, other.Name); column != nil && !column.array {
+			implied = isText && column.typeName == "text" || r.castsToDesired(literal.DroppedCast) && r.columnHasType(column, r.desired)
 		}
-		return false
-	})
-	return anyNode(expr, func(node any) bool {
-		switch node := node.(type) {
-		case *parser.ColName:
-			return r.legacyIgnoreQuotes && parser.PostgresTypeNameNeedsQuotes(node.Name.Name)
-		case *parser.FuncExpr:
-			return r.legacyIgnoreQuotes && node.Name.Name != strings.ToLower(node.Name.Name)
-		case *parser.CastExpr:
-			return r.desired.name.Name.Quoted && r.namesOneOf([]QualifiedName{r.desired.name}, node.Type.Type)
-		case *parser.SQLVal:
-			return node.DroppedCast != nil && !implied[node]
-		}
-		return false
-	})
+	case *parser.CastExpr:
+		implied = isText && other.Type.Type == "text" || r.castsToDesired(literal.DroppedCast) && r.castsToDesired(other.Type)
+	}
+	if !implied {
+		return expr
+	}
+	plain := *literal
+	plain.DroppedCast = nil
+	return &plain
+}
+
+// castsToDesired reports whether a cast of the desired schema is one to the type, not to an array
+func (r *enumRecreation) castsToDesired(t *parser.ConvertType) bool {
+	return !strings.HasSuffix(t.Type, "[]") && r.namesOneOf([]QualifiedName{r.desired.name}, t.Type)
 }
 
 // plainDefault returns the default of a column without the cast of a literal, which the column
