@@ -1131,6 +1131,16 @@ func (dropPartitionAction) destructive() bool { return true }
 // MySQL takes a partition operation only on its own, without ALGORITHM or LOCK.
 func (dropPartitionAction) standalone() bool { return true }
 
+// detachPartitionAction is PostgreSQL's DETACH PARTITION.
+type detachPartitionAction struct {
+	removal
+	partition QualifiedName
+}
+
+func (a detachPartitionAction) render(d dialect) string {
+	return "DETACH PARTITION " + d.escapeQualifiedName(a.partition)
+}
+
 type renameTableAction struct {
 	additive
 	to Ident

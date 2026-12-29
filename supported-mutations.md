@@ -123,7 +123,7 @@ Each cell shows the **status** and the **strategy sqldef uses**:
 4. <a id="obj-4"></a>PostgreSQL supports [`CREATE OR REPLACE PROCEDURE`](https://www.postgresql.org/docs/current/sql-createprocedure.html) (or `DROP` + `CREATE` for signature changes); `psqldef` does not manage stored procedures.
 5. <a id="obj-5"></a>`psqldef` manages sequences declared with `CREATE SEQUENCE`, but never drops one (see [psqldef](./cmd-psqldef.md#managing-sequences)). MariaDB, TiDB and SQL Server also support sequences, which `mysqldef` and `mssqldef` do not manage.
 6. <a id="obj-6"></a>`psqldef` emits `CREATE SCHEMA` but not `DROP SCHEMA`. `mssqldef` emits `CREATE SCHEMA` but does not export schemas, making applies non-idempotent.
-7. <a id="obj-7"></a>`psqldef` creates and drops `PARTITION OF` child tables, but does not alter partition bounds and `--export` omits `PARTITION BY`. ([#1465](https://github.com/sqldef/sqldef/discussions/1465))
+7. <a id="obj-7"></a>`psqldef` creates and drops `PARTITION OF` child tables (a partition of a table that a foreign key references is detached first), but does not alter partition bounds and `--export` omits `PARTITION BY`. ([#1465](https://github.com/sqldef/sqldef/discussions/1465))
 8. <a id="obj-8"></a>`mysqldef` supports `ADD PARTITION` and `DROP PARTITION` for `RANGE` / `LIST` on already-partitioned tables; adding/removing partitioning or `REORGANIZE PARTITION` is not supported.
 9. <a id="obj-9"></a>SQL Server partition functions and partition schemes are not supported.
 10. <a id="obj-10"></a>`psqldef` manages table storage parameters (`WITH (...)`) with `ALTER TABLE ... SET` / `RESET`; `UNLOGGED` ([#1464](https://github.com/sqldef/sqldef/discussions/1464)) is not managed.

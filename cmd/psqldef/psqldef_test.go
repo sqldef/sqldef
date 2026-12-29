@@ -649,6 +649,71 @@ func TestPsqldefDropTable(t *testing.T) {
 	assert.Equal(t, wrapWithTransaction(dropTable+"\n"), out)
 }
 
+func TestPsqldefDropPartitionsWithPgquery(t *testing.T) {
+	t.Setenv("PSQLDEF_PARSER", "pgquery")
+	resetTestDatabase()
+
+	logs := tu.StripHeredoc(`
+		CREATE TABLE logs (id bigint NOT NULL PRIMARY KEY) PARTITION BY RANGE (id);
+		`,
+	)
+	users := tu.StripHeredoc(`
+		CREATE TABLE users (log_id bigint);
+		`,
+	)
+	foreignKey := tu.StripHeredoc(`
+		ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES logs (id);
+		`,
+	)
+	mustPgExec(testDatabaseName, logs+users+foreignKey+tu.StripHeredoc(`
+		CREATE TABLE logs_1 PARTITION OF logs FOR VALUES FROM (0) TO (100);
+		CREATE TABLE logs_2 PARTITION OF logs FOR VALUES FROM (100) TO (200);
+		`,
+	))
+
+	args := psqldefArgs(testDatabaseName, "--enable-drop", "--config-inline", "legacy_ignore_quotes: false", "--file", "schema.sql")
+
+	tu.WriteFile("schema.sql", logs+users+foreignKey+"CREATE TABLE logs_2 PARTITION OF logs FOR VALUES FROM (100) TO (200);\n")
+	out := tu.MustExecute(t, "./psqldef", args...)
+	assert.Equal(t, wrapWithTransaction(tu.StripHeredoc(`
+		ALTER TABLE public.logs DETACH PARTITION public.logs_1;
+		DROP TABLE public.logs_1;
+		`,
+	)), out)
+
+	tu.WriteFile("schema.sql", users)
+	out = tu.MustExecute(t, "./psqldef", args...)
+	assert.Equal(t, wrapWithTransaction(tu.StripHeredoc(`
+		ALTER TABLE public.users DROP CONSTRAINT users_log;
+		DROP TABLE public.logs;
+		`,
+	)), out)
+
+	out = tu.MustExecute(t, "./psqldef", args...)
+	assert.Equal(t, nothingModified, out)
+}
+
+func TestPsqldefKeepsPartitionWhenOnlyDesiredSchemaFallsBackToPgquery(t *testing.T) {
+	t.Setenv("PSQLDEF_PARSER", "")
+	resetTestDatabase()
+
+	tables := tu.StripHeredoc(`
+		CREATE TABLE logs (id bigint NOT NULL PRIMARY KEY) PARTITION BY RANGE (id);
+		CREATE TABLE IF NOT EXISTS logs_1 PARTITION OF logs FOR VALUES FROM (0) TO (100);
+		CREATE TABLE users (log_id bigint);
+		ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES logs (id);
+		`,
+	)
+	mustPgExec(testDatabaseName, tables)
+
+	// The generic parser does not support operator classes in PARTITION BY
+	tu.WriteFile("schema.sql", tables+"CREATE TABLE names (name text) PARTITION BY RANGE (name text_pattern_ops);\n")
+	out := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "--file", "schema.sql")...)
+	assert.Contains(t, out, "pgquery fallback")
+	assert.NotContains(t, out, "DROP TABLE")
+	assert.NotContains(t, out, "DETACH PARTITION")
+}
+
 func TestPsqldefConfigInlineEnableDrop(t *testing.T) {
 	resetTestDatabase()
 	ddl := tu.StripHeredoc(`
@@ -1951,6 +2016,65 @@ func TestPsqldefSkipTablesIgnoresUndeclaredTableStatements(t *testing.T) {
 
 // The trigger of a table the filters keep is still dropped when the desired schema stops declaring
 // it, so leaving the excluded ones alone does not stop managing the rest.
+func TestPsqldefSkipTablesOfPartitionedTableKeepsClonesOnPartition(t *testing.T) {
+	resetTestDatabase()
+
+	partition := "CREATE TABLE logs_1 PARTITION OF logs FOR VALUES FROM (0) TO (100);\n"
+	users := "CREATE TABLE users (log_id bigint);\n"
+	function := "CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;\n"
+	mustPgExec(testDatabaseName, tu.StripHeredoc(`
+		CREATE TABLE logs (id bigint NOT NULL PRIMARY KEY) PARTITION BY RANGE (id);
+		`,
+	)+partition+users+function+tu.StripHeredoc(`
+		ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES logs (id);
+		CREATE TRIGGER logs_touch BEFORE INSERT ON logs FOR EACH ROW EXECUTE FUNCTION touch();
+		`,
+	))
+
+	tu.WriteFile("config.yml", "legacy_ignore_quotes: false\nskip_tables: |\n  public\\.logs\n")
+	args := psqldefArgs(testDatabaseName, "--enable-drop", "--config", "config.yml", "--file", "schema.sql")
+
+	tu.WriteFile("schema.sql", partition+users+function)
+	out := tu.MustExecute(t, "./psqldef", args...)
+	assert.Equal(t, nothingModified, out)
+
+	tu.WriteFile("schema.sql", users+function)
+	out = tu.MustExecute(t, "./psqldef", args...)
+	assert.Equal(t, wrapWithTransaction(tu.StripHeredoc(`
+		ALTER TABLE public.logs DETACH PARTITION public.logs_1;
+		DROP TABLE public.logs_1;
+		`,
+	)), out)
+}
+
+func TestPsqldefKeepsForeignKeyToPartitionedTableOutsideTargetSchema(t *testing.T) {
+	resetTestDatabase()
+
+	users := "CREATE TABLE users (log_id bigint);\n"
+	mustPgExec(testDatabaseName, users+tu.StripHeredoc(`
+		CREATE SCHEMA other;
+		CREATE TABLE other.logs (id bigint NOT NULL PRIMARY KEY) PARTITION BY RANGE (id);
+		CREATE TABLE logs_1 PARTITION OF other.logs FOR VALUES FROM (0) TO (100);
+		ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES other.logs (id);
+		`,
+	))
+
+	tu.WriteFile("config.yml", "legacy_ignore_quotes: false\ntarget_schema: public\n")
+	tu.WriteFile("schema.sql", users)
+	args := psqldefArgs(testDatabaseName, "--config", "config.yml", "--file", "schema.sql")
+
+	out := tu.MustExecute(t, "./psqldef", args...)
+	assert.Contains(t, out, "-- Skipped: DROP TABLE public.logs_1;")
+	assert.NotContains(t, out, "users_log")
+
+	out = tu.MustExecute(t, "./psqldef", append(args, "--enable-drop")...)
+	assert.Equal(t, wrapWithTransaction(tu.StripHeredoc(`
+		ALTER TABLE other.logs DETACH PARTITION public.logs_1;
+		DROP TABLE public.logs_1;
+		`,
+	)), out)
+}
+
 func TestPsqldefSkipTablesStillDropsTriggersOfKeptTables(t *testing.T) {
 	resetTestDatabase()
 

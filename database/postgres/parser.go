@@ -292,9 +292,23 @@ func (p PostgresParser) parseCreateStmt(stmt *pgquery.CreateStmt) (parser.Statem
 		return nil, err
 	}
 
+	var partitionOf *parser.PartitionOfSpec
+	if stmt.Partbound != nil {
+		parentTable, err := p.parseTableName(stmt.InhRelations[0].GetRangeVar())
+		if err != nil {
+			return nil, err
+		}
+		partitionOf = &parser.PartitionOfSpec{
+			ParentTable: parentTable,
+			// The values are left out, because the bounds of an existing partition are not diffed.
+			BoundSpec: &parser.PartitionBoundSpec{IsDefault: stmt.Partbound.IsDefault},
+		}
+	}
+
 	return &parser.DDL{
-		Action:  parser.CreateTable,
-		NewName: tableName,
+		Action:      parser.CreateTable,
+		NewName:     tableName,
+		PartitionOf: partitionOf,
 		TableSpec: &parser.TableSpec{
 			Columns:       columns,
 			Indexes:       indexes,

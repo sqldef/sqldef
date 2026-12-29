@@ -168,3 +168,417 @@ SetColumnStatisticsTargetOnPartition:
       FOR VALUES FROM (0) TO (100);
     ALTER TABLE logs_1 ALTER COLUMN message SET STATISTICS 1000;
   error: "ALTER TABLE ... ALTER COLUMN ... SET STATISTICS is not supported for a partition: ALTER TABLE logs_1 ALTER COLUMN message SET STATISTICS 1000"
+
+DropPartitionedTableWithPartitions:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE logs (
+      id bigint NOT NULL
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    CREATE TABLE logs_default PARTITION OF logs DEFAULT;
+  desired: ""
+  up: |
+    DROP TABLE public.logs;
+  down: |
+    CREATE TABLE logs (
+      id bigint NOT NULL
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    CREATE TABLE logs_default PARTITION OF logs DEFAULT;
+
+DropPartitionedTableReferencedByRemainingTable:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE logs (
+      id bigint NOT NULL PRIMARY KEY
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    CREATE TABLE users (
+      log_id bigint,
+      partition_log_id bigint
+    );
+    ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES logs (id);
+    ALTER TABLE users ADD CONSTRAINT users_partition_log FOREIGN KEY (partition_log_id) REFERENCES logs_1 (id);
+  desired: |
+    CREATE TABLE users (
+      log_id bigint,
+      partition_log_id bigint
+    );
+  up: |
+    ALTER TABLE public.users DROP CONSTRAINT users_log;
+    ALTER TABLE public.users DROP CONSTRAINT users_partition_log;
+    DROP TABLE public.logs;
+  down: |
+    CREATE TABLE logs (
+      id bigint NOT NULL PRIMARY KEY
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES logs (id);
+    ALTER TABLE users ADD CONSTRAINT users_partition_log FOREIGN KEY (partition_log_id) REFERENCES logs_1 (id);
+
+DropPartitionedTableAfterTableReferencingItsPartition:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE logs (
+      id bigint NOT NULL PRIMARY KEY
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    CREATE TABLE users (
+      log_id bigint
+    );
+    ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES logs_1 (id);
+  desired: ""
+  up: |
+    DROP TABLE public.users;
+    DROP TABLE public.logs;
+  down: |
+    CREATE TABLE logs (
+      id bigint NOT NULL PRIMARY KEY
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE users (
+      log_id bigint
+    );
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES logs_1 (id);
+
+DropPartitionOfTableReferencedByForeignKey:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE logs (
+      id bigint NOT NULL PRIMARY KEY
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    CREATE TABLE users (
+      log_id bigint
+    );
+    ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES logs (id);
+  desired: |
+    CREATE TABLE logs (
+      id bigint NOT NULL PRIMARY KEY
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE users (
+      log_id bigint
+    );
+    ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES logs (id);
+  up: |
+    ALTER TABLE public.logs DETACH PARTITION public.logs_1;
+    DROP TABLE public.logs_1;
+  down: |
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+
+DropPartitionOfRenamedTableReferencedByForeignKey:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE logs (
+      id bigint NOT NULL PRIMARY KEY
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    CREATE TABLE users (
+      log_id bigint
+    );
+    ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES logs (id);
+  desired: |
+    CREATE TABLE events ( -- @renamed from=LOGS
+      id bigint NOT NULL PRIMARY KEY
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE users (
+      log_id bigint
+    );
+    ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES events (id);
+  up: |
+    ALTER TABLE public.logs RENAME TO events;
+    ALTER TABLE public.users DROP CONSTRAINT users_log;
+    ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES events (id);
+    ALTER TABLE public.events DETACH PARTITION public.logs_1;
+    DROP TABLE public.logs_1;
+  down: |
+    CREATE TABLE logs (
+      id bigint NOT NULL PRIMARY KEY
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    ALTER TABLE public.users DROP CONSTRAINT users_log;
+    ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES logs (id);
+    DROP TABLE public.events;
+
+DropRowLevelTriggerOfPartitionedTable:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TABLE logs (
+      id bigint NOT NULL
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    CREATE TRIGGER logs_touch BEFORE INSERT ON logs FOR EACH ROW EXECUTE FUNCTION touch();
+  desired: |
+    CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+  up: |
+    DROP TRIGGER logs_touch ON public.logs;
+    DROP TABLE public.logs;
+  down: |
+    CREATE TABLE logs (
+      id bigint NOT NULL
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    CREATE TRIGGER logs_touch before insert ON public.logs FOR EACH ROW EXECUTE FUNCTION touch();
+
+KeepForeignKeyToUndeclaredPartitionWithoutEnableDrop:
+  legacy_ignore_quotes: false
+  enable_drop: false
+  current: |
+    CREATE TABLE logs (
+      id bigint NOT NULL PRIMARY KEY
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    CREATE TABLE users (
+      log_id bigint
+    );
+    ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES logs_1 (id);
+  desired: |
+    CREATE TABLE logs (
+      id bigint NOT NULL PRIMARY KEY
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE users (
+      log_id bigint
+    );
+  up: |
+    -- Skipped: DROP TABLE public.logs_1;
+  down: ""
+
+RetargetForeignKeyFromDroppedPartition:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE logs (
+      id bigint NOT NULL PRIMARY KEY
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    CREATE TABLE users (
+      log_id bigint
+    );
+    ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES logs_1 (id);
+  desired: |
+    CREATE TABLE events (
+      id bigint NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      log_id bigint
+    );
+    ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES events (id);
+  up: |
+    CREATE TABLE events (
+      id bigint NOT NULL PRIMARY KEY
+    );
+    ALTER TABLE public.users DROP CONSTRAINT users_log;
+    ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES events (id);
+    DROP TABLE public.logs;
+  down: |
+    CREATE TABLE logs (
+      id bigint NOT NULL PRIMARY KEY
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    ALTER TABLE public.users DROP CONSTRAINT users_log;
+    ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES logs_1 (id);
+    DROP TABLE public.events;
+
+DropForeignKeyToPartitionBesideOneToItsParent:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE logs (
+      id bigint NOT NULL PRIMARY KEY
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    CREATE TABLE users (
+      log_id bigint
+    );
+    ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES logs (id);
+    ALTER TABLE users ADD CONSTRAINT users_partition_log FOREIGN KEY (log_id) REFERENCES logs_1 (id);
+  desired: |
+    CREATE TABLE logs (
+      id bigint NOT NULL PRIMARY KEY
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    CREATE TABLE users (
+      log_id bigint
+    );
+    ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES logs (id);
+  up: |
+    ALTER TABLE public.users DROP CONSTRAINT users_partition_log;
+  down: |
+    ALTER TABLE users ADD CONSTRAINT users_partition_log FOREIGN KEY (log_id) REFERENCES logs_1 (id);
+
+DropPartitionReferencedDirectlyAndThroughItsParent:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE logs (
+      id bigint NOT NULL PRIMARY KEY
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    CREATE TABLE users (
+      log_id bigint
+    );
+    ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES logs (id);
+    ALTER TABLE users ADD CONSTRAINT users_partition_log FOREIGN KEY (log_id) REFERENCES logs_1 (id);
+  desired: |
+    CREATE TABLE logs (
+      id bigint NOT NULL PRIMARY KEY
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE users (
+      log_id bigint
+    );
+    ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES logs (id);
+  up: |
+    ALTER TABLE public.users DROP CONSTRAINT users_partition_log;
+    ALTER TABLE public.logs DETACH PARTITION public.logs_1;
+    DROP TABLE public.logs_1;
+  down: |
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    ALTER TABLE users ADD CONSTRAINT users_partition_log FOREIGN KEY (log_id) REFERENCES logs_1 (id);
+
+DropPartitionAlongWithForeignKeyToItsParent:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE logs (
+      id bigint NOT NULL PRIMARY KEY
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    CREATE TABLE users (
+      log_id bigint
+    );
+    ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES logs (id);
+  desired: |
+    CREATE TABLE logs (
+      id bigint NOT NULL PRIMARY KEY
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE users (
+      log_id bigint
+    );
+  up: |
+    ALTER TABLE public.users DROP CONSTRAINT users_log;
+    DROP TABLE public.logs_1;
+  down: |
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES logs (id);
+
+DropPartitionNamedLikeRemainingTableExceptForCase:
+  legacy_ignore_quotes: true
+  current: |
+    CREATE TABLE events (
+      id bigint NOT NULL
+    );
+    CREATE TABLE logs (
+      id bigint NOT NULL
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE "Events" PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+  desired: |
+    CREATE TABLE events (
+      id bigint NOT NULL
+    );
+    CREATE TABLE logs (
+      id bigint NOT NULL
+    ) PARTITION BY RANGE (id);
+  up: |
+    DROP TABLE "public"."Events";
+  down: |
+    CREATE TABLE "Events" PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+
+DropPartitionAlongWithRenamingForeignKeyToItsParent:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE logs (
+      id bigint NOT NULL PRIMARY KEY
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    CREATE TABLE users (
+      log_id bigint
+    );
+    ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES logs (id);
+  desired: |
+    CREATE TABLE logs (
+      id bigint NOT NULL PRIMARY KEY
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE users (
+      log_id bigint
+    );
+    ALTER TABLE users ADD CONSTRAINT users_log_new FOREIGN KEY (log_id) REFERENCES logs (id);
+  up: |
+    ALTER TABLE users ADD CONSTRAINT users_log_new FOREIGN KEY (log_id) REFERENCES logs (id);
+    ALTER TABLE public.users DROP CONSTRAINT users_log;
+    ALTER TABLE public.logs DETACH PARTITION public.logs_1;
+    DROP TABLE public.logs_1;
+  down: |
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    ALTER TABLE users ADD CONSTRAINT users_log FOREIGN KEY (log_id) REFERENCES logs (id);
+    ALTER TABLE public.users DROP CONSTRAINT users_log_new;
+
+DropPartitionAlongWithSelfReferencingForeignKey:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE logs (
+      id bigint NOT NULL PRIMARY KEY,
+      parent_id bigint,
+      CONSTRAINT logs_parent FOREIGN KEY (parent_id) REFERENCES logs (id)
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+  desired: |
+    CREATE TABLE logs (
+      id bigint NOT NULL PRIMARY KEY,
+      parent_id bigint
+    ) PARTITION BY RANGE (id);
+  up: |
+    ALTER TABLE public.logs DROP CONSTRAINT logs_parent;
+    DROP TABLE public.logs_1;
+  down: |
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    ALTER TABLE public.logs ADD CONSTRAINT logs_parent FOREIGN KEY (parent_id) REFERENCES public.logs (id);
+
+DropPartitionOfTableReferencedWithoutColumns:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE logs (
+      id bigint NOT NULL PRIMARY KEY
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);
+    CREATE TABLE users (
+      log_id bigint REFERENCES logs
+    );
+  desired: |
+    CREATE TABLE logs (
+      id bigint NOT NULL PRIMARY KEY
+    ) PARTITION BY RANGE (id);
+    CREATE TABLE users (
+      log_id bigint REFERENCES LOGS
+    );
+  up: |
+    ALTER TABLE public.logs DETACH PARTITION public.logs_1;
+    DROP TABLE public.logs_1;
+  down: |
+    CREATE TABLE logs_1 PARTITION OF logs
+      FOR VALUES FROM (0) TO (100);

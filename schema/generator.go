@@ -3,7 +3,6 @@ package schema
 import (
 	"context"
 	"fmt"
-	"log"
 	"log/slog"
 	"maps"
 	"math"
@@ -130,6 +129,12 @@ type Generator struct {
 
 	desiredPartitionOfs []*CreatePartitionOf
 	currentPartitionOfs []*CreatePartitionOf
+
+	// partitionParents maps the partitions in the current schema to their parents. The keys and the
+	// parents are names before any rename.
+	partitionParents map[string]QualifiedName
+	// renamedTables maps the old names of the tables renamed in this run to the new ones.
+	renamedTables map[string]QualifiedName
 
 	// Track FKs that have been handled during primary key changes
 	handledForeignKeys map[string]bool
@@ -267,6 +272,8 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 		lock:                config.Lock,
 		config:              config,
 		handledForeignKeys:  make(map[string]bool),
+		partitionParents:    make(map[string]QualifiedName),
+		renamedTables:       make(map[string]QualifiedName),
 		droppedTables:       make(map[string]bool),
 		droppedColumns:      make(map[string]bool),
 		droppedIndexes:      make(map[string]bool),
@@ -279,6 +286,24 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	if mode == GeneratorModePostgres {
 		generator.desiredSizedVarcharColumns = sizedVarcharColumns(desiredAggregated.Tables, mode)
 		generator.resolveExpressionTypes()
+		for _, partitionOf := range generator.currentPartitionOfs {
+			generator.partitionParents[partitionOf.tableName.RawString()] = partitionOf.parentTable
+		}
+		for _, table := range generator.currentTables {
+			if !table.partitionParent.IsEmpty() {
+				generator.partitionParents[table.name.RawString()] = table.partitionParent
+			}
+		}
+		for name := range util.CanonicalMapIter(generator.partitionParents) {
+			ancestor := generator.partitionParents[name]
+			for range generator.partitionParents {
+				if ancestor.RawString() == name {
+					return nil, fmt.Errorf("table %s is a partition of itself", name)
+				}
+				ancestor = generator.partitionParents[ancestor.RawString()]
+			}
+		}
+		generator.markPartitionClones()
 	}
 	// Build index-to-table mapping before any tables are dropped
 	generator.buildIndexToTableMap()
@@ -358,6 +383,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 						// here on they are the current state of the renamed table.
 						g.renameCurrentPrivileges(oldTableName, desired.table.name)
 
+						g.renamedTables[oldTable.name.RawString()] = desired.table.name
 						// Update the old table's name to the new name
 						oldTable.name = desired.table.name
 
@@ -568,7 +594,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	// Triggers must be dropped before their associated tables to avoid "relation does not exist" errors
 	for _, currentTrigger := range g.currentTriggers {
 		desiredTrigger := g.findTriggerByName(g.desiredTriggers, currentTrigger.name)
-		if desiredTrigger == nil {
+		if desiredTrigger == nil && !currentTrigger.isClone {
 			switch g.mode {
 			case GeneratorModePostgres, GeneratorModeSQLite3, GeneratorModeMssql:
 				ddls = append(ddls, dropTriggerStatement{d: g.dialect, name: currentTrigger.name, table: currentTrigger.tableName})
@@ -595,9 +621,23 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 
 	var tablesToDrop []*Table
 	for _, currentTable := range g.currentTables {
-		desiredTable := g.findTableByName(g.desiredTables, currentTable.name)
-		if desiredTable == nil {
+		desired := g.findTableByName(g.desiredTables, currentTable.name) != nil
+		if !currentTable.partitionParent.IsEmpty() {
+			// pgquery may have parsed only the current schema
+			desired = desired || g.findPartitionOfByName(g.desiredPartitionOfs, currentTable.name) != nil
+		}
+		if !desired {
 			tablesToDrop = append(tablesToDrop, currentTable)
+		}
+	}
+	for _, currentPartition := range g.currentPartitionOfs {
+		desired := g.findPartitionOfByName(g.desiredPartitionOfs, currentPartition.tableName) != nil ||
+			// pgquery may have parsed only the desired schema
+			slices.ContainsFunc(g.desiredTables, func(table *Table) bool {
+				return !table.partitionParent.IsEmpty() && g.qualifiedNamesEqual(table.name, currentPartition.tableName)
+			})
+		if !desired {
+			tablesToDrop = append(tablesToDrop, &Table{name: currentPartition.tableName})
 		}
 	}
 
@@ -608,18 +648,12 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 
 		// Remove dropped tables from currentTables and track them for later
 		// (to skip generating COMMENT cleanup DDLs for dropped tables)
+		g.currentTables = slices.DeleteFunc(g.currentTables, func(table *Table) bool {
+			return slices.Contains(tablesToDrop, table)
+		})
 		for _, table := range tablesToDrop {
-			g.currentTables = removeTableByName(g.currentTables, table.name.RawString())
 			g.droppedTables[table.name.RawString()] = true
 			g.droppedTableNames = append(g.droppedTableNames, table.name)
-		}
-	}
-
-	// Drop partition child tables that no longer exist in desired schema
-	for _, currentPartition := range g.currentPartitionOfs {
-		desiredPartition := g.findPartitionOfByName(g.desiredPartitionOfs, currentPartition.tableName)
-		if desiredPartition == nil {
-			ddls = append(ddls, dropObjectStatement{d: g.dialect, kind: "TABLE", name: currentPartition.tableName})
 		}
 	}
 
@@ -648,21 +682,16 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 				continue
 			}
 
-			// Check if FK exists in desired state by name
-			fkExpectedToExist := g.findForeignKeyByName(desiredTable.foreignKeys, foreignKey.constraintName) != nil
-
-			// Also check if there's a matching FK by columns (for unnamed FKs in desired schema)
-			// This applies to all databases that support named FK constraints (not SQLite3)
-			if !fkExpectedToExist && g.mode != GeneratorModeSQLite3 {
-				fkExpectedToExist = g.findMatchingDesiredForeignKey(desiredTable.foreignKeys, foreignKey) != nil
-			}
-
-			if fkExpectedToExist {
+			if g.isDesiredForeignKey(desiredTable, foreignKey) {
 				continue // Foreign key is expected to exist.
 			}
 
+			if foreignKey.isClone {
+				continue
+			}
+
 			// Skip if referenced table is being dropped - already handled in generateDropTableDDLsWithDependencies
-			if g.findTableByName(g.desiredTables, foreignKey.referenceTableName) == nil {
+			if !g.isDesiredTableOrPartition(foreignKey.referenceTableName) {
 				continue
 			}
 
@@ -3883,7 +3912,7 @@ func (g *Generator) generateDDLsForAbsentForeignKey(currentForeignKey ForeignKey
 	case GeneratorModePostgres, GeneratorModeMssql:
 		var referencesColumn *Column
 		for _, column := range desiredTable.columns {
-			if column.references.Name == currentForeignKey.referenceTableName.RawString() {
+			if g.columnReferencesTable(column, g.nameAfterRename(currentForeignKey.referenceTableName)) {
 				referencesColumn = column
 				break
 			}
@@ -5412,6 +5441,106 @@ func (g *Generator) findPartitionOfByName(partitionOfs []*CreatePartitionOf, nam
 		}
 	}
 	return nil
+}
+
+// nameAfterRename returns the name that a table of the current schema has after the renames in this run.
+func (g *Generator) nameAfterRename(name QualifiedName) QualifiedName {
+	if renamed, ok := g.renamedTables[name.RawString()]; ok {
+		return renamed
+	}
+	return name
+}
+
+// referencesTable reports whether the table has a foreign key to the other one.
+func (g *Generator) referencesTable(table *Table, referenced QualifiedName) bool {
+	for _, foreignKey := range table.foreignKeys {
+		if g.qualifiedNamesEqual(foreignKey.referenceTableName, referenced) {
+			return true
+		}
+	}
+	for _, column := range table.columns {
+		if g.columnReferencesTable(column, referenced) {
+			return true
+		}
+	}
+	return false
+}
+
+// columnReferencesTable reports whether the column declares REFERENCES to the table without columns,
+// which is kept in the column as "schema.table" instead of making a foreign key.
+func (g *Generator) columnReferencesTable(column *Column, referenced QualifiedName) bool {
+	if column.references.Name == referenced.RawString() {
+		return true
+	}
+	schema, table, ok := strings.Cut(column.references.Name, ".")
+	return ok && g.qualifiedNamesEqual(QualifiedName{
+		Schema: Ident{Name: schema},
+		Name:   Ident{Name: table, Quoted: column.references.Quoted},
+	}, referenced)
+}
+
+// isDesiredTableOrPartition reports whether the table or partition of the current schema remains.
+func (g *Generator) isDesiredTableOrPartition(currentName QualifiedName) bool {
+	name := g.nameAfterRename(currentName)
+	return g.findTableByName(g.desiredTables, name) != nil || g.findPartitionOfByName(g.desiredPartitionOfs, name) != nil
+}
+
+func (g *Generator) isDesiredForeignKey(desiredTable *Table, current ForeignKey) bool {
+	if g.findForeignKeyByName(desiredTable.foreignKeys, current.constraintName) != nil {
+		return true
+	}
+	// Also check if there's a matching FK by columns (for unnamed FKs in desired schema)
+	// This applies to all databases that support named FK constraints (not SQLite3)
+	return g.mode != GeneratorModeSQLite3 && g.findMatchingDesiredForeignKey(desiredTable.foreignKeys, current) != nil
+}
+
+// currentPartitionAncestors returns the tables that the current table is a partition of, directly or
+// not, from the nearest one.
+func (g *Generator) currentPartitionAncestors(name QualifiedName) []QualifiedName {
+	var ancestors []QualifiedName
+	for {
+		parent, ok := g.partitionParents[name.RawString()]
+		if !ok {
+			return ancestors
+		}
+		ancestors = append(ancestors, parent)
+		name = parent
+	}
+}
+
+// markPartitionClones marks the foreign keys and triggers of the current schema that PostgreSQL made
+// itself: for each partition of the table a foreign key references, it adds one that references the
+// partition, and it clones the row-level triggers of a partitioned table to the partitions. A clone
+// cannot be dropped on its own.
+func (g *Generator) markPartitionClones() {
+	for _, table := range g.currentTables {
+		for i, foreignKey := range table.foreignKeys {
+			if g.config.PostgresClonedForeignKeys != nil {
+				table.foreignKeys[i].isClone = g.config.PostgresClonedForeignKeys[table.name.RawString()+"."+foreignKey.constraintName.Name]
+				continue
+			}
+			// Offline, the definition is all there is to tell a clone.
+			table.foreignKeys[i].isClone = slices.ContainsFunc(g.currentPartitionAncestors(foreignKey.referenceTableName), func(ancestor QualifiedName) bool {
+				foreignKey.referenceTableName = ancestor
+				return slices.ContainsFunc(table.foreignKeys, func(original ForeignKey) bool {
+					return g.areSameForeignKeys(original, foreignKey)
+				})
+			})
+		}
+	}
+	for _, trigger := range g.currentTriggers {
+		if g.config.PostgresClonedTriggers != nil {
+			trigger.isClone = g.config.PostgresClonedTriggers[trigger.tableName.RawString()+"."+trigger.name.Name.Name]
+			continue
+		}
+		ancestors := g.currentPartitionAncestors(trigger.tableName)
+		trigger.isClone = slices.ContainsFunc(g.currentTriggers, func(original *Trigger) bool {
+			return original.forEach == "ROW" && original.name.Name == trigger.name.Name &&
+				slices.ContainsFunc(ancestors, func(ancestor QualifiedName) bool {
+					return g.qualifiedNamesEqual(original.tableName, ancestor)
+				})
+		})
+	}
 }
 
 // findTableQuoteAware finds a table using quote-aware comparison without requiring a Generator.
@@ -7910,24 +8039,6 @@ func convertForeignKeysToIndexNames(foreignKeys []ForeignKey) []string {
 	return indexNames
 }
 
-func removeTableByName(tables []*Table, name string) []*Table {
-	removed := false
-	ret := []*Table{}
-
-	for _, table := range tables {
-		if name == table.name.RawString() {
-			removed = true
-		} else {
-			ret = append(ret, table)
-		}
-	}
-
-	if !removed {
-		log.Fatalf("Failed to removeTableByName: Table `%s` is not found in `%v`", name, tables)
-	}
-	return ret
-}
-
 func generateSequenceClause(sequence *Sequence) string {
 	ddl := ""
 	if sequence.Name != "" {
@@ -8744,6 +8855,22 @@ func (g *Generator) generateDropTableDDLsWithDependencies(tablesToDrop []*Table)
 		tablesToDropSet[table.name.RawString()] = true
 	}
 
+	allTablesToDrop := tablesToDrop
+	// PostgreSQL drops the partitions of a table along with it. droppedWith returns the table whose
+	// DROP TABLE drops the given one.
+	droppedWith := func(name QualifiedName) QualifiedName {
+		for {
+			parent, ok := g.partitionParents[name.RawString()]
+			if !ok || !tablesToDropSet[parent.RawString()] {
+				return name
+			}
+			name = parent
+		}
+	}
+	tablesToDrop = slices.DeleteFunc(slices.Clone(tablesToDrop), func(table *Table) bool {
+		return droppedWith(table.name).RawString() != table.name.RawString()
+	})
+
 	if len(tablesToDrop) <= 1 {
 		// If there are no or only one table to drop, no sorting needed.
 		sortedTablesToDrop = tablesToDrop
@@ -8761,18 +8888,20 @@ func (g *Generator) generateDropTableDDLsWithDependencies(tablesToDrop []*Table)
 
 		// Now build reverse dependencies
 		// For each table, find which other tables (in the drop list) reference it
-		for _, table := range tablesToDrop {
+		for _, table := range allTablesToDrop {
+			tableName := droppedWith(table.name)
 			for _, fk := range table.foreignKeys {
+				referenceTableName := droppedWith(fk.referenceTableName)
 				// Skip self-referential FKs using quote-aware comparison
-				if g.qualifiedNamesEqual(table.name, fk.referenceTableName) {
+				if g.qualifiedNamesEqual(tableName, referenceTableName) {
 					continue
 				}
-				refTableName := fk.referenceTableName.RawString()
+				refTableName := referenceTableName.RawString()
 				if refTableName != "" {
 					// If the referenced table is also being dropped
 					if _, exists := tableMap[refTableName]; exists {
 						// The referenced table depends on this table being dropped first
-						tableDependencies[refTableName] = append(tableDependencies[refTableName], table.name.RawString())
+						tableDependencies[refTableName] = append(tableDependencies[refTableName], tableName.RawString())
 					}
 				}
 			}
@@ -8794,6 +8923,24 @@ func (g *Generator) generateDropTableDDLsWithDependencies(tablesToDrop []*Table)
 
 	var ddls []statement
 
+	// PostgreSQL refuses to drop a partition while a foreign key references its parent, unless the
+	// partition is detached first.
+	partitionsToDetach := make(map[string]bool)
+	isAncestorOf := func(ancestor, partition QualifiedName) bool {
+		return slices.ContainsFunc(g.currentPartitionAncestors(partition), func(name QualifiedName) bool {
+			return g.qualifiedNamesEqual(name, ancestor)
+		})
+	}
+	for _, table := range tablesToDrop {
+		for _, ancestor := range g.currentPartitionAncestors(table.name) {
+			if slices.ContainsFunc(g.desiredTables, func(desired *Table) bool {
+				return g.referencesTable(desired, g.nameAfterRename(ancestor))
+			}) {
+				partitionsToDetach[table.name.RawString()] = true
+			}
+		}
+	}
+
 	// Drop foreign key constraints from tables that will NOT be dropped
 	// but reference tables that WILL be dropped
 	for _, currentTable := range g.currentTables {
@@ -8802,26 +8949,70 @@ func (g *Generator) generateDropTableDDLsWithDependencies(tablesToDrop []*Table)
 			continue
 		}
 
+		desiredTable := g.findTableByName(g.desiredTables, currentTable.name)
+		if desiredTable == nil {
+			continue // A partition that the desired schema has as a CreatePartitionOf
+		}
+		var droppedForeignKeys []Ident
+
 		for _, fk := range currentTable.foreignKeys {
 			// Skip foreign keys without constraint names
 			if fk.constraintName.IsEmpty() {
 				continue
 			}
 
-			// Skip self-referential FKs
-			if g.qualifiedNamesEqual(currentTable.name, fk.referenceTableName) {
-				continue
-			}
-
 			refTableName := fk.referenceTableName.RawString()
 			// If the referenced table is being dropped, we need to drop this FK first
 			if tablesToDropSet[refTableName] {
+				if _, isPartition := g.partitionParents[refTableName]; isPartition && !g.config.EnableDrop {
+					// The partition stays, and may well be managed outside of the schema file
+					continue
+				}
+				if fk.isClone {
+					// PostgreSQL drops the clone along with the original, which is handled below unless
+					// it is filtered out.
+					if !slices.ContainsFunc(currentTable.foreignKeys, func(original ForeignKey) bool {
+						return !original.isClone && isAncestorOf(original.referenceTableName, fk.referenceTableName)
+					}) {
+						partitionsToDetach[refTableName] = true
+					}
+					continue
+				}
+				if g.mode != GeneratorModeSQLite3 && g.findForeignKeyByName(desiredTable.foreignKeys, fk.constraintName) != nil {
+					// It has already been recreated to reference another table
+					continue
+				}
 				ddls = append(ddls, g.alterTable(currentTable.name, dropConstraintAction{name: fk.constraintName}))
+				continue
+			}
+
+			if !g.config.EnableDrop || fk.isClone || g.isDesiredForeignKey(desiredTable, fk) {
+				continue
+			}
+			for _, table := range tablesToDrop {
+				if !isAncestorOf(fk.referenceTableName, table.name) {
+					continue
+				}
+				if g.isDesiredTableOrPartition(fk.referenceTableName) {
+					// Detaching fails while a row references the partition
+					ddls = append(ddls, g.generateDDLsForAbsentForeignKey(fk, *currentTable, *desiredTable)...)
+					droppedForeignKeys = append(droppedForeignKeys, fk.constraintName)
+					break
+				}
+				// The foreign key stays, because the table it references is not managed
+				partitionsToDetach[table.name.RawString()] = true
 			}
 		}
+		currentTable.foreignKeys = slices.DeleteFunc(slices.Clone(currentTable.foreignKeys), func(fk ForeignKey) bool {
+			return slices.Contains(droppedForeignKeys, fk.constraintName)
+		})
 	}
 
 	for _, table := range sortedTablesToDrop {
+		if partitionsToDetach[table.name.RawString()] {
+			parent := g.nameAfterRename(g.partitionParents[table.name.RawString()])
+			ddls = append(ddls, g.alterTable(parent, detachPartitionAction{partition: table.name}))
+		}
 		ddls = append(ddls, dropObjectStatement{d: g.dialect, kind: "TABLE", name: table.name})
 	}
 	return ddls

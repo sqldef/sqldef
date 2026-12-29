@@ -484,3 +484,36 @@ ForeignKeyReferencesTableInNonDefaultSchema:
       customer_id int,
       CONSTRAINT fk_invoices_customer FOREIGN KEY (customer_id) REFERENCES FOO.customers (id)
     );
+
+RetargetForeignKeyFromDroppedTable:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      ref_id int,
+      CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES accounts (id)
+    );
+  desired: |
+    CREATE TABLE members (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      ref_id int,
+      CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES members (id)
+    );
+  up: |
+    CREATE TABLE members (
+      id int NOT NULL PRIMARY KEY
+    );
+    ALTER TABLE dbo.users DROP CONSTRAINT [users_ref];
+    ALTER TABLE dbo.users ADD CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES dbo.members (id);
+    DROP TABLE dbo.accounts;
+  down: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    ALTER TABLE dbo.users DROP CONSTRAINT [users_ref];
+    ALTER TABLE dbo.users ADD CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES dbo.accounts (id);
+    DROP TABLE dbo.members;

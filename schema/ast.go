@@ -215,21 +215,24 @@ type PartitionBound struct {
 }
 
 type Table struct {
-	name          QualifiedName
-	columns       map[string]*Column
-	indexes       []Index
-	checks        []CheckDefinition
-	foreignKeys   []ForeignKey
-	exclusions    []Exclusion
-	policies      []Policy
-	privileges    []TablePrivilege
-	options       map[string]string
-	renamedFrom   Ident             // Previous table name if renamed via @renamed annotation
-	partition     *TablePartition   // Partition definition (MySQL/MariaDB)
-	rlsEnabled    bool              // PostgreSQL ROW LEVEL SECURITY enabled
-	rlsForced     bool              // PostgreSQL ROW LEVEL SECURITY forced
-	owner         string            // PostgreSQL owner role ("" = not tracked/declared)
-	storageParams map[string]string // PostgreSQL storage parameters, keyed and valued as in pg_class.reloptions
+	name        QualifiedName
+	columns     map[string]*Column
+	indexes     []Index
+	checks      []CheckDefinition
+	foreignKeys []ForeignKey
+	exclusions  []Exclusion
+	policies    []Policy
+	privileges  []TablePrivilege
+	options     map[string]string
+	renamedFrom Ident           // Previous table name if renamed via @renamed annotation
+	partition   *TablePartition // Partition definition (MySQL/MariaDB)
+	// partitionParent is the parent of a PostgreSQL partition that pgquery read as a plain table.
+	// The generic parser makes it a CreatePartitionOf instead.
+	partitionParent QualifiedName
+	rlsEnabled      bool              // PostgreSQL ROW LEVEL SECURITY enabled
+	rlsForced       bool              // PostgreSQL ROW LEVEL SECURITY forced
+	owner           string            // PostgreSQL owner role ("" = not tracked/declared)
+	storageParams   map[string]string // PostgreSQL storage parameters, keyed and valued as in pg_class.reloptions
 }
 
 // TablePartition represents partition information for a table
@@ -400,6 +403,7 @@ type ForeignKey struct {
 	notForReplication  bool
 	constraintOptions  *ConstraintOptions
 	period             bool
+	isClone            bool // see markPartitionClones
 }
 
 type Exclusion struct {
@@ -463,6 +467,7 @@ type Trigger struct {
 	body              []string
 	constraint        bool // true for PostgreSQL's CREATE CONSTRAINT TRIGGER
 	constraintOptions *ConstraintOptions
+	isClone           bool // see markPartitionClones
 }
 
 // Event represents a MySQL scheduled event for schema comparison and DDL generation.

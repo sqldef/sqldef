@@ -553,3 +553,88 @@ ForeignKeyMatchSimple:
       id integer PRIMARY KEY,
       parent_id integer REFERENCES parent(id) MATCH SIMPLE
     );
+
+RetargetForeignKeyFromDroppedTable:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      ref_id int,
+      CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES accounts (id)
+    );
+  desired: |
+    CREATE TABLE members (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      ref_id int,
+      CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES members (id)
+    );
+  up: |
+    CREATE TABLE members (
+      id int NOT NULL PRIMARY KEY
+    );
+    ALTER TABLE public.users DROP CONSTRAINT users_ref;
+    ALTER TABLE public.users ADD CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES public.members (id);
+    DROP TABLE public.accounts;
+  down: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    ALTER TABLE public.users DROP CONSTRAINT users_ref;
+    ALTER TABLE public.users ADD CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES public.accounts (id);
+    DROP TABLE public.members;
+
+RenameTableKeepsForeignKeyWithoutColumns:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      ref_id int REFERENCES accounts
+    );
+  desired: |
+    CREATE TABLE members ( -- @renamed from=accounts
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      ref_id int REFERENCES members
+    );
+  up: |
+    ALTER TABLE public.accounts RENAME TO members;
+  down: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    ALTER TABLE public.users DROP CONSTRAINT users_ref_id_fkey;
+    DROP TABLE public.members;
+
+RenameTableAlongWithDroppingForeignKeyToIt:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      ref_id int,
+      CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES accounts (id)
+    );
+  desired: |
+    CREATE TABLE members ( -- @renamed from=accounts
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      ref_id int
+    );
+  up: |
+    ALTER TABLE public.accounts RENAME TO members;
+    ALTER TABLE public.users DROP CONSTRAINT users_ref;
+  down: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    ALTER TABLE public.users ADD CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES public.accounts (id);
+    DROP TABLE public.members;

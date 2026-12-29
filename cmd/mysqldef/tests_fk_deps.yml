@@ -399,3 +399,36 @@ ForeignKeyWithPrimaryKeyChangeAndDrop:
     );
     ALTER TABLE `users` DROP COLUMN `name`;
     ALTER TABLE `users` DROP COLUMN `user_id`;
+
+RetargetForeignKeyFromDroppedTable:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      ref_id int,
+      CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES accounts (id)
+    );
+  desired: |
+    CREATE TABLE members (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      ref_id int,
+      CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES members (id)
+    );
+  up: |
+    CREATE TABLE members (
+      id int NOT NULL PRIMARY KEY
+    );
+    ALTER TABLE users DROP FOREIGN KEY `users_ref`;
+    ALTER TABLE users ADD CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES members (id);
+    DROP TABLE `accounts`;
+  down: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    ALTER TABLE users DROP FOREIGN KEY `users_ref`;
+    ALTER TABLE users ADD CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES accounts (id);
+    DROP TABLE `members`;

@@ -32,13 +32,17 @@ var (
 const indent = "    "
 
 type PostgresDatabase struct {
-	config           database.Config
-	generatorConfig  database.GeneratorConfig
-	db               *sql.DB
-	defaultSchema    *string
-	hasConperiod     *bool           // cached: whether pg_constraint has conperiod column (PG18+)
-	hasIndnkeyatts   *bool           // cached: whether pg_index has indnkeyatts column (PG11+)
-	defaultOpclasses map[string]bool // cached: see defaultOperatorClasses()
+	config            database.Config
+	generatorConfig   database.GeneratorConfig
+	db                *sql.DB
+	defaultSchema     *string
+	hasConperiod      *bool           // cached: whether pg_constraint has conperiod column (PG18+)
+	hasConparentid    *bool           // cached: whether pg_constraint has conparentid column (PG11+)
+	hasTgparentid     *bool           // cached: whether pg_trigger has tgparentid column (PG13+)
+	hasIndnkeyatts    *bool           // cached: whether pg_index has indnkeyatts column (PG11+)
+	defaultOpclasses  map[string]bool // cached: see defaultOperatorClasses()
+	clonedForeignKeys map[string]bool // refilled by getForeignDefsForTables()
+	clonedTriggers    map[string]bool // refilled by triggers()
 }
 
 func NewDatabase(config database.Config) (database.Database, error) {
@@ -59,6 +63,14 @@ func (d *PostgresDatabase) SetGeneratorConfig(config database.GeneratorConfig) {
 		d.defaultOpclasses = map[string]bool{}
 	}
 	config.PostgresDefaultOperatorClasses = d.defaultOpclasses
+	if d.clonedForeignKeys == nil {
+		d.clonedForeignKeys = map[string]bool{}
+	}
+	config.PostgresClonedForeignKeys = d.clonedForeignKeys
+	if d.clonedTriggers == nil {
+		d.clonedTriggers = map[string]bool{}
+	}
+	config.PostgresClonedTriggers = d.clonedTriggers
 	config.PostgresDatePartIsExtractAlias = false
 	var serverVersionNum int
 	if err := d.db.QueryRow("SHOW server_version_num").Scan(&serverVersionNum); err != nil {
@@ -130,40 +142,42 @@ func (d *PostgresDatabase) GetGeneratorConfig() database.GeneratorConfig {
 // supportsConperiod returns true if pg_constraint has the conperiod column (PG18+).
 // The result is cached after the first call.
 func (d *PostgresDatabase) supportsConperiod() bool {
-	if d.hasConperiod != nil {
-		return *d.hasConperiod
-	}
-	var exists bool
-	err := d.db.QueryRow(`
-		SELECT EXISTS (
-			SELECT 1 FROM pg_attribute
-			WHERE attrelid = 'pg_constraint'::regclass AND attname = 'conperiod'
-		)
-	`).Scan(&exists)
-	if err != nil {
-		exists = false
-	}
-	d.hasConperiod = &exists
-	return exists
+	return d.catalogHasColumn(&d.hasConperiod, "pg_constraint", "conperiod")
+}
+
+// supportsConparentid returns true if pg_constraint has the conparentid column (PG11+).
+// The result is cached after the first call.
+func (d *PostgresDatabase) supportsConparentid() bool {
+	return d.catalogHasColumn(&d.hasConparentid, "pg_constraint", "conparentid")
+}
+
+// supportsTgparentid returns true if pg_trigger has the tgparentid column (PG13+). Older versions
+// mark the cloned triggers as internal instead. The result is cached after the first call.
+func (d *PostgresDatabase) supportsTgparentid() bool {
+	return d.catalogHasColumn(&d.hasTgparentid, "pg_trigger", "tgparentid")
 }
 
 // supportsIndexIncluding returns true if pg_index has the indnkeyatts column (PG11+), which is
 // also the version that introduced INCLUDE columns. The result is cached after the first call.
 func (d *PostgresDatabase) supportsIndexIncluding() bool {
-	if d.hasIndnkeyatts != nil {
-		return *d.hasIndnkeyatts
+	return d.catalogHasColumn(&d.hasIndnkeyatts, "pg_index", "indnkeyatts")
+}
+
+func (d *PostgresDatabase) catalogHasColumn(cached **bool, catalog, column string) bool {
+	if *cached != nil {
+		return **cached
 	}
 	var exists bool
 	err := d.db.QueryRow(`
 		SELECT EXISTS (
 			SELECT 1 FROM pg_attribute
-			WHERE attrelid = 'pg_index'::regclass AND attname = 'indnkeyatts'
+			WHERE attrelid = $1::regclass AND attname = $2
 		)
-	`).Scan(&exists)
+	`, catalog, column).Scan(&exists)
 	if err != nil {
 		exists = false
 	}
-	d.hasIndnkeyatts = &exists
+	*cached = &exists
 	return exists
 }
 
@@ -1162,12 +1176,17 @@ func (d *PostgresDatabase) functions() ([]string, error) {
 func (d *PostgresDatabase) triggers() ([]string, error) {
 	// Query to get user-defined triggers (excluding internal triggers and extension triggers)
 	// We use pg_get_triggerdef to get the complete trigger definition
-	rows, err := d.db.Query(`
+	clonedCol := "false"
+	if d.supportsTgparentid() {
+		clonedCol = "t.tgparentid <> 0"
+	}
+	rows, err := d.db.Query(fmt.Sprintf(`
 		SELECT n.nspname AS trigger_schema,
 		       c.relname AS table_name,
 		       t.tgname AS trigger_name,
 		       pg_get_triggerdef(t.oid) AS trigger_def,
-		       obj_description(t.oid, 'pg_trigger') AS trigger_comment
+		       obj_description(t.oid, 'pg_trigger') AS trigger_comment,
+		       %s AS cloned
 		FROM pg_catalog.pg_trigger t
 		INNER JOIN pg_catalog.pg_class c ON t.tgrelid = c.oid
 		INNER JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid
@@ -1175,18 +1194,23 @@ func (d *PostgresDatabase) triggers() ([]string, error) {
 		  AND NOT t.tgisinternal
 		  AND NOT EXISTS (SELECT 1 FROM pg_depend d WHERE d.objid = t.oid AND d.classid = (SELECT oid FROM pg_catalog.pg_class WHERE relname = 'pg_trigger') AND d.deptype = 'e')
 		ORDER BY n.nspname, c.relname, t.tgname;
-	`)
+	`, clonedCol))
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 
+	clear(d.clonedTriggers)
 	var ddls []string
 	for rows.Next() {
 		var triggerSchema, tableName, triggerName, triggerDef string
 		var triggerComment sql.NullString
-		if err := rows.Scan(&triggerSchema, &tableName, &triggerName, &triggerDef, &triggerComment); err != nil {
+		var cloned bool
+		if err := rows.Scan(&triggerSchema, &tableName, &triggerName, &triggerDef, &triggerComment, &cloned); err != nil {
 			return nil, err
+		}
+		if cloned && d.clonedTriggers != nil {
+			d.clonedTriggers[triggerSchema+"."+tableName+"."+triggerName] = true
 		}
 		if d.config.TargetSchema != nil && !slices.Contains(d.config.TargetSchema, triggerSchema) {
 			continue
@@ -2019,6 +2043,10 @@ func (d *PostgresDatabase) getForeignDefsForTables(tableNames []string) (map[str
 	} else {
 		periodCol = "false"
 	}
+	clonedCol := "false"
+	if d.supportsConparentid() {
+		clonedCol = "c.conparentid <> 0"
+	}
 	query := fmt.Sprintf(`SELECT
 		nc.nspname AS constraint_schema,
 		n1.nspname AS table_schema,
@@ -2044,7 +2072,8 @@ func (d *PostgresDatabase) getForeignDefsForTables(tableNames []string) (map[str
 		END AS foreign_delete_rule,
 		c.condeferrable AS deferrable,
 		c.condeferred AS initially_deferred,
-		%s AS period
+		%s AS period,
+		%s AS cloned
 	FROM pg_constraint      AS c
 	INNER JOIN pg_namespace AS nc ON nc.oid = c.connamespace
 	INNER JOIN pg_class     AS r1 ON r1.oid = c.conrelid
@@ -2060,7 +2089,7 @@ func (d *PostgresDatabase) getForeignDefsForTables(tableNames []string) (map[str
 		AND a2.attnum   = k.key2
 	WHERE c.contype = 'f' AND n1.nspname || '.' || r1.relname = ANY($1::text[])
 	ORDER BY constraint_schema, table_schema, table_name, constraint_name, k.ordinality
-	`, periodCol)
+	`, periodCol, clonedCol)
 
 	rows, err := d.db.Query(query, pq.Array(tableNames))
 	if err != nil {
@@ -2080,14 +2109,18 @@ func (d *PostgresDatabase) getForeignDefsForTables(tableNames []string) (map[str
 		deferrable, initiallyDeferred, period                                                                              bool
 	}
 
+	clear(d.clonedForeignKeys)
 	constraints := make(map[identifier]constraint)
 
 	for rows.Next() {
 		var constraintSchema, tableSchema, constraintName, tableName, columnName, foreignTableSchema, foreignTableName, foreignColumnName, foreignUpdateRule, foreignDeleteRule string
-		var deferrable, initiallyDeferred, period bool
-		err = rows.Scan(&constraintSchema, &tableSchema, &constraintName, &tableName, &columnName, &foreignTableSchema, &foreignTableName, &foreignColumnName, &foreignUpdateRule, &foreignDeleteRule, &deferrable, &initiallyDeferred, &period)
+		var deferrable, initiallyDeferred, period, cloned bool
+		err = rows.Scan(&constraintSchema, &tableSchema, &constraintName, &tableName, &columnName, &foreignTableSchema, &foreignTableName, &foreignColumnName, &foreignUpdateRule, &foreignDeleteRule, &deferrable, &initiallyDeferred, &period, &cloned)
 		if err != nil {
 			return nil, err
+		}
+		if cloned && d.clonedForeignKeys != nil {
+			d.clonedForeignKeys[tableSchema+"."+tableName+"."+constraintName] = true
 		}
 		key := identifier{
 			constraintSchema: constraintSchema,

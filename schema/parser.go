@@ -59,13 +59,16 @@ func parseDDL(mode GeneratorMode, ddl string, stmt parser.Statement, defaultSche
 	case *parser.DDL:
 		if stmt.Action == parser.CreateTable {
 			// Handle PARTITION OF tables differently
-			if stmt.PartitionOf != nil {
+			if stmt.PartitionOf != nil && stmt.TableSpec == nil {
 				return parsePartitionOf(mode, stmt, defaultSchema, ddl)
 			}
 			// TODO: handle other create DDL as error?
 			table, err := parseTable(mode, stmt, defaultSchema, ddl)
 			if err != nil {
 				return nil, err
+			}
+			if stmt.PartitionOf != nil {
+				table.partitionParent = normalizeQualifiedName(mode, stmt.PartitionOf.ParentTable, defaultSchema)
 			}
 			return &CreateTable{
 				statement: ddl,

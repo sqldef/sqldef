@@ -91,6 +91,17 @@ type GeneratorConfig struct {
 	// exporting: the schema being applied may install an extension that registers operator classes.
 	PostgresDefaultOperatorClasses map[string]bool
 
+	// PostgreSQL-specific: the foreign keys that PostgreSQL made itself, as
+	// "<schema>.<table>.<constraint>". For each partition of the table a foreign key references, it
+	// adds one that references the partition. Nil in offline mode.
+	// ExportDDLs() refills the map like PostgresDefaultOperatorClasses.
+	PostgresClonedForeignKeys map[string]bool
+
+	// PostgreSQL-specific: the triggers that PostgreSQL cloned from a partitioned table to its
+	// partitions, as "<schema>.<table>.<trigger>". Nil in offline mode.
+	// ExportDDLs() refills the map like PostgresDefaultOperatorClasses.
+	PostgresClonedTriggers map[string]bool
+
 	// PostgreSQL-specific: whether date_part and EXTRACT return the same type and can be
 	// compared as equivalent expressions. This is true before PostgreSQL 14.
 	// Derived from server_version_num, so PostgreSQL-compatible servers are judged by
