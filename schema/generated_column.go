@@ -40,27 +40,86 @@ func (g *Generator) postgresGeneratedColumnChange(currentTable, desiredTable *Ta
 		return generatedColumnRecreate
 	}
 
+	if g.readsReplacedColumn(currentTable, desiredTable, current) {
+		return generatedColumnRecreate
+	}
 	currentExpr, desiredExpr := g.typed(current.generated.exprAST, desired.generated.exprAST)
 	if g.areSameCheckExprs(g.withRenamedColumns(currentExpr, currentTable, desiredTable), desiredExpr) {
 		return generatedColumnUnchanged
 	}
 	// The new type may not take the values of the old expression, nor the old type those of the new one
-	if g.config.PostgresSetExpression && g.haveSameDataType(*current, *desired) && g.haveSameColumnCollation(*current, *desired) {
-		return generatedColumnSetExpression
+	if !g.config.PostgresSetExpression || !g.haveSameColumnType(current, desired) {
+		return generatedColumnRecreate
 	}
-	return generatedColumnRecreate
+	// PostgreSQL has no SET EXPRESSION for a virtual column of a table with a CHECK
+	if desired.generated.generatedType == GeneratedTypeVirtual && (hasCheck(currentTable) || hasCheck(desiredTable)) {
+		return generatedColumnRecreate
+	}
+	return generatedColumnSetExpression
+}
+
+func hasCheck(table *Table) bool {
+	if len(table.checks) > 0 {
+		return true
+	}
+	for _, column := range table.columns {
+		if column.check != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// haveSameColumnType compares the types of two columns, taking a serial for the integer it is
+func (g *Generator) haveSameColumnType(current, desired *Column) bool {
+	integer := func(column Column) Column {
+		if isPostgresSerialType(column.typeName) {
+			column.typeName = getSerialUnderlyingType(column.typeName)
+			column.typeIdent = parser.NewIdent(column.typeName, false)
+		}
+		return column
+	}
+	a, b := integer(*current), integer(*desired)
+	return g.haveSameDataType(a, b) && g.haveSameColumnCollation(a, b)
+}
+
+// readsReplacedColumn reports whether a current generated column reads a column that changes its type
+// or becomes a generated one, which PostgreSQL refuses while the generated column exists
+func (g *Generator) readsReplacedColumn(currentTable, desiredTable *Table, generated *Column) bool {
+	for _, desired := range desiredTable.columns {
+		current := g.currentColumn(currentTable, desired)
+		if current == nil || current.generated != nil || !g.exprReadsColumn(generated.generated.exprAST, current.name) {
+			continue
+		}
+		if desired.generated != nil || !g.haveSameColumnType(current, desired) {
+			return true
+		}
+	}
+	return false
+}
+
+// readsOtherAddedGeneratedColumn reports whether the CHECK of a column to add reads another column that
+// is generated and does not exist yet
+func (g *Generator) readsOtherAddedGeneratedColumn(check parser.Expr, currentTable, desiredTable *Table, column Ident) bool {
+	for _, other := range desiredTable.columns {
+		if other.generated != nil && !g.identsEqual(other.name, column) && g.currentColumn(currentTable, other) == nil && g.exprReadsColumn(check, other.name) {
+			return true
+		}
+	}
+	return false
 }
 
 // sortColumnsGeneratedLast moves the generated columns after the others, which they may read, and
 // keeps the order otherwise
 func sortColumnsGeneratedLast(columns []*Column) {
-	rank := func(column *Column) int {
-		if column.generated != nil {
-			return 1
-		}
-		return 0
+	slices.SortStableFunc(columns, func(a, b *Column) int { return cmp.Compare(generatedRank(a), generatedRank(b)) })
+}
+
+func generatedRank(column *Column) int {
+	if column.generated != nil {
+		return 1
 	}
-	slices.SortStableFunc(columns, func(a, b *Column) int { return cmp.Compare(rank(a), rank(b)) })
+	return 0
 }
 
 // withRenamedColumns returns an expression of the current table as PostgreSQL rewrites it when the
@@ -116,54 +175,97 @@ func hasGeneratedColumn(table *Table) bool {
 }
 
 // releasePostgresGeneratedColumns returns the statements that drop the generated columns to be
-// recreated and the expressions of those that become regular columns. They come before the other
-// changes to the table, since PostgreSQL refuses to change the type of a column that a generated
-// column reads. The current table is left as the statements leave it, so that the comparison with
-// the desired table adds the dropped columns back, along with what PostgreSQL dropped with them.
-//
-// heldBackColumns are the current columns, by the names of the desired ones, whose changes
-// enable_drop holds back.
-func (g *Generator) releasePostgresGeneratedColumns(current, desired *Table) (ddls []statement, heldBackColumns map[string]*Column, err error) {
-	if !hasGeneratedColumn(current) && !hasGeneratedColumn(desired) {
-		return nil, nil, nil
-	}
-	heldBackColumns = map[string]*Column{}
-	for _, desiredColumn := range getSortedColumns(desired.columns) {
-		currentColumn := g.currentColumn(current, desiredColumn)
-		if currentColumn == nil {
+// recreated and the expressions of those that become regular columns. They come before all other
+// changes, since PostgreSQL refuses to change the type of a column that a generated column reads, and
+// since they may drop constraints and policies of any table. The current schema is left as the
+// statements leave it, so that the comparison with the desired one adds the dropped columns back,
+// along with what was dropped with them.
+func (g *Generator) releasePostgresGeneratedColumns(desiredDDLs []DDL) ([]statement, error) {
+	var ddls []statement
+	for _, ddl := range desiredDDLs {
+		create, ok := ddl.(*CreateTable)
+		if !ok {
 			continue
 		}
-		switch g.postgresGeneratedColumnChange(current, desired, currentColumn, desiredColumn) {
+		current := g.findTableByName(g.currentTables, create.table.name)
+		if current == nil && !create.table.renamedFrom.IsEmpty() {
+			current = g.findTableByName(g.currentTables, g.normalizeOldObjectName(create.table.renamedFrom, create.table.name))
+		}
+		if current == nil || !hasGeneratedColumn(current) && !hasGeneratedColumn(&create.table) {
+			continue
+		}
+		tableDDLs, err := g.releaseGeneratedColumnsOf(current, &create.table)
+		if err != nil {
+			return nil, err
+		}
+		ddls = append(ddls, tableDDLs...)
+	}
+	return ddls, nil
+}
+
+func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table) ([]statement, error) {
+	type release struct {
+		change generatedColumnChange
+		// desired is nil for a column to be removed
+		current, desired *Column
+	}
+	var releases []release
+	for _, desiredColumn := range getSortedColumns(desired.columns) {
+		if currentColumn := g.currentColumn(current, desiredColumn); currentColumn != nil {
+			change := g.postgresGeneratedColumnChange(current, desired, currentColumn, desiredColumn)
+			releases = append(releases, release{change, currentColumn, desiredColumn})
+		}
+	}
+	if g.config.EnableDrop {
+		for _, column := range getSortedColumns(current.columns) {
+			kept := slices.ContainsFunc(releases, func(r release) bool { return r.current == column })
+			if !kept && column.generated != nil && g.readsReplacedColumn(current, desired, column) {
+				releases = append(releases, release{change: generatedColumnRecreate, current: column})
+			}
+		}
+	}
+	// A regular column to be recreated goes after the generated ones, which may read it
+	slices.SortStableFunc(releases, func(a, b release) int {
+		return cmp.Compare(generatedRank(b.current), generatedRank(a.current))
+	})
+
+	var ddls []statement
+	for _, r := range releases {
+		switch r.change {
 		case generatedColumnDropExpression:
-			drop := g.alterTable(desired.name, dropExpressionAction{column: currentColumn.name})
+			drop := g.alterTable(current.name, dropExpressionAction{column: r.current.name})
 			ddls = append(ddls, drop)
 			if heldBack(g.config, drop) {
-				heldBackColumns[desiredColumn.name.Name] = currentColumn
+				g.heldBackColumns[r.desired] = r.current
 				continue
 			}
-			regular := *currentColumn
+			regular := *r.current
 			regular.generated = nil
-			current.columns[currentColumn.name.Name] = &regular
+			current.columns[r.current.name.Name] = &regular
 		case generatedColumnRecreate:
-			drop := g.alterTable(desired.name, dropColumnAction{column: currentColumn.name})
+			drop := g.alterTable(current.name, dropColumnAction{column: r.current.name})
 			if heldBack(g.config, drop) {
 				// A CHECK is compared on its own
-				added := *desiredColumn
+				added := *r.desired
 				added.check = nil
 				add, err := g.addColumn(added, true, columnPosition{})
 				if err != nil {
-					return nil, nil, err
+					return nil, err
 				}
-				ddls = append(ddls, skippedStatements([]statement{drop, g.alterTable(desired.name, add)})...)
-				heldBackColumns[desiredColumn.name.Name] = currentColumn
+				ddls = append(ddls, skippedStatements([]statement{drop, g.alterTable(current.name, add)})...)
+				g.heldBackColumns[r.desired] = r.current
 				continue
 			}
-			ddls = append(ddls, g.releaseColumnDependents(current, currentColumn.name)...)
-			ddls = g.appendColumnChange(ddls, current.name, currentColumn.name, drop)
-			g.forgetColumn(current, currentColumn)
+			ddls = append(ddls, g.releaseColumnDependents(current, r.current.name)...)
+			ddls = g.appendColumnChange(ddls, current.name, r.current.name, drop)
+			g.forgetColumn(current, r.current)
+			if r.desired != nil {
+				slog.Warn("A column is dropped and created again to change its generation expression. Privileges on it of roles that sqldef does not manage are not restored.",
+					"table", current.name.RawString(), "column", r.current.name.Name)
+			}
 		}
 	}
-	return ddls, heldBackColumns, nil
+	return ddls, nil
 }
 
 // appendGeneratedColumnExpression appends the statement that changes the expression of a generated
@@ -198,14 +300,25 @@ func without[T any](items []T, drop func(T) bool, dropped func(T)) []T {
 	return kept
 }
 
-// releaseColumnDependents drops the policies of a table that read a column and the foreign keys of
-// other columns that reference it, which PostgreSQL does not drop along with the column
+// releaseColumnDependents drops the policies and the triggers that read a column of a table and the
+// foreign keys that reference it, which PostgreSQL does not drop along with the column
 func (g *Generator) releaseColumnDependents(table *Table, column Ident) []statement {
 	var ddls []statement
-	table.policies = without(table.policies, func(policy Policy) bool {
-		return g.exprReadsColumn(policy.using, column) || g.exprReadsColumn(policy.withCheck, column)
-	}, func(policy Policy) {
-		ddls = append(ddls, dropPolicyStatement{d: g.dialect, name: policy.name, table: table.name})
+	for _, other := range g.currentTables {
+		reads := func(expr parser.Expr) bool {
+			return expr != nil && (other == table && g.exprReadsColumn(expr, column) || g.queryReadsColumn(expr, table.name, column))
+		}
+		other.policies = without(other.policies, func(policy Policy) bool { return reads(policy.using) || reads(policy.withCheck) }, func(policy Policy) {
+			ddls = append(ddls, dropPolicyStatement{d: g.dialect, name: policy.name, table: other.name})
+		})
+	}
+	g.currentTriggers = without(g.currentTriggers, func(trigger *Trigger) bool {
+		return g.qualifiedNamesEqual(trigger.tableName, table.name) && (g.exprReadsColumn(trigger.when, column) || slices.ContainsFunc(trigger.event, func(event TriggerEvent) bool {
+			return slices.ContainsFunc(event.columns, func(name Ident) bool { return g.identsEqual(name, column) })
+		}))
+	}, func(trigger *Trigger) {
+		ddls = append(ddls, dropTriggerStatement{d: g.dialect, name: trigger.name, table: trigger.tableName})
+		g.forgetComments("OBJECT_TRIGGER", table.name, trigger.name.Name)
 	})
 	primaryKey := table.PrimaryKey()
 	referencesColumn := func(foreignKey ForeignKey) bool {
@@ -287,7 +400,7 @@ func (g *Generator) forgetComments(objectType string, table QualifiedName, name 
 		switch objectType {
 		case "OBJECT_COLUMN":
 			return g.qualifiedNamesEqual(QualifiedName{Schema: parts[0], Name: parts[1]}, table) && g.identsEqual(parts[2], name)
-		case "OBJECT_CONSTRAINT":
+		case "OBJECT_CONSTRAINT", "OBJECT_TRIGGER":
 			return g.identsEqual(parts[0], name) && g.qualifiedNamesEqual(QualifiedName{Schema: parts[1], Name: parts[2]}, table)
 		case "OBJECT_INDEX":
 			return g.qualifiedNamesEqual(QualifiedName{Schema: parts[0], Name: parts[1]}, QualifiedName{Schema: table.Schema, Name: name})

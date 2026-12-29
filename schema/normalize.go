@@ -380,34 +380,6 @@ func normalizeTrimFunction(e *parser.FuncExpr, exprs parser.SelectExprs) (parser
 	}
 }
 
-// expandVariadicArray returns the arguments of a call with the array of its VARIADIC argument
-// expanded. PostgreSQL writes jsonb_extract_path(j, 'a', 'b') as jsonb_extract_path(j, VARIADIC
-// ARRAY['a', 'b']), and the parser drops the VARIADIC. These are the functions of pg_catalog it does
-// so for: a VARIADIC "any" keeps its arguments, for which an array means something else.
-func expandVariadicArray(call *parser.FuncExpr, args parser.SelectExprs) parser.SelectExprs {
-	if !call.Qualifier.IsEmpty() && !parser.IsPgCatalog(call.Qualifier) || len(args) == 0 {
-		return args
-	}
-	switch strings.ToLower(call.Name.Name) {
-	case "json_extract_path", "json_extract_path_text", "jsonb_extract_path", "jsonb_extract_path_text":
-	default:
-		return args
-	}
-	last, ok := args[len(args)-1].(*parser.AliasedExpr)
-	if !ok {
-		return args
-	}
-	array, ok := last.Expr.(*parser.ArrayConstructor)
-	if !ok {
-		return args
-	}
-	expanded := slices.Clone(args[:len(args)-1])
-	for _, element := range array.Elements {
-		expanded = append(expanded, &parser.AliasedExpr{Expr: element})
-	}
-	return expanded
-}
-
 // forComparison is on when comparing and off when generating DDL; see normalizeComparisonExpr.
 func normalizeCheckExprWith(expr parser.Expr, mode GeneratorMode, forComparison bool) parser.Expr {
 	recur := func(expr parser.Expr, mode GeneratorMode) parser.Expr {
@@ -574,9 +546,6 @@ func normalizeCheckExprWith(expr parser.Expr, mode GeneratorMode, forComparison 
 			}
 			return arg
 		})
-		if mode == GeneratorModePostgres && forComparison {
-			normalizedExprs = expandVariadicArray(e, normalizedExprs)
-		}
 		if normalized, ok := normalizeTrimFunction(e, normalizedExprs); ok {
 			return normalized
 		}
@@ -608,13 +577,18 @@ func normalizeCheckExprWith(expr parser.Expr, mode GeneratorMode, forComparison 
 		recurUnwrapped := func(expr parser.Expr) parser.Expr {
 			return unwrapParenExpr(recur(expr, mode))
 		}
-		return &parser.CaseExpr{
+		normalized := &parser.CaseExpr{
 			Expr: recurUnwrapped(e.Expr),
 			Whens: util.TransformSlice(e.Whens, func(when *parser.When) *parser.When {
 				return &parser.When{Cond: recurUnwrapped(when.Cond), Val: recurUnwrapped(when.Val)}
 			}),
 			Else: recurUnwrapped(e.Else),
 		}
+		// PostgreSQL writes a CASE without ELSE with ELSE NULL::type
+		if mode == GeneratorModePostgres && forComparison && isNullConstant(normalized.Else) {
+			normalized.Else = nil
+		}
+		return normalized
 	case *parser.SubstrExpr:
 		name := e.Name
 		if aliased, ok := name.(*parser.AliasedExpr); ok {
@@ -629,7 +603,7 @@ func normalizeCheckExprWith(expr parser.Expr, mode GeneratorMode, forComparison 
 		normalizedElements := util.TransformSlice(e.Elements, func(elem parser.Expr) parser.Expr {
 			return recur(elem, mode)
 		})
-		return &parser.ArrayConstructor{Elements: normalizedElements}
+		return &parser.ArrayConstructor{Elements: normalizedElements, Variadic: e.Variadic}
 	case *parser.IsExpr:
 		return &parser.IsExpr{
 			Operator: e.Operator,
@@ -710,6 +684,15 @@ func normalizeCheckExprWith(expr parser.Expr, mode GeneratorMode, forComparison 
 		// For all other expression types (literals, etc.), return as-is
 		return expr
 	}
+}
+
+// isNullConstant reports whether an expression is NULL or NULL::type
+func isNullConstant(expr parser.Expr) bool {
+	if cast, ok := expr.(*parser.CastExpr); ok {
+		expr = cast.Expr
+	}
+	_, isNull := expr.(*parser.NullVal)
+	return isNull
 }
 
 // atTimeZoneFromTimezoneCall converts a PostgreSQL timezone(zone, ts) call into
@@ -1190,14 +1173,8 @@ func normalizeExpr(expr parser.Expr, mode GeneratorMode) parser.Expr {
 		}
 		normalizedElse := normalizeExpr(e.Else, mode)
 		// PostgreSQL adds ELSE NULL to CASE expressions, normalize it away
-		if _, ok := normalizedElse.(*parser.NullVal); ok {
+		if isNullConstant(normalizedElse) {
 			normalizedElse = nil
-		}
-		// Also handle ELSE NULL::type (cast to null)
-		if castExpr, ok := normalizedElse.(*parser.CastExpr); ok {
-			if _, isNull := castExpr.Expr.(*parser.NullVal); isNull {
-				normalizedElse = nil
-			}
 		}
 		return &parser.CaseExpr{
 			Expr:  normalizeExpr(e.Expr, mode),
@@ -2088,6 +2065,7 @@ func normalizeViewColumnsFromDefinition(def parser.SelectStatement, mode Generat
 // PostgreSQL stores certain operators in a canonical form:
 // - LIKE is stored as ~~
 // - NOT LIKE is stored as !~~
+// - ILIKE and NOT ILIKE are stored as ~~* and !~~*
 // - != is stored as <>
 func normalizeOperator(op string, mode GeneratorMode) string {
 	op = strings.ToLower(op)
@@ -2098,6 +2076,10 @@ func normalizeOperator(op string, mode GeneratorMode) string {
 			return "~~"
 		case "not like":
 			return "!~~"
+		case "ilike":
+			return "~~*"
+		case "not ilike":
+			return "!~~*"
 		case "!=":
 			return "<>"
 		}

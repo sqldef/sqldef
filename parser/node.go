@@ -3152,7 +3152,12 @@ func (node *FuncExpr) Format(buf *nodeBuffer) {
 	if !node.Qualifier.IsEmpty() && !buf.omitsSchema(node.Qualifier) {
 		buf.Printf("%v.", node.Qualifier)
 	}
-	formatFuncName(buf, node.Name)
+	if buf.postgresQuotes && len(node.Exprs) == 2 && FoldASCII(node.Name.Name) == "position" {
+		// Unquoted, position takes no argument list but (substring IN string)
+		buf.Printf(`"position"`)
+	} else {
+		formatFuncName(buf, node.Name)
+	}
 	// The first argument of a sequence function is a regclass constant
 	if buf.comparisonKey && len(node.Exprs) > 0 {
 		switch FoldASCII(node.Name.Name) {
@@ -4147,9 +4152,14 @@ mustEscape:
 
 type ArrayConstructor struct {
 	Elements Exprs
+	// Variadic is set on the VARIADIC argument of a function call
+	Variadic bool
 }
 
 func (node *ArrayConstructor) Format(buf *nodeBuffer) {
+	if node.Variadic {
+		buf.Printf("VARIADIC ")
+	}
 	buf.Printf("ARRAY[%v]", node.Elements)
 }
 

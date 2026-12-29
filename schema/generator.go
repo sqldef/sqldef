@@ -112,6 +112,10 @@ type Generator struct {
 	desiredTriggers []*Trigger
 	currentTriggers []*Trigger
 
+	// heldBackColumns are the current columns, by the desired ones, that keep their generation
+	// expression, or the lack of one, as enable_drop holds the change back
+	heldBackColumns map[*Column]*Column
+
 	desiredEvents []*Event
 	currentEvents []*Event
 
@@ -266,6 +270,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 		algorithm:           config.Algorithm,
 		lock:                config.Lock,
 		config:              config,
+		heldBackColumns:     make(map[*Column]*Column),
 		handledForeignKeys:  make(map[string]bool),
 		droppedTables:       make(map[string]bool),
 		droppedColumns:      make(map[string]bool),
@@ -324,6 +329,13 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 
 	// bulkAlter fuses per-table ALTER TABLE actions when --bulk-alter is set (MySQL only).
 	bulkAlter := newAlterBundler(g, g.config.BulkAlter && g.mode == GeneratorModeMysql)
+
+	if g.mode == GeneratorModePostgres {
+		var err error
+		if interDDLs, err = g.releasePostgresGeneratedColumns(desiredDDLs); err != nil {
+			return nil, err
+		}
+	}
 
 	// Incrementally examine desiredDDLs
 	for _, ddl := range desiredDDLs {
@@ -1132,15 +1144,7 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 	ddls := []statement{}
 	mergedIndexes := desired.table.indexes
 	var indexPlan *postgresIndexMatchPlan
-	var heldBackColumns map[string]*Column
 	if g.mode == GeneratorModePostgres {
-		table := g.findTableByName(g.currentTables, currentTable.name)
-		var err error
-		ddls, heldBackColumns, err = g.releasePostgresGeneratedColumns(table, &desired.table)
-		if err != nil {
-			return nil, nil, err
-		}
-		currentTable = *table
 		g.postgresCheckMatchPlan(&currentTable, &desired.table)
 		indexPlan = g.postgresTableIndexPlan(&currentTable)
 		mergedIndexes = slices.Clone(desired.table.indexes)
@@ -1160,7 +1164,7 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 	for _, desiredColumnPtr := range desiredColumns {
 		// deep copy to avoid modifying the original
 		desiredColumn := *desiredColumnPtr
-		if kept, ok := heldBackColumns[desiredColumn.name.Name]; ok {
+		if kept, ok := g.heldBackColumns[desiredColumnPtr]; ok {
 			desiredColumn = keepHeldBackColumn(*kept, desiredColumn)
 		}
 
@@ -1300,7 +1304,7 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 				// Regular column addition (not a rename)
 				if g.mode == GeneratorModePostgres && desiredColumn.check != nil {
 					plan := g.postgresCheckMatchPlan(&currentTable, &desired.table)
-					if !g.postgresColumnCheckCanBeAddedInline(plan, desiredColumn.name) {
+					if !g.postgresColumnCheckCanBeAddedInline(plan, &currentTable, &desired.table, desiredColumn.name) {
 						desiredColumn.check = nil
 					}
 				}
@@ -2826,6 +2830,11 @@ func (g *Generator) viewKey(view *View) string {
 // from the table or in its subqueries, joins USING it or naturally there, selects * there, or reads
 // a whole row of the table
 func (g *Generator) viewReadsColumn(view *View, table QualifiedName, column Ident) bool {
+	return g.queryReadsColumn(view.definition, table, column)
+}
+
+// queryReadsColumn is viewReadsColumn for a query, or for an expression that holds queries
+func (g *Generator) queryReadsColumn(query parser.SQLNode, table QualifiedName, column Ident) bool {
 	// An unqualified name of the table reads its whole row unless it has a column of that name
 	var columnNames []Ident
 	if current := g.findTableByName(g.currentTables, table); current != nil {
@@ -2908,7 +2917,7 @@ func (g *Generator) viewReadsColumn(view *View, table QualifiedName, column Iden
 		}
 		visitChildren(v, func(child reflect.Value) { visit(child, names, inScope, own) })
 	}
-	visit(reflect.ValueOf(view.definition), nil, false, false)
+	visit(reflect.ValueOf(query), nil, false, false)
 	return reads
 }
 
@@ -5611,10 +5620,11 @@ func (g *Generator) postgresCheckNeedsAdd(plan *postgresCheckMatchPlan, desiredI
 	return currentIndex < 0 || !g.areSameCheckDefinition(plan.current[currentIndex].check, plan.desired[desiredIndex].check)
 }
 
-func (g *Generator) postgresColumnCheckCanBeAddedInline(plan *postgresCheckMatchPlan, columnName Ident) bool {
+func (g *Generator) postgresColumnCheckCanBeAddedInline(plan *postgresCheckMatchPlan, currentTable, desiredTable *Table, columnName Ident) bool {
 	for desiredIndex, desired := range plan.desired {
 		if desired.location.isColumn && g.identsEqual(desired.location.columnName, columnName) {
-			return plan.desiredToCurrent[desiredIndex] < 0 && desired.check.constraintName.IsEmpty()
+			return plan.desiredToCurrent[desiredIndex] < 0 && desired.check.constraintName.IsEmpty() &&
+				!g.readsOtherAddedGeneratedColumn(desired.check.definition, currentTable, desiredTable, columnName)
 		}
 	}
 	panic("PostgreSQL desired column CHECK constraint not found")
@@ -5654,7 +5664,7 @@ func (g *Generator) generatePostgresCheckDDLs(currentTable, desiredTable *Table)
 				panic("PostgreSQL desired CHECK constraint column not found")
 			}
 			regularColumnAddition := desiredColumn.renamedFrom.IsEmpty() || g.findColumnByName(currentTable.columns, desiredColumn.renamedFrom) == nil
-			if regularColumnAddition && g.postgresColumnCheckCanBeAddedInline(plan, desired.location.columnName) {
+			if regularColumnAddition && g.postgresColumnCheckCanBeAddedInline(plan, currentTable, desiredTable, desired.location.columnName) {
 				continue
 			}
 		}
@@ -6892,7 +6902,11 @@ func (d dialect) formatExprQuoteAware(expr parser.Expr) string {
 		return "(" + d.formatExprQuoteAware(e.Expr) + ")"
 	case *parser.ArrayConstructor:
 		elements := util.TransformSlice(e.Elements, d.formatExprQuoteAware)
-		return "ARRAY[" + strings.Join(elements, ", ") + "]"
+		array := "ARRAY[" + strings.Join(elements, ", ") + "]"
+		if e.Variadic {
+			return "VARIADIC " + array
+		}
+		return array
 	case parser.ValTuple:
 		elements := util.TransformSlice(e, d.formatExprQuoteAware)
 		return "(" + strings.Join(elements, ", ") + ")"
@@ -6906,7 +6920,11 @@ func (d dialect) formatExprQuoteAware(expr parser.Expr) string {
 		if (e.All || e.Any) && parser.NeedsAnyAllParens(e.Right) {
 			return result + "(" + d.formatExprQuoteAware(e.Right) + ")"
 		}
-		return result + d.formatExprQuoteAware(e.Right)
+		result += d.formatExprQuoteAware(e.Right)
+		if e.Escape != nil {
+			result += " ESCAPE " + d.formatExprQuoteAware(e.Escape)
+		}
+		return result
 	case *parser.AndExpr:
 		return d.formatExprQuoteAware(e.Left) + " AND " + d.formatExprQuoteAware(e.Right)
 	case *parser.OrExpr:
@@ -6943,7 +6961,7 @@ func (d dialect) formatExprQuoteAware(expr parser.Expr) string {
 		funcName := strings.ToLower(e.Name.Name)
 		return funcName + "(" + strings.Join(args, ", ") + ")"
 	case *parser.RangeCond:
-		return d.formatExprQuoteAware(e.Left) + " BETWEEN " + d.formatExprQuoteAware(e.From) + " AND " + d.formatExprQuoteAware(e.To)
+		return d.formatExprQuoteAware(e.Left) + " " + strings.ToUpper(e.Operator) + " " + d.formatExprQuoteAware(e.From) + " AND " + d.formatExprQuoteAware(e.To)
 	case *parser.CaseExpr:
 		var result string
 		result = "CASE"

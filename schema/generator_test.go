@@ -597,7 +597,7 @@ func TestPostgresCheckConstraintInvariantPanics(t *testing.T) {
 	t.Run("missing desired check", func(t *testing.T) {
 		generator := &Generator{dialect: dialect{mode: GeneratorModePostgres}}
 		assert.PanicsWithValue(t, "PostgreSQL desired column CHECK constraint not found", func() {
-			generator.postgresColumnCheckCanBeAddedInline(&postgresCheckMatchPlan{}, parser.NewIdent("amount", false))
+			generator.postgresColumnCheckCanBeAddedInline(&postgresCheckMatchPlan{}, &Table{}, &Table{}, parser.NewIdent("amount", false))
 		})
 	})
 

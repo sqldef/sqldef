@@ -4746,6 +4746,7 @@ default_value_expression:
   }
 | variadic_opt array_constructor
   {
+    $2.Variadic = bool($1)
     $$ = $2
   }
 | default_value_expression TYPECAST simple_convert_type array_opt
@@ -7884,6 +7885,7 @@ value_expression:
 | function_call_conflict
 | variadic_opt array_constructor
   {
+    $2.Variadic = bool($1)
     $$ = $2
   }
 | CURRENT_USER

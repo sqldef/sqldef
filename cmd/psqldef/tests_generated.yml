@@ -275,6 +275,7 @@ GeneratedColumnExpressions:
       v varchar(50),
       ts timestamp,
       js json,
+      j jsonb,
       sum numeric GENERATED ALWAYS AS (a + n * 2) STORED,
       digest text GENERATED ALWAYS AS (md5(COALESCE(t, '') || '|' || COALESCE(v, ''))) STORED,
       search tsvector GENERATED ALWAYS AS (setweight(to_tsvector('english', coalesce(t, '')), 'A') || to_tsvector('simple'::regconfig, v)) STORED,
@@ -283,7 +284,11 @@ GeneratedColumnExpressions:
       listed_array boolean GENERATED ALWAYS AS ((v)::text = ANY ((ARRAY['a'::character varying, 'b'::character varying])::text[])) STORED,
       ts_year integer GENERATED ALWAYS AS (EXTRACT(YEAR FROM ts)) STORED,
       doubled integer GENERATED ALWAYS AS (public.doubled(a)) STORED,
-      js_path text GENERATED ALWAYS AS (json_extract_path_text(js, 'a', 'b')) STORED
+      js_path text GENERATED ALWAYS AS (json_extract_path_text(js, 'a', 'b')) STORED,
+      size text GENERATED ALWAYS AS (CASE WHEN a > 5 THEN 'large' END) STORED,
+      escaped boolean GENERATED ALWAYS AS (t LIKE 'a!%' ESCAPE '!') STORED,
+      jsonb_default jsonb GENERATED ALWAYS AS (COALESCE(j, '{"b":1, "a":2}')) STORED,
+      jsonb_first jsonb GENERATED ALWAYS AS (jsonb_path_query_first(j, '$.a [*] ? (@.b > 1)')) STORED
     );
 
 ChangeVirtualGeneratedColumn:
@@ -377,3 +382,247 @@ HoldBackMakingGeneratedColumnRegular:
   up: |
     -- Skipped: ALTER TABLE public.docs ALTER COLUMN digest DROP EXPRESSION;
   down: ""
+
+AddCheckReadingAddedGeneratedColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (
+      price integer
+    );
+  desired: |
+    CREATE TABLE items (
+      price integer,
+      total integer GENERATED ALWAYS AS (price * 2) STORED CHECK (total > 0),
+      discount integer CHECK (discount < total)
+    );
+  up: |
+    ALTER TABLE public.items ADD COLUMN discount integer;
+    ALTER TABLE public.items ADD COLUMN total integer GENERATED ALWAYS AS (price * 2) STORED CHECK (total > 0);
+    ALTER TABLE public.items ADD CHECK (discount < total);
+  down: |
+    ALTER TABLE public.items DROP CONSTRAINT items_total_check;
+    ALTER TABLE public.items DROP CONSTRAINT items_check;
+    ALTER TABLE public.items DROP COLUMN total;
+    ALTER TABLE public.items DROP COLUMN discount;
+
+MakeColumnReadByGeneratedColumnGenerated:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (
+      price integer,
+      total integer GENERATED ALWAYS AS (price * 2) STORED,
+      double_total integer GENERATED ALWAYS AS (price * 4) STORED,
+      cost integer
+    );
+  desired: |
+    CREATE TABLE items (
+      price integer GENERATED ALWAYS AS (cost + 1) STORED,
+      total bigint GENERATED ALWAYS AS (cost * 2) STORED,
+      cost integer
+    );
+  up: |
+    ALTER TABLE public.items DROP COLUMN total;
+    ALTER TABLE public.items DROP COLUMN double_total;
+    ALTER TABLE public.items DROP COLUMN price;
+    ALTER TABLE public.items ADD COLUMN price integer GENERATED ALWAYS AS (cost + 1) STORED;
+    ALTER TABLE public.items ADD COLUMN total bigint GENERATED ALWAYS AS (cost * 2) STORED;
+  down: |
+    ALTER TABLE public.items ALTER COLUMN price DROP EXPRESSION;
+    ALTER TABLE public.items DROP COLUMN total;
+    ALTER TABLE public.items ADD COLUMN total integer GENERATED ALWAYS AS (price * 2) STORED;
+    ALTER TABLE public.items ADD COLUMN double_total integer GENERATED ALWAYS AS (price * 4) STORED;
+
+ChangeTypeOfColumnReadByGeneratedColumns:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (
+      price integer,
+      same bigint GENERATED ALWAYS AS (price + 1) STORED,
+      changed bigint GENERATED ALWAYS AS (price * 2) STORED,
+      removed bigint GENERATED ALWAYS AS (price * 4) STORED
+    );
+  desired: |
+    CREATE TABLE items (
+      price bigint,
+      same bigint GENERATED ALWAYS AS (price + 1) STORED,
+      changed bigint GENERATED ALWAYS AS (price * 3) STORED
+    );
+  up: |
+    ALTER TABLE public.items DROP COLUMN same;
+    ALTER TABLE public.items DROP COLUMN changed;
+    ALTER TABLE public.items DROP COLUMN removed;
+    ALTER TABLE public.items ALTER COLUMN price TYPE bigint;
+    ALTER TABLE public.items ADD COLUMN same bigint GENERATED ALWAYS AS (price + 1) STORED;
+    ALTER TABLE public.items ADD COLUMN changed bigint GENERATED ALWAYS AS (price * 3) STORED;
+  down: |
+    ALTER TABLE public.items DROP COLUMN same;
+    ALTER TABLE public.items DROP COLUMN changed;
+    ALTER TABLE public.items ALTER COLUMN price TYPE integer;
+    ALTER TABLE public.items ADD COLUMN same bigint GENERATED ALWAYS AS (price + 1) STORED;
+    ALTER TABLE public.items ADD COLUMN changed bigint GENERATED ALWAYS AS (price * 2) STORED;
+    ALTER TABLE public.items ADD COLUMN removed bigint GENERATED ALWAYS AS (price * 4) STORED;
+
+ChangeVirtualGeneratedColumnOfTableWithCheck:
+  legacy_ignore_quotes: false
+  min_version: "18.0"
+  current: |
+    CREATE TABLE items (
+      price integer CHECK (price > 0),
+      total integer GENERATED ALWAYS AS (price * 2) VIRTUAL
+    );
+  desired: |
+    CREATE TABLE items (
+      price integer CHECK (price > 0),
+      total integer GENERATED ALWAYS AS (price * 3) VIRTUAL
+    );
+  up: |
+    ALTER TABLE public.items DROP COLUMN total;
+    ALTER TABLE public.items ADD COLUMN total integer GENERATED ALWAYS AS (price * 3) VIRTUAL;
+  down: |
+    ALTER TABLE public.items DROP COLUMN total;
+    ALTER TABLE public.items ADD COLUMN total integer GENERATED ALWAYS AS (price * 2) VIRTUAL;
+
+RecreateGeneratedColumnReadByTriggers:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE FUNCTION noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TABLE items (
+      price integer,
+      total integer GENERATED ALWAYS AS (price * 2) STORED
+    );
+    CREATE TRIGGER items_changed AFTER UPDATE ON items FOR EACH ROW WHEN (OLD.total IS DISTINCT FROM NEW.total) EXECUTE FUNCTION noop();
+    CREATE TRIGGER items_updated AFTER UPDATE OF price ON items FOR EACH ROW EXECUTE FUNCTION noop();
+    COMMENT ON TRIGGER items_changed ON items IS 'total changed';
+  desired: |
+    CREATE FUNCTION noop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+    CREATE TABLE items (
+      price integer,
+      total bigint GENERATED ALWAYS AS (price * 3) STORED
+    );
+    CREATE TRIGGER items_changed AFTER UPDATE ON items FOR EACH ROW WHEN (OLD.total IS DISTINCT FROM NEW.total) EXECUTE FUNCTION noop();
+    CREATE TRIGGER items_updated AFTER UPDATE OF price ON items FOR EACH ROW EXECUTE FUNCTION noop();
+    COMMENT ON TRIGGER items_changed ON items IS 'total changed';
+  up: |
+    DROP TRIGGER items_changed ON public.items;
+    ALTER TABLE public.items DROP COLUMN total;
+    ALTER TABLE public.items ADD COLUMN total bigint GENERATED ALWAYS AS (price * 3) STORED;
+    CREATE TRIGGER items_changed after update ON public.items FOR EACH ROW WHEN (OLD.total is distinct from NEW.total) EXECUTE FUNCTION noop();
+    COMMENT ON TRIGGER items_changed ON public.items IS 'total changed';
+  down: |
+    DROP TRIGGER items_changed ON public.items;
+    ALTER TABLE public.items DROP COLUMN total;
+    ALTER TABLE public.items ADD COLUMN total integer GENERATED ALWAYS AS (price * 2) STORED;
+    CREATE TRIGGER items_changed after update ON public.items FOR EACH ROW WHEN (OLD.total is distinct from NEW.total) EXECUTE FUNCTION noop();
+    COMMENT ON TRIGGER items_changed ON public.items IS 'total changed';
+
+RecreateGeneratedColumnReadByPolicyOfAnotherTable:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (
+      id integer,
+      price integer,
+      total integer GENERATED ALWAYS AS (price * 2) STORED
+    );
+    CREATE TABLE orders (
+      item_id integer,
+      total integer
+    );
+    ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY orders_priced ON orders FOR SELECT USING (EXISTS (SELECT 1 FROM items WHERE items.id = orders.item_id AND items.total > 0));
+    CREATE POLICY orders_own ON orders FOR SELECT USING (total > 0);
+  desired: |
+    CREATE TABLE items (
+      id integer,
+      price integer,
+      total bigint GENERATED ALWAYS AS (price * 3) STORED
+    );
+    CREATE TABLE orders (
+      item_id integer,
+      total integer
+    );
+    ALTER TABLE orders ENABLE ROW LEVEL SECURITY;
+    CREATE POLICY orders_priced ON orders FOR SELECT USING (EXISTS (SELECT 1 FROM items WHERE items.id = orders.item_id AND items.total > 0));
+    CREATE POLICY orders_own ON orders FOR SELECT USING (total > 0);
+  up: |
+    DROP POLICY orders_priced ON public.orders;
+    ALTER TABLE public.items DROP COLUMN total;
+    ALTER TABLE public.items ADD COLUMN total bigint GENERATED ALWAYS AS (price * 3) STORED;
+    CREATE POLICY orders_priced ON orders FOR SELECT USING (EXISTS (SELECT 1 FROM items WHERE items.id = orders.item_id AND items.total > 0));
+  down: |
+    DROP POLICY orders_priced ON public.orders;
+    ALTER TABLE public.items DROP COLUMN total;
+    ALTER TABLE public.items ADD COLUMN total integer GENERATED ALWAYS AS (price * 2) STORED;
+    CREATE POLICY orders_priced ON orders FOR SELECT USING (EXISTS (SELECT 1 FROM items WHERE items.id = orders.item_id AND items.total > 0));
+
+RenameTableAndRecreateItsGeneratedColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items /* @renamed from=goods */ (
+      price integer,
+      total integer GENERATED ALWAYS AS (price * 2) STORED,
+      CONSTRAINT total_key UNIQUE (total)
+    );
+    CREATE TABLE refs (
+      total bigint,
+      CONSTRAINT refs_total_fkey FOREIGN KEY (total) REFERENCES items (total)
+    );
+    COMMENT ON COLUMN items.total IS 'total';
+  desired: |
+    CREATE TABLE goods /* @renamed from=items */ (
+      price integer,
+      total bigint GENERATED ALWAYS AS (price * 3) STORED,
+      CONSTRAINT total_key UNIQUE (total)
+    );
+    CREATE TABLE refs (
+      total bigint,
+      CONSTRAINT refs_total_fkey FOREIGN KEY (total) REFERENCES goods (total)
+    );
+    COMMENT ON COLUMN goods.total IS 'total';
+  up: |
+    ALTER TABLE public.refs DROP CONSTRAINT refs_total_fkey;
+    ALTER TABLE public.items DROP COLUMN total;
+    ALTER TABLE public.items RENAME TO goods;
+    ALTER TABLE public.goods ADD COLUMN total bigint GENERATED ALWAYS AS (price * 3) STORED;
+    ALTER TABLE public.goods ADD CONSTRAINT total_key UNIQUE (total);
+    COMMENT ON COLUMN public.goods.total IS 'total';
+    ALTER TABLE public.refs ADD CONSTRAINT refs_total_fkey FOREIGN KEY (total) REFERENCES public.goods (total);
+  down: |
+    ALTER TABLE public.refs DROP CONSTRAINT refs_total_fkey;
+    ALTER TABLE public.goods DROP COLUMN total;
+    ALTER TABLE public.goods RENAME TO items;
+    ALTER TABLE public.items ADD COLUMN total integer GENERATED ALWAYS AS (price * 2) STORED;
+    ALTER TABLE public.items ADD CONSTRAINT total_key UNIQUE (total);
+    COMMENT ON COLUMN public.items.total IS 'total';
+    ALTER TABLE public.refs ADD CONSTRAINT refs_total_fkey FOREIGN KEY (total) REFERENCES public.items (total);
+
+AddGeneratedColumnsWithEveryPartOfTheirExpressions:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (
+      price integer,
+      name text,
+      js json
+    );
+  desired: |
+    CREATE TABLE items (
+      price integer,
+      name text,
+      js json,
+      outside boolean GENERATED ALWAYS AS (price NOT BETWEEN 1 AND 5) STORED,
+      matched boolean GENERATED ALWAYS AS (name LIKE 'a!%' ESCAPE '!') STORED,
+      size text GENERATED ALWAYS AS (CASE WHEN price > 5 THEN 'large' END) STORED,
+      position integer GENERATED ALWAYS AS (POSITION(('x') IN (name))) STORED,
+      path text GENERATED ALWAYS AS (json_extract_path_text(js, VARIADIC ARRAY['a', 'b'])) STORED
+    );
+  up: |
+    ALTER TABLE public.items ADD COLUMN outside boolean GENERATED ALWAYS AS (price NOT BETWEEN 1 AND 5) STORED;
+    ALTER TABLE public.items ADD COLUMN matched boolean GENERATED ALWAYS AS (name like 'a!%' ESCAPE '!') STORED;
+    ALTER TABLE public.items ADD COLUMN size text GENERATED ALWAYS AS (CASE WHEN price > 5 THEN 'large' END) STORED;
+    ALTER TABLE public.items ADD COLUMN position integer GENERATED ALWAYS AS (position(('x') in (name))) STORED;
+    ALTER TABLE public.items ADD COLUMN path text GENERATED ALWAYS AS (json_extract_path_text(js, VARIADIC ARRAY['a', 'b'])) STORED;
+  down: |
+    ALTER TABLE public.items DROP COLUMN path;
+    ALTER TABLE public.items DROP COLUMN position;
+    ALTER TABLE public.items DROP COLUMN size;
+    ALTER TABLE public.items DROP COLUMN matched;
+    ALTER TABLE public.items DROP COLUMN outside;
