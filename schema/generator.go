@@ -130,8 +130,8 @@ type Generator struct {
 
 	droppedForEnums []enumDependent // to create again with an enum type
 	rewrittenTables []*Table        // which lost statistics for an enum type
-	recreatedEnums  []QualifiedName
-	keepsEnumTypes  string // why not to create any enum type again, or ""
+	recreatedEnums  []string
+	keptEnumTypes   map[string]string // the reason not to create an enum type again
 
 	desiredPartitionOfs []*CreatePartitionOf
 	currentPartitionOfs []*CreatePartitionOf
@@ -194,33 +194,35 @@ type Generator struct {
 
 // Parse argument DDLs and call `generateDDLs()`
 func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desiredSQL string, currentSQL string, config database.GeneratorConfig, defaultSchema string) ([]string, error) {
-	ddls, recreatedEnums, err := generateIdempotentDDLs(mode, sqlParser, desiredSQL, currentSQL, config, defaultSchema, "")
-	if err != nil {
-		return nil, err
-	}
-	if len(recreatedEnums) > 0 && slices.ContainsFunc(ddls, func(ddl string) bool { return !database.TransactionSupported(ddl) }) {
-		// The transaction of an enum type has to stay whole. Otherwise a failure leaves the indexes
-		// and checks dropped, and the tables without statistics.
-		return GenerateIdempotentDDLsKeepingEnumTypes(mode, sqlParser, desiredSQL, currentSQL, config, defaultSchema,
-			"This run creates an index concurrently, which ends the transaction. Run again after it.")
-	}
-	for _, name := range recreatedEnums {
-		slog.Warn("An enum type is created again to remove or reorder its values. Connections with prepared statements on its columns have to be opened again.",
-			"type", name.RawString())
-	}
-	return ddls, nil
-}
-
-// GenerateIdempotentDDLsKeepingEnumTypes is GenerateIdempotentDDLs without creating an enum type
-// again, for which it warns with the reason
-func GenerateIdempotentDDLsKeepingEnumTypes(mode GeneratorMode, sqlParser database.Parser, desiredSQL string, currentSQL string, config database.GeneratorConfig, defaultSchema string, reason string) ([]string, error) {
-	ddls, _, err := generateIdempotentDDLs(mode, sqlParser, desiredSQL, currentSQL, config, defaultSchema, reason)
+	ddls, _, err := GenerateIdempotentDDLsKeepingEnumTypes(mode, sqlParser, desiredSQL, currentSQL, config, defaultSchema, nil)
 	return ddls, err
 }
 
-// generateIdempotentDDLs also returns the enum types that the DDLs create again, which it does not
-// do if keepsEnumTypes has a reason
-func generateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desiredSQL string, currentSQL string, config database.GeneratorConfig, defaultSchema string, keepsEnumTypes string) ([]string, []QualifiedName, error) {
+// GenerateIdempotentDDLsKeepingEnumTypes is GenerateIdempotentDDLs without creating the enum types
+// again that are kept, by the reason to warn with. It also returns those that the DDLs create again.
+func GenerateIdempotentDDLsKeepingEnumTypes(mode GeneratorMode, sqlParser database.Parser, desiredSQL string, currentSQL string, config database.GeneratorConfig, defaultSchema string, kept map[string]string) ([]string, []string, error) {
+	ddls, recreated, err := generateIdempotentDDLs(mode, sqlParser, desiredSQL, currentSQL, config, defaultSchema, kept)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(recreated) > 0 && slices.ContainsFunc(ddls, func(ddl string) bool { return !database.TransactionSupported(ddl) }) {
+		// The transaction of an enum type has to stay whole. Otherwise a failure leaves the indexes
+		// and checks dropped, and the tables without statistics.
+		all := map[string]string{}
+		maps.Copy(all, kept)
+		for _, name := range recreated {
+			all[name] = "This run creates an index concurrently, which ends the transaction. Run again after it."
+		}
+		return generateIdempotentDDLs(mode, sqlParser, desiredSQL, currentSQL, config, defaultSchema, all)
+	}
+	for _, name := range recreated {
+		slog.Warn("An enum type is created again to remove or reorder its values. Connections with prepared statements on its columns have to be opened again.",
+			"type", name)
+	}
+	return ddls, recreated, nil
+}
+
+func generateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desiredSQL string, currentSQL string, config database.GeneratorConfig, defaultSchema string, keptEnumTypes map[string]string) ([]string, []string, error) {
 	// TODO: invalidate duplicated tables, columns
 	desiredDDLs, err := ParseDDLs(mode, sqlParser, desiredSQL, defaultSchema)
 	if err != nil {
@@ -298,7 +300,7 @@ func generateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 		algorithm:           config.Algorithm,
 		lock:                config.Lock,
 		config:              config,
-		keepsEnumTypes:      keepsEnumTypes,
+		keptEnumTypes:       keptEnumTypes,
 		handledForeignKeys:  make(map[string]bool),
 		droppedTables:       make(map[string]bool),
 		droppedColumns:      make(map[string]bool),

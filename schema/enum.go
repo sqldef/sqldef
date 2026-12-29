@@ -198,8 +198,8 @@ const (
 // prepare returns why the type is not created again, or "", which spares the run from failing.
 // values are those of the current type under their names after this run.
 func (r *enumRecreation) prepare(values []string) string {
-	if r.keepsEnumTypes != "" {
-		return r.keepsEnumTypes
+	if reason, kept := r.keptEnumTypes[r.current.name.RawString()]; kept {
+		return reason
 	}
 	if r.config.DisableDdlTransaction {
 		return "A failure would leave constraints and indexes dropped without a DDL transaction."
@@ -498,7 +498,7 @@ func (r *enumRecreation) writable(table *Table, expr parser.Expr) bool {
 				return false
 			}
 			fallthrough
-		case parser.EqualStr, parser.NotEqualStr:
+		case parser.EqualStr, parser.NotEqualStr, "<>": // pgquery keeps the operator as written
 			return all(r.withoutImpliedCast(table, expr.Left, expr.Right), r.withoutImpliedCast(table, expr.Right, expr.Left))
 		case parser.InStr, parser.NotInStr:
 			tuple, ok := expr.Right.(parser.ValTuple)
@@ -577,7 +577,7 @@ func plainDefault(column *Column) *DefaultDefinition {
 }
 
 func (r *enumRecreation) run() []statement {
-	r.recreatedEnums = append(r.recreatedEnums, r.current.name)
+	r.recreatedEnums = append(r.recreatedEnums, r.current.name.RawString())
 	for _, dependent := range r.dependents {
 		r.keepName(dependent)
 	}

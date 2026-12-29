@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"log/slog"
+	"maps"
 	"os"
 	"runtime/debug"
 	"slices"
@@ -122,7 +123,7 @@ func Run(generatorMode schema.GeneratorMode, db database.Database, sqlParser dat
 		return
 	}
 
-	ddls, err := schema.GenerateIdempotentDDLs(generatorMode, sqlParser, options.DesiredDDLs, currentDDLs, options.Config, defaultSchema)
+	ddls, recreatedEnums, err := schema.GenerateIdempotentDDLsKeepingEnumTypes(generatorMode, sqlParser, options.DesiredDDLs, currentDDLs, options.Config, defaultSchema, nil)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
@@ -141,7 +142,7 @@ func Run(generatorMode schema.GeneratorMode, db database.Database, sqlParser dat
 		db = dryRunDB
 	}
 
-	err = RunDDLs(generatorMode, db, sqlParser, options, currentDDLs, ddls, database.StdoutLogger{})
+	err = RunDDLs(generatorMode, db, sqlParser, options, currentDDLs, ddls, recreatedEnums, database.StdoutLogger{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -153,20 +154,39 @@ func Run(generatorMode schema.GeneratorMode, db database.Database, sqlParser dat
 }
 
 // RunDDLs runs the DDLs generated for the options and the current schema. If PostgreSQL rejects them
-// while they create an enum type again, it applies the other changes only. The transaction is a
-// single one then, so that the database is as before.
-func RunDDLs(generatorMode schema.GeneratorMode, db database.Database, sqlParser database.Parser, options *Options, currentDDLs string, ddls []string, logger database.Logger) error {
+// while they create enum types again, it tries each of the types alone, and then the other changes
+// only. Each try is a single transaction, so that the database is as before until one succeeds.
+func RunDDLs(generatorMode schema.GeneratorMode, db database.Database, sqlParser database.Parser, options *Options, currentDDLs string, ddls []string, recreatedEnums []string, logger database.Logger) error {
 	ddlSuffix := ddlSuffixOf(generatorMode)
 	err := database.RunDDLs(db, ddls, options.BeforeApply, ddlSuffix, logger)
-	if err == nil || generatorMode != schema.GeneratorModePostgres || !isRejection(err) {
+	if err == nil || len(recreatedEnums) == 0 || !isRejection(err) {
 		return err
 	}
-	others, generateErr := schema.GenerateIdempotentDDLsKeepingEnumTypes(generatorMode, sqlParser, options.DesiredDDLs, currentDDLs, options.Config, db.GetDefaultSchema(),
-		"PostgreSQL rejected the migration with it: "+err.Error())
-	if generateErr != nil || slices.Equal(others, ddls) {
-		return err
+
+	const reason = "PostgreSQL rejected the migration that creates it again: "
+	kept := map[string]string{}
+	for _, name := range recreatedEnums {
+		kept[name] = reason + err.Error()
 	}
-	return database.RunDDLs(db, others, options.BeforeApply, ddlSuffix, logger)
+	try := func(kept map[string]string) error {
+		ddls, _, err := schema.GenerateIdempotentDDLsKeepingEnumTypes(generatorMode, sqlParser, options.DesiredDDLs, currentDDLs, options.Config, db.GetDefaultSchema(), kept)
+		if err != nil {
+			return err
+		}
+		return database.RunDDLs(db, ddls, options.BeforeApply, ddlSuffix, logger)
+	}
+	if len(recreatedEnums) > 1 {
+		for _, name := range recreatedEnums {
+			others := maps.Clone(kept)
+			delete(others, name)
+			err := try(others)
+			if err == nil || !isRejection(err) {
+				return err
+			}
+			kept[name] = reason + err.Error()
+		}
+	}
+	return try(kept)
 }
 
 // isRejection reports whether PostgreSQL rejected a statement for what it does, rather than for the

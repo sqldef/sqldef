@@ -152,6 +152,18 @@ func TestPsqldefEnumRecreationWithWhatPgqueryDrops(t *testing.T) {
 	}
 }
 
+func TestPsqldefEnumRecreationThroughPgquery(t *testing.T) {
+	t.Setenv("PSQLDEF_PARSER", "")
+	resetTestDatabase()
+	const tables = "CREATE TABLE t (id bigint, m mood DEFAULT 'ok', CONSTRAINT c CHECK (m <> 'ok' OR id > 0)); CREATE TABLE z (a int) USING heap;"
+	mustPgExec(testDatabaseName, "CREATE TYPE mood AS ENUM ('sad', 'ok');"+tables)
+	out, warnings := applyEnumSchema(t, "CREATE TYPE mood AS ENUM ('ok');"+tables, database.GeneratorConfig{})
+	assert.Contains(t, warnings, "using pgquery fallback")
+	assert.Contains(t, out, "\nCREATE TYPE")
+	out, _ = applyEnumSchema(t, "CREATE TYPE mood AS ENUM ('ok');"+tables, database.GeneratorConfig{})
+	assert.Equal(t, nothingModified, out)
+}
+
 func TestPsqldefEnumRecreationWithSearchPath(t *testing.T) {
 	resetTestDatabase()
 	const table = "CREATE TABLE t (label text DEFAULT ('ok'::public.mood)::text); "
@@ -216,10 +228,23 @@ func TestPsqldefEnumRecreationThatPostgresRejects(t *testing.T) {
 			assert.Contains(t, out, "ROLLBACK;")
 			assert.Contains(t, out, "-- Skipped: CREATE TYPE")
 			assert.Contains(t, out, "ADD COLUMN note text;\nCOMMIT;")
-			assert.Contains(t, warnings, "PostgreSQL rejected the migration with it")
+			assert.Contains(t, warnings, "PostgreSQL rejected the migration that creates it again")
 			assert.Contains(t, warnings, test.reason)
 		})
 	}
+}
+
+func TestPsqldefEnumRecreationNextToOneThatPostgresRejects(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE TYPE kind AS ENUM ('a', 'b'); CREATE TABLE t (m mood DEFAULT 'sad', k kind);")
+
+	desired := "CREATE TYPE mood AS ENUM ('ok'); CREATE TYPE kind AS ENUM ('b'); CREATE TABLE t (m mood DEFAULT 'sad', k kind);"
+	out, warnings := applyEnumSchema(t, desired, database.GeneratorConfig{})
+	assert.Contains(t, out, "-- Skipped: CREATE TYPE public.mood")
+	assert.True(t, strings.HasSuffix(out, "COMMIT;\n"), out)
+	assert.Contains(t, warnings, "rejected the migration that creates it again")
+	out, _ = applyEnumSchema(t, desired, database.GeneratorConfig{})
+	assert.NotContains(t, out, "kind")
 }
 
 func TestPsqldefEnumRecreationOfTypesInOneCheck(t *testing.T) {
