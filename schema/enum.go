@@ -216,6 +216,9 @@ func (r *enumRecreation) prepare(values []string) (string, error) {
 	if len(r.leaving) > 0 {
 		return r.leaving[0] + " still has the type before this run. Run again after it.", nil
 	}
+	if name := r.nameInOtherCase(); r.legacyIgnoreQuotes && name != "" {
+		return "The schema file has " + name + " in another case than the database, where legacy_ignore_quotes cannot restore its defaults and constraints.", nil
+	}
 	for _, dependent := range r.dependents {
 		if dependent.name.IsEmpty() {
 			return "A constraint or an index without a name in " + dependent.table.name.RawString() + " depends on the type.", nil
@@ -274,6 +277,41 @@ func (r *enumRecreation) prepare(values []string) (string, error) {
 	r.access = access
 	r.chooseOldName()
 	return obstacle, nil
+}
+
+// nameInOtherCase returns the name of a table with a constraint or a default to restore, or of the
+// column of the default, that the schema file has in another case, or ""
+func (r *enumRecreation) nameInOtherCase() string {
+	differs := func(name, desired Ident) bool {
+		return name.Name != desired.Name && strings.EqualFold(name.Name, desired.Name)
+	}
+	isDependent := func(table *Table, kind enumDependentKind, name Ident) bool {
+		return slices.ContainsFunc(r.dependents, func(dependent enumDependent) bool {
+			return dependent.table == table && dependent.kind == kind && dependent.name == name
+		})
+	}
+	for _, table := range r.currentTables {
+		desiredTable := r.findDesiredTable(table.name)
+		if desiredTable == nil {
+			continue
+		}
+		restores := slices.ContainsFunc(tableChecks(table), func(check *CheckDefinition) bool {
+			return isDependent(table, enumDependentCheck, check.constraintName)
+		})
+		for _, column := range getSortedColumns(table.columns) {
+			if column.defaultDef == nil || !slices.Contains(r.columns[table], column) && !isDependent(table, enumDependentDefault, column.name) {
+				continue
+			}
+			restores = true
+			if desired := r.findDesiredColumn(table.name, column.name); desired != nil && differs(column.name, desired.name) {
+				return table.name.RawString() + "." + column.name.Name
+			}
+		}
+		if restores && differs(table.name.Name, desiredTable.name.Name) {
+			return table.name.RawString()
+		}
+	}
+	return ""
 }
 
 // desiredIndex finds what a dependent index is in the desired schema
@@ -400,6 +438,12 @@ func (g *Generator) recreateIndexStatement(tableName QualifiedName, index Index)
 				if column := g.findColumnByName(table.columns, name.Name); column != nil {
 					index.columns[i].columnExpr = &parser.ColName{Name: column.name}
 				}
+			}
+		}
+		index.included = slices.Clone(index.included)
+		for i, name := range index.included {
+			if column := g.findColumnByName(table.columns, name); column != nil {
+				index.included[i] = column.name
 			}
 		}
 	}

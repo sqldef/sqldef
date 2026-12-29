@@ -554,7 +554,8 @@ func IsRejection(err error) bool {
 		return false
 	}
 	code := state.SQLState()
-	if code == "55P03" { // lock_not_available
+	switch code {
+	case "55P03", "25P03", "25P04": // the timeouts of a lock, an idle transaction and a transaction
 		return false
 	}
 	transient := []string{"08", "40", "53", "57", "58", "XX"}

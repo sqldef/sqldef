@@ -163,6 +163,9 @@ func RunDDLs(generatorMode schema.GeneratorMode, db database.Database, sqlParser
 		return err
 	}
 
+	// The settings of --before-apply must not reach the next export and run
+	db.DB().SetMaxIdleConns(0)
+
 	const reason = "PostgreSQL rejected the migration that creates it again: "
 	kept := map[string]string{}
 	for _, name := range recreatedEnums {
