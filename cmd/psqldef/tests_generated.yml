@@ -816,7 +816,13 @@ GeneratedColumnsWithLiterals:
       one boolean GENERATED ALWAYS AS (i = '1' AND (n > 1.5e3) = 't' AND f > '1.0') STORED,
       twice numeric GENERATED ALWAYS AS (n * '2') STORED,
       tagged boolean GENERATED ALWAYS AS (i = 1 AND tags && ARRAY[1, 2] AND i < 5) STORED,
-      upper_name text GENERATED ALWAYS AS (CASE WHEN name = '' THEN NULL ELSE upper(name) END) STORED
+      upper_name text GENERATED ALWAYS AS (CASE WHEN name = '' THEN NULL ELSE upper(name) END) STORED,
+      january boolean GENERATED ALWAYS AS (ts BETWEEN '2020-01-01' AND '2020-01-31') STORED,
+      listed boolean GENERATED ALWAYS AS (ts IN ('2020-1-1', '2020-1-2 10:00') AND i NOT IN (1, 2)) STORED,
+      known timestamp GENERATED ALWAYS AS (nullif(ts, '2020-01-01')) STORED,
+      capped timestamp GENERATED ALWAYS AS (CASE WHEN i > 1 THEN ts ELSE '2020-01-01' END) STORED,
+      all_tags integer[] GENERATED ALWAYS AS (coalesce(tags, '{1, 2}')) STORED,
+      search tsvector GENERATED ALWAYS AS (to_tsvector('pg_catalog.english', name)) STORED
     );
 
 SetGeneratedExpressionWithChangedConstraints:
@@ -887,3 +893,97 @@ RecreateGeneratedColumnReadByPolicyThroughView:
     ALTER TABLE public.items ADD COLUMN total integer GENERATED ALWAYS AS (price * 2) STORED;
     CREATE VIEW totals AS SELECT total FROM items;
     CREATE POLICY refs_policy ON refs USING (total IN (SELECT total FROM totals));
+
+ChangeOnlyTypeOfStoredGeneratedColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (
+      price numeric,
+      third numeric(10, 1) GENERATED ALWAYS AS (price / 3) STORED
+    );
+  desired: |
+    CREATE TABLE items (
+      price numeric,
+      third numeric(10, 4) GENERATED ALWAYS AS (price / 3) STORED
+    );
+  up: |
+    ALTER TABLE public.items DROP COLUMN third;
+    ALTER TABLE public.items ADD COLUMN third numeric(10, 4) GENERATED ALWAYS AS (price / 3) STORED;
+  down: |
+    ALTER TABLE public.items DROP COLUMN third;
+    ALTER TABLE public.items ADD COLUMN third numeric(10, 1) GENERATED ALWAYS AS (price / 3) STORED;
+
+RecreateGeneratedColumnReadByTriggerAsNew:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE FUNCTION log_total() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$;
+    CREATE TABLE items (
+      price integer,
+      "Total" integer GENERATED ALWAYS AS (price * 2) STORED
+    );
+    CREATE TRIGGER items_total AFTER UPDATE ON items FOR EACH ROW WHEN (NEW."Total" > 1) EXECUTE FUNCTION log_total();
+  desired: |
+    CREATE FUNCTION log_total() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END; $$;
+    CREATE TABLE items (
+      price integer,
+      "Total" bigint GENERATED ALWAYS AS (price * 3) STORED
+    );
+    CREATE TRIGGER items_total AFTER UPDATE ON items FOR EACH ROW WHEN (NEW."Total" > 1) EXECUTE FUNCTION log_total();
+  up: |
+    DROP TRIGGER items_total ON public.items;
+    ALTER TABLE public.items DROP COLUMN "Total";
+    ALTER TABLE public.items ADD COLUMN "Total" bigint GENERATED ALWAYS AS (price * 3) STORED;
+    CREATE TRIGGER items_total after update ON public.items FOR EACH ROW WHEN (NEW."Total" > 1) EXECUTE FUNCTION log_total();
+  down: |
+    DROP TRIGGER items_total ON public.items;
+    ALTER TABLE public.items DROP COLUMN "Total";
+    ALTER TABLE public.items ADD COLUMN "Total" integer GENERATED ALWAYS AS (price * 2) STORED;
+    CREATE TRIGGER items_total after update ON public.items FOR EACH ROW WHEN (NEW."Total" > 1) EXECUTE FUNCTION log_total();
+
+SetGeneratedExpressionWithSeparateConstraints:
+  min_version: "17"
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (
+      price integer,
+      total integer GENERATED ALWAYS AS (price * 2) STORED
+    );
+    CREATE UNIQUE INDEX items_total ON items (total);
+    CREATE TABLE refs (total integer);
+    ALTER TABLE refs ADD CONSTRAINT refs_total_fkey FOREIGN KEY (total) REFERENCES items (total);
+  desired: |
+    CREATE TABLE items (
+      price integer,
+      total integer GENERATED ALWAYS AS (price * 3) STORED
+    );
+    CREATE UNIQUE INDEX items_total ON items (total);
+    CREATE TABLE refs (total integer);
+    ALTER TABLE refs ADD CONSTRAINT refs_total_fkey FOREIGN KEY (total) REFERENCES items (total);
+  up: |
+    ALTER TABLE public.items ALTER COLUMN total SET EXPRESSION AS (price * 3);
+  down: |
+    ALTER TABLE public.items ALTER COLUMN total SET EXPRESSION AS (price * 2);
+
+SetGeneratedExpressionAndMovePrimaryKey:
+  min_version: "17"
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (
+      id integer NOT NULL,
+      code integer NOT NULL GENERATED ALWAYS AS (id) STORED,
+      CONSTRAINT items_pkey PRIMARY KEY (code)
+    );
+  desired: |
+    CREATE TABLE items (
+      id integer NOT NULL,
+      code integer NOT NULL GENERATED ALWAYS AS (id / 10) STORED,
+      CONSTRAINT items_pkey PRIMARY KEY (id)
+    );
+  up: |
+    ALTER TABLE public.items DROP CONSTRAINT items_pkey;
+    ALTER TABLE public.items ALTER COLUMN code SET EXPRESSION AS (id / 10);
+    ALTER TABLE public.items ADD CONSTRAINT items_pkey PRIMARY KEY (id);
+  down: |
+    ALTER TABLE public.items ALTER COLUMN code SET EXPRESSION AS (id);
+    ALTER TABLE public.items DROP CONSTRAINT items_pkey;
+    ALTER TABLE public.items ADD CONSTRAINT items_pkey PRIMARY KEY (code);

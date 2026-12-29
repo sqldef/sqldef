@@ -46,6 +46,10 @@ func (g *Generator) postgresGeneratedColumnChange(currentTable, desiredTable *Ta
 	}
 	currentExpr, desiredExpr := g.typed(current.generated.exprAST, desired.generated.exprAST)
 	if g.areSameCheckExprs(g.withRenamedColumns(currentExpr, currentTable, desiredTable), desiredExpr) {
+		// A change of the type alone would cast the stored values instead of generating them again
+		if desired.generated.generatedType == GeneratedTypeStored && !g.haveSameColumnType(current, desired) {
+			return generatedColumnRecreate
+		}
 		return generatedColumnUnchanged
 	}
 	// The new type may not take the values of the old expression, nor the old type those of the new one
@@ -192,7 +196,7 @@ func (g *Generator) releasePostgresGeneratedColumns(desiredDDLs []DDL) ([]statem
 		if current == nil && !create.table.renamedFrom.IsEmpty() {
 			current = g.findTableByName(g.currentTables, g.normalizeOldObjectName(create.table.renamedFrom, create.table.name))
 		}
-		if current == nil || !hasGeneratedColumn(current) && !hasGeneratedColumn(&create.table) {
+		if current == nil || !hasGeneratedColumn(current) && !hasGeneratedColumn(&create.table) && len(g.config.PostgresUnreadableGeneratedColumns) == 0 {
 			continue
 		}
 		tableDDLs, err := g.releaseGeneratedColumnsOf(current, &create.table)
@@ -213,7 +217,7 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table) ([]statem
 	var releases []release
 	for _, desiredColumn := range getSortedColumns(desired.columns) {
 		if currentColumn := g.currentColumn(current, desiredColumn); currentColumn != nil {
-			if desiredColumn.generated != nil && g.config.PostgresUnreadableGeneratedColumns[current.name.Schema.Name+"."+current.name.Name.Name+"."+currentColumn.name.Name] {
+			if g.config.PostgresUnreadableGeneratedColumns[current.name.Schema.Name+"."+current.name.Name.Name+"."+currentColumn.name.Name] {
 				g.heldBackColumns[desiredColumn] = currentColumn
 				continue
 			}
@@ -238,7 +242,8 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table) ([]statem
 	for _, r := range releases {
 		switch r.change {
 		case generatedColumnSetExpression:
-			ddls = append(ddls, g.releaseConstraintsForSetExpression(current, desired, r.current.name)...)
+			// The constraints may be declared outside of the CREATE TABLE
+			ddls = append(ddls, g.releaseConstraintsForSetExpression(current, g.desiredTableOf(current), r.current.name)...)
 		case generatedColumnDropExpression:
 			drop := g.alterTable(current.name, dropExpressionAction{column: r.current.name})
 			ddls = append(ddls, drop)
@@ -307,7 +312,7 @@ func without[T any](items []T, drop func(T) bool, dropped func(T)) []T {
 	return kept
 }
 
-// releaseConstraintsForSetExpression drops the unique indexes, the exclusions and the foreign keys that
+// releaseConstraintsForSetExpression drops the primary key, the unique indexes, the exclusions and the foreign keys that
 // change or go away and read a generated column whose expression changes in place, as PostgreSQL checks
 // the new values against them
 func (g *Generator) releaseConstraintsForSetExpression(current, desired *Table, column Ident) []statement {
@@ -335,13 +340,16 @@ func (g *Generator) releaseConstraintsForSetExpression(current, desired *Table, 
 			}
 			return Ident{}
 		})
-		return index.unique && !index.primary && g.indexReadsColumn(index, column) &&
+		if index.primary {
+			return g.indexReadsColumn(index, column) && !g.areSamePrimaryKeys(current.columns, &index, desired.PrimaryKey())
+		}
+		return index.unique && g.indexReadsColumn(index, column) &&
 			!inline(names, func(other *Column) bool { return other.keyOption.isUnique() }) && !slices.ContainsFunc(desired.indexes, func(other Index) bool {
 			return (named(other.name, index.name) || g.identsEqual(other.renamedFrom, index.name)) && g.areSameIndexes(current.columns, index, other)
 		})
 	}, func(index Index) {
 		ddls = append(ddls, g.releaseForeignKeysTo(current, column)...)
-		ddls = append(ddls, g.generateDropIndex(current.name, index.name, index.constraint))
+		ddls = append(ddls, g.generateDropIndex(current.name, index.name, index.constraint || index.primary))
 		forget(index.name)
 	})
 	current.exclusions = without(current.exclusions, func(exclusion Exclusion) bool {
@@ -589,6 +597,10 @@ func (g *Generator) exprReadsColumn(expr parser.Expr, column Ident) bool {
 			return
 		}
 		if name, ok := v.Interface().(*parser.ColName); ok {
+			reads = g.identsEqual(name.Name, column)
+			return
+		}
+		if name, ok := v.Interface().(*parser.NewQualifierColName); ok {
 			reads = g.identsEqual(name.Name, column)
 			return
 		}

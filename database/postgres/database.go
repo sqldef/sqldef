@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/lib/pq"
 	"github.com/lib/pq/pqerror"
@@ -79,6 +80,15 @@ func (d *PostgresDatabase) SetGeneratorConfig(config database.GeneratorConfig) {
 			"server_version_num", serverVersionNum,
 			"date_part_is_extract_alias", config.PostgresDatePartIsExtractAlias,
 		)
+	}
+	config.PostgresTimeZone = nil
+	var timeZone string
+	if err := d.db.QueryRow("SHOW timezone").Scan(&timeZone); err != nil {
+		slog.Debug("Failed to get the time zone", "error", err)
+	} else if location, err := time.LoadLocation(timeZone); err != nil {
+		slog.Debug("Unknown time zone", "error", err)
+	} else {
+		config.PostgresTimeZone = location
 	}
 	d.generatorConfig = config
 	// Sync TargetSchema to d.config for backward compatibility

@@ -313,7 +313,13 @@ func (s createTriggerStatement) Render() string {
 	case GeneratorModePostgres:
 		whenClause := ""
 		if t.when != nil {
-			whenClause = "WHEN " + parser.String(t.when) + " "
+			when := parser.String(t.when)
+			if hasQuotedColumn(t.when) {
+				d := s.d
+				d.legacyIgnoreQuotes = false
+				when = d.formatExprQuoteAware(t.when)
+			}
+			whenClause = "WHEN " + when + " "
 		}
 		triggerKeyword := "TRIGGER"
 		deferrableClause := ""

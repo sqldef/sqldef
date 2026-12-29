@@ -419,7 +419,7 @@ func (tc *typeContext) resolveNode(expr parser.Expr, scope columnScope) (parser.
 	case *parser.ComparisonExpr:
 		left, lt := tc.resolve(e.Left, scope)
 		right, rt := tc.resolve(e.Right, scope)
-		resolved := &parser.ComparisonExpr{Operator: e.Operator, Left: left, Right: right, Escape: e.Escape, All: e.All, Any: e.Any}
+		resolved := &parser.ComparisonExpr{Operator: e.Operator, Left: left, Right: tc.withoutElementCasts(right, lt, scope), Escape: e.Escape, All: e.All, Any: e.Any}
 		if e.Escape != nil || e.Any || e.All {
 			// The casts of the operands of these comparisons are not modeled
 			tc.unresolved++
@@ -560,6 +560,51 @@ func (tc *typeContext) resolveOperator(name string, args []parser.Expr, types []
 	return tc.withCasts(args, types, call.Params), exprType{name: call.Result}, true
 }
 
+func (tc *typeContext) equalityParams(types []string) ([]string, bool) {
+	call, ok := tc.resolver.ResolveOperator("=", types[0], types[1])
+	if !ok {
+		return nil, false
+	}
+	return call.Params, true
+}
+
+// commonParams returns the types of values that PostgreSQL converts to one type
+func (tc *typeContext) commonParams(types []string) ([]string, bool) {
+	common, ok := tc.resolver.CommonType(types)
+	return slices.Repeat([]string{common}, len(types)), ok
+}
+
+// withoutElementCasts applies withoutLiteralCasts to the elements of the list or the array that a value
+// is compared with, where they have its type
+func (tc *typeContext) withoutElementCasts(list parser.Expr, value exprType, scope columnScope) parser.Expr {
+	params := []string{value.name, value.name}
+	if resolved, ok := tc.equalityParams(params); value.name == "" || !ok || !slices.Equal(resolved, params) {
+		return list
+	}
+	elements := func(elements []parser.Expr) []parser.Expr {
+		return util.TransformSlice(elements, func(element parser.Expr) parser.Expr {
+			_, t := tc.resolve(element, scope)
+			args, _ := tc.withoutLiteralCasts([]parser.Expr{&parser.NullVal{}, element}, []exprType{value, t}, params, tc.equalityParams)
+			return args[1]
+		})
+	}
+	switch e := list.(type) {
+	case parser.ValTuple:
+		return parser.ValTuple(elements(e))
+	case *parser.ParenExpr:
+		return &parser.ParenExpr{Expr: tc.withoutElementCasts(e.Expr, value, scope)}
+	case *parser.ArrayConstructor:
+		return &parser.ArrayConstructor{Elements: elements(e.Elements), Variadic: e.Variadic}
+	case *parser.FuncExpr:
+		if args, ok := aliasedExprs(e.Exprs); ok && len(args) == 1 && (strings.EqualFold(e.Name.Name, "any") || strings.EqualFold(e.Name.Name, "all")) {
+			call := *e
+			call.Exprs = funcCall("", tc.withoutElementCasts(args[0], value, scope)).Exprs
+			return &call
+		}
+	}
+	return list
+}
+
 // withoutLiteralCasts returns the arguments of a call without the casts of string constants that
 // PostgreSQL adds: those to the type of the parameter that the constant gets without a cast too.
 // resolve returns the types of the parameters for those of the arguments.
@@ -597,7 +642,7 @@ func (tc *typeContext) withoutLiteralCasts(args []parser.Expr, types []exprType,
 			types[i] = exprType{name: params[i]}
 			continue
 		}
-		args[i] = canonicalLiteral(val, params[i])
+		args[i] = tc.canonicalLiteral(val, params[i])
 	}
 	return args, types
 }
@@ -607,7 +652,7 @@ func isFoldableType(name string) bool {
 }
 
 // canonicalLiteral returns a string constant in one of the forms that PostgreSQL rewrites to the same
-func canonicalLiteral(val *parser.SQLVal, typ string) *parser.SQLVal {
+func (tc *typeContext) canonicalLiteral(val *parser.SQLVal, typ string) *parser.SQLVal {
 	canonical := *val
 	switch typ {
 	case "jsonb":
@@ -623,7 +668,9 @@ func canonicalLiteral(val *parser.SQLVal, typ string) *parser.SQLVal {
 		}
 		canonical.Val = string(encoded)
 	case "date", "timestamp", "timestamptz":
-		canonical.Val = canonicalTimestamp(val.Val, typ)
+		canonical.Val = tc.canonicalTimestamp(val.Val, typ)
+	case "regconfig", "regdictionary":
+		canonical.Val = strings.TrimPrefix(val.Val, "pg_catalog.")
 	case "jsonpath":
 		// PostgreSQL writes $.a [*] as $."a"[*]
 		canonical.Val = jsonPathToken.ReplaceAllStringFunc(val.Val, func(token string) string {
@@ -633,26 +680,53 @@ func canonicalLiteral(val *parser.SQLVal, typ string) *parser.SQLVal {
 			return strings.TrimSpace(token)
 		})
 	}
+	if strings.HasPrefix(typ, "_") {
+		canonical.Val = canonicalArray(val.Val)
+	}
 	return &canonical
 }
 
-// canonicalTimestamp returns a date or a timestamp in ISO format as PostgreSQL writes it
-func canonicalTimestamp(val, typ string) string {
+// canonicalTimestamp returns a date or a timestamp in ISO format as PostgreSQL writes it, one with a
+// time zone in UTC. A time zone that is not known is taken for UTC.
+func (tc *typeContext) canonicalTimestamp(val, typ string) string {
+	location := time.UTC
+	zones := []string{""}
 	if typ == "timestamptz" {
-		val = strings.TrimSuffix(val, "+00")
+		zones = []string{"", "-07", "-07:00", "Z"}
+		if tc.g.config.PostgresTimeZone != nil {
+			location = tc.g.config.PostgresTimeZone
+		}
 	}
 	for _, layout := range []string{"2006-1-2", "2006-1-2 15:4", "2006-1-2 15:4:5", "2006-1-2T15:4:5"} {
-		parsed, err := time.Parse(layout, strings.TrimSpace(val))
-		if err != nil {
-			continue
+		for _, zone := range zones {
+			parsed, err := time.ParseInLocation(layout+zone, strings.TrimSpace(val), location)
+			if err != nil {
+				continue
+			}
+			if typ == "date" {
+				return parsed.Format("2006-01-02")
+			}
+			return parsed.UTC().Format("2006-01-02 15:04:05.999999")
 		}
-		if typ == "date" {
-			return parsed.Format("2006-01-02")
-		}
-		return parsed.Format("2006-01-02 15:04:05.999999")
 	}
 	return val
 }
+
+// canonicalArray returns an array constant without the spaces and the quotes it does not need
+func canonicalArray(val string) string {
+	return arrayToken.ReplaceAllStringFunc(val, func(token string) string {
+		if element := strings.Trim(token, `"`); plainArrayElement.MatchString(element) && !strings.EqualFold(element, "null") {
+			return element
+		}
+		return strings.TrimSpace(token)
+	})
+}
+
+var (
+	// arrayToken matches a quoted element, or a delimiter with the spaces around it
+	arrayToken        = regexp.MustCompile(`"(?:[^"\\]|\\.)*"|\s*[{},]\s*`)
+	plainArrayElement = regexp.MustCompile(`^[^\s{},"\\]+$`)
+)
 
 // withPlainNumbers returns a JSON value with its numbers without exponents, as numeric writes them
 func withPlainNumbers(value any) any {
@@ -785,10 +859,7 @@ func (tc *typeContext) resolveFunc(e *parser.FuncExpr, scope columnScope) (parse
 			params[i] = common
 		}
 		result = commonType(types, common)
-		args, types = tc.withoutLiteralCasts(args, types, params, func(types []string) ([]string, bool) {
-			common, ok := tc.resolver.CommonType(types)
-			return slices.Repeat([]string{common}, len(types)), ok
-		})
+		args, types = tc.withoutLiteralCasts(args, types, params, tc.commonParams)
 	case "nullif":
 		if len(types) != 2 {
 			return &resolved, exprType{}
@@ -797,6 +868,7 @@ func (tc *typeContext) resolveFunc(e *parser.FuncExpr, scope columnScope) (parse
 		if !ok {
 			return &resolved, exprType{}
 		}
+		args, types = tc.withoutLiteralCasts(args, types, call.Params, tc.equalityParams)
 		// The result has the type of the first argument converted for the operator
 		params, result = call.Params, exprType{name: call.Params[0]}
 		if result.name == types[0].name {
@@ -909,6 +981,7 @@ func (tc *typeContext) resolveCase(e *parser.CaseExpr, scope columnScope) (parse
 	for i := range params {
 		params[i] = common
 	}
+	results, types = tc.withoutLiteralCasts(results, types, params, tc.commonParams)
 	cast := tc.withCasts(results, types, params)
 	for i := range resolved.Whens {
 		resolved.Whens[i].Val = cast[i]
@@ -1085,6 +1158,17 @@ func (tc *typeContext) asStored(expr parser.Expr) parser.Expr {
 			like.Right = funcCall("like_escape", e.Right, e.Escape)
 			like.Escape = nil
 			return &like
+		case *parser.RangeCond:
+			// x BETWEEN a AND b is x >= a AND x <= b
+			compare := func(operator string, bound parser.Expr) parser.Expr {
+				return &parser.ComparisonExpr{Left: e.Left, Operator: operator, Right: bound}
+			}
+			switch e.Operator {
+			case parser.BetweenStr:
+				return &parser.AndExpr{Left: compare(parser.GreaterEqualStr, e.From), Right: compare(parser.LessEqualStr, e.To)}
+			case parser.NotBetweenStr:
+				return &parser.OrExpr{Left: compare(parser.LessThanStr, e.From), Right: compare(parser.GreaterThanStr, e.To)}
+			}
 		case *parser.FuncExpr:
 			return tc.callAsStored(e)
 		}

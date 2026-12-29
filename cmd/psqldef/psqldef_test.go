@@ -2991,6 +2991,17 @@ func TestPsqldefLeavesGeneratedColumnItCannotRead(t *testing.T) {
 	assertApplyOutput(t, schema, nothingModified)
 }
 
+func TestPsqldefForeignKeyWithoutReferencedColumns(t *testing.T) {
+	resetTestDatabase()
+	// The generic parser can't read REFERENCES without columns in a table constraint
+	t.Setenv("PSQLDEF_PARSER", "")
+	createItems := "CREATE TABLE items (a integer, b integer, PRIMARY KEY (a, b));\n"
+	mustPgExec(testDatabaseName, createItems+"CREATE TABLE refs (a integer, b integer);")
+	schema := createItems + "CREATE TABLE refs (a integer, b integer, CONSTRAINT refs_fkey FOREIGN KEY (a, b) REFERENCES items);\n"
+	assertApplyOutput(t, schema, wrapWithTransaction(`ALTER TABLE "public"."refs" ADD CONSTRAINT "refs_fkey" FOREIGN KEY ("a", "b") REFERENCES "public"."items";`+"\n"))
+	assertApplyOutput(t, schema, nothingModified)
+}
+
 func TestPsqldefSkipViewWithOwners(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, `

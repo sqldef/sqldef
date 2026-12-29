@@ -4475,11 +4475,10 @@ func (d dialect) generateForeignKeyDefinition(foreignKey ForeignKey) string {
 		referenceColumns = append(referenceColumns, escaped)
 	}
 
-	definition += fmt.Sprintf(
-		"(%s) REFERENCES %s (%s) ",
-		strings.Join(indexColumns, ", "), d.escapeQualifiedName(foreignKey.referenceTableName),
-		strings.Join(referenceColumns, ", "),
-	)
+	definition += fmt.Sprintf("(%s) REFERENCES %s ", strings.Join(indexColumns, ", "), d.escapeQualifiedName(foreignKey.referenceTableName))
+	if len(referenceColumns) > 0 {
+		definition += fmt.Sprintf("(%s) ", strings.Join(referenceColumns, ", "))
+	}
 
 	if len(foreignKey.onDelete) > 0 {
 		definition += fmt.Sprintf("ON DELETE %s ", foreignKey.onDelete)
@@ -5944,16 +5943,7 @@ func (g *Generator) foreignKeysMatchByColumns(fk1, fk2 ForeignKey) bool {
 	}
 
 	// Match by reference columns
-	if len(fk1.referenceColumns) != len(fk2.referenceColumns) {
-		return false
-	}
-	for j, col := range fk1.referenceColumns {
-		if !g.identsEqual(col, fk2.referenceColumns[j]) {
-			return false
-		}
-	}
-
-	return true
+	return slices.EqualFunc(g.referencedColumns(fk1), g.referencedColumns(fk2), g.identsEqual)
 }
 
 // indexSupportsUnnamedForeignKey checks if an index supports an unnamed foreign key.
@@ -6930,6 +6920,10 @@ func hasQuotedColumn(expr parser.Expr) bool {
 			found = name.Name.Quoted
 			return
 		}
+		if name, ok := v.Interface().(*parser.NewQualifierColName); ok {
+			found = name.Name.Quoted
+			return
+		}
 		visitChildren(v, visit)
 	}
 	visit(reflect.ValueOf(expr))
@@ -6955,6 +6949,8 @@ func (d dialect) formatExprQuoteAware(expr parser.Expr) string {
 		}
 		result += d.escapeSQLIdent(e.Name)
 		return result
+	case *parser.NewQualifierColName:
+		return "NEW." + d.escapeSQLIdent(e.Name)
 	case *parser.ParenExpr:
 		return "(" + d.formatExprQuoteAware(e.Expr) + ")"
 	case *parser.ArrayConstructor:
@@ -7802,6 +7798,23 @@ func (g *Generator) sameNormalizedExpr(a, b parser.Expr) bool {
 	return g.formatLegacyExprForComparison(normalizedA) == g.formatLegacyExprForComparison(normalizedB)
 }
 
+// referencedColumns returns the columns that a foreign key references, which are those of the primary key
+// where PostgreSQL's REFERENCES names none
+func (g *Generator) referencedColumns(foreignKey ForeignKey) []Ident {
+	if g.mode != GeneratorModePostgres || len(foreignKey.referenceColumns) > 0 {
+		return foreignKey.referenceColumns
+	}
+	referenced := g.findTableByName(g.desiredTables, foreignKey.referenceTableName)
+	if referenced == nil {
+		return nil
+	}
+	primaryKey := referenced.PrimaryKey()
+	if primaryKey == nil {
+		return nil
+	}
+	return util.TransformSlice(primaryKey.columns, func(column IndexColumn) Ident { return column.columnExpr.(*parser.ColName).Name })
+}
+
 func (g *Generator) areSameForeignKeys(foreignKeyA ForeignKey, foreignKeyB ForeignKey) bool {
 	// Compare index columns (source columns of the FK)
 	if len(foreignKeyA.indexColumns) != len(foreignKeyB.indexColumns) {
@@ -7817,13 +7830,8 @@ func (g *Generator) areSameForeignKeys(foreignKeyA ForeignKey, foreignKeyB Forei
 		return false
 	}
 
-	if len(foreignKeyA.referenceColumns) != len(foreignKeyB.referenceColumns) {
+	if !slices.EqualFunc(g.referencedColumns(foreignKeyA), g.referencedColumns(foreignKeyB), g.identsEqual) {
 		return false
-	}
-	for i, col := range foreignKeyA.referenceColumns {
-		if !g.identsEqual(col, foreignKeyB.referenceColumns[i]) {
-			return false
-		}
 	}
 
 	// Compare ON UPDATE/DELETE actions

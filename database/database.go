@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/goccy/go-yaml"
 	"github.com/sqldef/sqldef/v3/parser"
@@ -102,6 +103,10 @@ type GeneratorConfig struct {
 	// Without it, a generated column is dropped and added again to change its expression.
 	// False in offline mode and when the server version cannot be determined.
 	PostgresSetExpression bool
+
+	// PostgreSQL-specific: the time zone of the server, in which it reads a constant without one.
+	// Nil in offline mode and when it cannot be determined.
+	PostgresTimeZone *time.Location
 
 	// PostgreSQL-specific: the generated columns, as schema.table.column, whose expression psqldef
 	// can't read. They are exported as regular columns and left as they are.
