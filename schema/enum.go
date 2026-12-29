@@ -228,13 +228,15 @@ func (r *enumRecreation) undeclaredIndexOption(dependent enumDependent) string {
 	if dependent.kind != enumDependentIndex || desiredTable == nil {
 		return ""
 	}
-	desired := r.findIndexByName(desiredTable.indexes, dependent.name)
-	if desired == nil {
-		return ""
-	}
-	for _, option := range r.findIndexByName(dependent.table.indexes, dependent.name).options {
-		if findIndexOptionByName(desired.options, option.optionName) == nil {
-			return option.optionName
+	for _, desired := range desiredTable.indexes {
+		// One without a name may be the index
+		if !desired.name.IsEmpty() && !r.identsEqual(desired.name, dependent.name) && !r.identsEqual(desired.renamedFrom, dependent.name) {
+			continue
+		}
+		for _, option := range r.findIndexByName(dependent.table.indexes, dependent.name).options {
+			if findIndexOptionByName(desired.options, option.optionName) == nil {
+				return option.optionName
+			}
 		}
 	}
 	return ""
@@ -318,6 +320,9 @@ func (r *enumRecreation) writable(table *Table, expr parser.Expr) bool {
 		return r.findColumnByName(table.columns, expr.Name) != nil &&
 			!(r.legacyIgnoreQuotes && parser.PostgresTypeNameNeedsQuotes(expr.Name.Name))
 	case *parser.CastExpr:
+		if expr.Type.Dropped != nil {
+			return false
+		}
 		if expr.Type.Type == "text" {
 			return all(expr.Expr)
 		}
@@ -368,7 +373,7 @@ func (r *enumRecreation) isOfType(table *Table, expr parser.Expr) bool {
 // withoutImpliedCast returns a literal without its cast to the type of what it is compared with
 func (r *enumRecreation) withoutImpliedCast(table *Table, expr, other parser.Expr) parser.Expr {
 	literal, ok := unwrapParenExpr(expr).(*parser.SQLVal)
-	if !ok || literal.DroppedCast == nil {
+	if !ok || literal.DroppedCast == nil || literal.DroppedCast.Dropped != nil {
 		return expr
 	}
 	isText := literal.DroppedCast.Type == "text"

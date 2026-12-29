@@ -2725,6 +2725,19 @@ func postgresFloatTypeName(precision string) string {
 	return "double precision"
 }
 
+// lastCast returns the last one of chained casts, which decides the type, holding on to the first
+func lastCast(first, last *ConvertType) *ConvertType {
+	if last == nil {
+		return first
+	}
+	cast := last
+	for cast.Dropped != nil {
+		cast = cast.Dropped
+	}
+	cast.Dropped = first
+	return last
+}
+
 // NewStringCast returns a cast of a string literal as the parser reads 'x'::t: a cast whose
 // literal normalization folds, or else the literal holding its cast
 func NewStringCast(val *SQLVal, t *ConvertType) Expr {
@@ -3402,6 +3415,8 @@ type ConvertType struct {
 	// ImplicitLength is set where Length is the 1 that character and bit written as keywords
 	// have without one
 	ImplicitLength bool
+	// Dropped is the cast before this one that the parser dropped, as in 'x'::varchar(2)::text
+	Dropped *ConvertType
 }
 
 // this string is "character set" and this comment is required

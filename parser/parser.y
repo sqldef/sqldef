@@ -5271,64 +5271,46 @@ character_cast_opt:
   /* empty */ %prec EMPTY_EXPR { $$ = nil }
 | TYPECAST BPCHAR '(' INTEGRAL ')' character_cast_opt
   {
-    if $6 != nil {
-      $$ = $6
-    } else {
-      $$ = &ConvertType{Type: "character", Length: NewIntVal($4)}
-    }
+    $$ = lastCast(&ConvertType{Type: "character", Length: NewIntVal($4)}, $6)
   }
 | TYPECAST BPCHAR character_cast_opt
   {
-    // Return the innermost type for chained casts like ::bpchar::text
-    // The final cast in the chain is what matters
-    if $3 != nil {
-      $$ = $3
-    } else {
-      $$ = &ConvertType{Type: $2}
-    }
+    $$ = lastCast(&ConvertType{Type: $2}, $3)
   }
 | TYPECAST ID '.' keyword_convert_type array_opt character_cast_opt
   {
-    if $6 != nil {
-      $$ = $6
-    } else {
-      t, err := qualifiedKeywordType(yylex, $2, $4)
-      if err != nil {
-        return abortParse(yylex, err.Error())
-      }
-      $$ = arrayCastType(t, $5)
+    t, err := qualifiedKeywordType(yylex, $2, $4)
+    if err != nil {
+      return abortParse(yylex, err.Error())
     }
+    $$ = lastCast(arrayCastType(t, $5), $6)
   }
 | TYPECAST column_type array_opt character_cast_opt
   {
-    // Return the innermost type for chained casts like ::varchar::text
-    if $4 != nil {
-      $$ = $4
-    } else {
-      // A type of pg_catalog is named as PostgreSQL writes it
-      typeName := $2.Type
-      if base, ok := strings.CutPrefix(typeName, "pg_catalog."); ok {
-        typeName = PostgresTypeName(base)
-      } else if !strings.Contains(typeName, ".") {
-        typeName = PostgresTypeName(typeName)
-      }
-      // The time zone follows the precision, as in timestamp(3) with time zone
-      timeZone := ""
-      if base, ok := strings.CutSuffix(typeName, " with time zone"); ok {
-        typeName, timeZone = base, " with time zone"
-      }
-      if $3 {
-        typeName = typeName + "[]"
-      }
-      $$ = &ConvertType{Type: typeName, Length: $2.Length, Scale: $2.Scale, TimeZone: timeZone}
-      if $$.Length == nil {
-        // bit(n) keeps its length as a display width
-        $$.Length = $2.DisplayWidth
-      }
-      if $2.Timezone {
-        $$.TimeZone = " with time zone"
-      }
+    // A type of pg_catalog is named as PostgreSQL writes it
+    typeName := $2.Type
+    if base, ok := strings.CutPrefix(typeName, "pg_catalog."); ok {
+      typeName = PostgresTypeName(base)
+    } else if !strings.Contains(typeName, ".") {
+      typeName = PostgresTypeName(typeName)
     }
+    // The time zone follows the precision, as in timestamp(3) with time zone
+    timeZone := ""
+    if base, ok := strings.CutSuffix(typeName, " with time zone"); ok {
+      typeName, timeZone = base, " with time zone"
+    }
+    if $3 {
+      typeName = typeName + "[]"
+    }
+    t := &ConvertType{Type: typeName, Length: $2.Length, Scale: $2.Scale, TimeZone: timeZone}
+    if t.Length == nil {
+      // bit(n) keeps its length as a display width
+      t.Length = $2.DisplayWidth
+    }
+    if $2.Timezone {
+      t.TimeZone = " with time zone"
+    }
+    $$ = lastCast(t, $4)
   }
 
 numeric_type:

@@ -549,12 +549,12 @@ psqldef asks the database beforehand, with `--dry-run` too, whether the type can
 - `--enable-drop` is not given, or `disable_ddl_transaction` is set.
 - A row has a removed value. Update such rows first, or in `--before-apply`. To find them, psqldef reads the tables with a column of the type, which fails if row-level security applies to the role.
 - An object that psqldef does not create again depends on the type or on a column of the type, such as a view, a function, a trigger, a policy, a composite type, a generated column, a partition key, a foreign key, or a table that the configuration excludes. psqldef cannot restore everything about such an object. Drop it first, or change the type by hand.
-- Creating a constraint or an index again would change it: a CHECK constraint is `NOT VALID`, an index has its own tablespace, an index has options that the schema file does not state, or a partition has another default or other index options than its parent.
+- Creating a constraint or an index again, or changing the type of a column, would lose something: a CHECK constraint is `NOT VALID`, an index has its own tablespace or options that the schema file does not state, a partition has another default, other index options or a comment on a constraint that its parent does not have, or a column has a storage mode of its own.
 - The connecting role, or the one that a `SET ROLE` in `--before-apply` gives, does not own the type or a table that depends on it.
 - The type has the name of a built-in type such as `time`, or with `legacy_ignore_quotes: true` differs from another type only in the case of its name.
 - The same run drops a column of the type or gives it another type. Run psqldef again after that.
 - `create_index_concurrently` is set and a unique index has an expression or a condition that depends on the type.
-- The expression of a dependent CHECK constraint, default or index is one that psqldef may not write back unchanged. It can only compare columns and literals with `=`, `<>`, `<`, `>`, `<=`, `>=` or `IN`, cast literals to the type and anything to `text`, and combine them with `AND`, `OR`, `NOT` and `IS`. For example, write `status IN ('active')` instead of `status = ANY (ARRAY['active'::status])`.
+- The expression of a dependent CHECK constraint, default or index is one that psqldef may not write back unchanged. It can only compare columns and literals with `=`, `<>`, `<`, `>`, `<=`, `>=` or `IN`, cast literals to the type and anything to `text`, and combine them with `AND`, `OR`, `NOT` and `IS`. For example, write `status IN ('active')` instead of `status = ANY (ARRAY['active'::status])`, and `('active'::status)::text` instead of `'active'::status::text`.
 - The values change their order, and a dependent CHECK constraint, default or index compares values of the type with `<`, `>`, `<=` or `>=`. The rows may not satisfy it in the new order.
 
 ### Enum Type Renaming

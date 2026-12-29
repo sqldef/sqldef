@@ -1747,3 +1747,37 @@ RemoveEnumValueWithOldNameTakenByTable:
     DROP TYPE public.mood_sqldef_old2;
   down: |
     ALTER TYPE public.mood ADD VALUE 'sad' BEFORE 'ok';
+
+RemoveEnumValueWithTruncatingCastInCheck:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE people (mood mood, label text, CONSTRAINT mood_check CHECK (mood = 'ok' AND label <> 'abc'::varchar(2)::text));
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE people (mood mood, label text, CONSTRAINT mood_check CHECK (mood = 'ok' AND label <> 'abc'::varchar(2)::text));
+  up: |
+    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    -- Skipped: CREATE TYPE public.mood AS ENUM ('ok');
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    -- Skipped: DROP TYPE public.mood_sqldef_old;
+  down: ""
+
+RemoveEnumValueWithUndeclaredOptionOfRenamedIndex:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE people (mood mood);
+    CREATE INDEX people_ok /* @renamed from=people_mood_ok */ ON people USING btree (mood) WITH (fillfactor = 50) WHERE mood = 'ok';
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE people (mood mood);
+    CREATE INDEX people_mood_ok /* @renamed from=people_ok */ ON people (mood) WHERE mood = 'ok';
+  up: |
+    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    -- Skipped: CREATE TYPE public.mood AS ENUM ('ok');
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    -- Skipped: DROP TYPE public.mood_sqldef_old;
+    ALTER INDEX public.people_ok RENAME TO people_mood_ok;
+  down: |
+    ALTER INDEX public.people_mood_ok RENAME TO people_ok;

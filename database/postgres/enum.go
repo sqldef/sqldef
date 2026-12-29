@@ -148,16 +148,26 @@ SELECT reason FROM (
 	SELECT 7, pg_describe_object('pg_constraint'::regclass, oid, 0) || ' is not validated, which creating it again would do.'
 	FROM con WHERE NOT convalidated
 	UNION ALL
-	SELECT 8, pg_describe_object('pg_class'::regclass, c.oid, 0) || ' has a tablespace, CLUSTER, a statistics target, or in a partition options or a comment of its own, which sqldef does not restore.'
+	SELECT 7, pg_describe_object('pg_constraint'::regclass, con.oid, 0) || ' has a comment, which sqldef does not restore in a partition.'
+	FROM con JOIN pg_constraint c ON c.oid = con.oid
+	WHERE NOT c.conislocal AND obj_description(c.oid, 'pg_constraint') IS NOT NULL
+	UNION ALL
+	SELECT 8, pg_describe_object('pg_class'::regclass, c.oid, 0) || ' has a tablespace, CLUSTER, a statistics target, an extension to depend on, or in a partition options or a comment of its own, which sqldef does not restore.'
 	FROM idx JOIN pg_class c ON c.oid = idx.indexrelid JOIN pg_index i ON i.indexrelid = c.oid JOIN pg_class root ON root.oid = idx.root
 	WHERE c.reltablespace <> 0 OR i.indisclustered
 		OR EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attstattarget >= 0)
+		OR EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'x')
 		OR c.oid <> root.oid AND (c.reloptions IS DISTINCT FROM root.reloptions OR obj_description(c.oid, 'pg_class') IS NOT NULL)
 	UNION ALL
-	SELECT 9, pg_describe_object('pg_class'::regclass, a.attrelid, 0) || ' has a statistics target, which PostgreSQL resets.'
+	SELECT 9, pg_describe_object('pg_class'::regclass, i.indexrelid, 0) || ' has a statistics target or an extension to depend on, which PostgreSQL resets.'
 	FROM pg_depend d JOIN col ON col.changes AND d.refclassid = 'pg_class'::regclass AND d.refobjid = col.relid AND d.refobjsubid = col.attnum
 	JOIN pg_index i ON d.classid = 'pg_class'::regclass AND d.objid = i.indexrelid
-	JOIN pg_attribute a ON a.attrelid = i.indexrelid AND a.attstattarget >= 0
+	WHERE EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = i.indexrelid AND a.attstattarget >= 0)
+		OR EXISTS (SELECT 1 FROM pg_depend x WHERE x.classid = 'pg_class'::regclass AND x.objid = i.indexrelid AND x.deptype = 'x')
+	UNION ALL
+	SELECT 9, pg_describe_object('pg_class'::regclass, a.attrelid, a.attnum) || ' has a storage or a compression of its own, which PostgreSQL resets.'
+	FROM col JOIN pg_attribute a ON a.attrelid = col.relid AND a.attnum = col.attnum JOIN pg_type t ON t.oid = a.atttypid
+	WHERE col.changes AND (a.attstorage <> t.typstorage OR to_jsonb(a)->>'attcompression' <> '')
 	UNION ALL
 	SELECT 9, pg_describe_object('pg_statistic_ext'::regclass, s.oid, 0) || ' has a statistics target, which PostgreSQL resets.'
 	FROM pg_statistic_ext s JOIN col ON col.changes AND s.stxrelid = col.relid AND (to_jsonb(s)->>'stxstattarget')::int >= 0
