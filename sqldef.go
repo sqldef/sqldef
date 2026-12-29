@@ -1,6 +1,8 @@
 package sqldef
 
 import (
+	"cmp"
+	"database/sql"
 	_ "embed"
 	"errors"
 	"fmt"
@@ -9,6 +11,7 @@ import (
 	"log/slog"
 	"os"
 	"runtime/debug"
+	"slices"
 	"strings"
 
 	"github.com/sqldef/sqldef/v3/database"
@@ -80,13 +83,13 @@ func Run(generatorMode schema.GeneratorMode, db database.Database, sqlParser dat
 	// Note: MySQL will populate MysqlLowerCaseTableNames from the server
 	db.SetGeneratorConfig(options.Config)
 	options.Config = db.GetGeneratorConfig()
-	if options.Config.PostgresIsSameMaterializedView != nil && schema.ChangesViewDefinitions(options.BeforeApply) {
-		options.Config.PostgresIsSameMaterializedView = func(database.QualifiedName, string, database.SchemaChanges) (bool, error) {
-			return false, errors.New("--before-apply, which the comparison does not run, may change the definitions that PostgreSQL stores")
-		}
+	if generatorMode == schema.GeneratorModePostgres && !schema.OnlySetsLimits(options.BeforeApply) {
+		options.Config.PostgresKeepMaterializedViews = "--before-apply does more than SET what limits the run, such as lock_timeout, so the views may not be what they are now once it has run"
 	}
-	if schema.DropsObjects(options.BeforeApply) {
-		options.Config.PostgresViewDependents = nil
+
+	var recreatedViews []database.QualifiedName
+	options.Config.PostgresOnRecreatedView = func(view database.QualifiedName) {
+		recreatedViews = append(recreatedViews, view)
 	}
 
 	currentDDLs, err := db.ExportDDLs()
@@ -151,7 +154,31 @@ func Run(generatorMode schema.GeneratorMode, db database.Database, sqlParser dat
 		db = dryRunDB
 	}
 
-	err = database.RunDDLs(db, ddls, options.BeforeApply, ddlSuffix, database.StdoutLogger{})
+	checkRecreatedViews := func(tx *sql.Tx) error {
+		var unreadable unreadableViewsError
+		for _, view := range recreatedViews {
+			var viewType, definition string
+			err := tx.QueryRow("SELECT CASE relkind WHEN 'm' THEN 'MATERIALIZED VIEW' ELSE 'VIEW' END, pg_get_viewdef(oid) FROM pg_catalog.pg_class WHERE oid = to_regclass($1)", writtenName(view, defaultSchema)).Scan(&viewType, &definition)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue // The view is not created yet
+			}
+			if err != nil {
+				return err
+			}
+			if err := schema.CheckReadable(generatorMode, sqlParser, currentDDLs, viewType, definition, defaultSchema); err != nil {
+				unreadable.views = append(unreadable.views, view)
+				unreadable.reasons = append(unreadable.reasons, fmt.Errorf("psqldef could not read the definition that PostgreSQL gave %s, and would fail from the next run on: %w", view.RawString(), err))
+			}
+		}
+		if len(unreadable.views) > 0 {
+			return unreadable
+		}
+		return nil
+	}
+	err = database.RunCheckedDDLs(db, ddls, options.BeforeApply, ddlSuffix, database.StdoutLogger{}, checkRecreatedViews)
+	if err != nil && generatorMode == schema.GeneratorModePostgres && options.Config.PostgresKeepMaterializedViews == "" && canStartOver(err) {
+		err = runWithoutMaterializedViewChanges(db, sqlParser, options, currentDDLs, ddls, err)
+	}
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -160,6 +187,78 @@ func Run(generatorMode schema.GeneratorMode, db database.Database, sqlParser dat
 		// Schema is out of sync: signal to CI without erroring.
 		os.Exit(CheckExitCode)
 	}
+}
+
+// runWithoutMaterializedViewChanges starts a failed run over if it changes materialized views, and leaves
+// them as they are this time: whether they can be dropped and created again shows only when that is tried,
+// and what else the run does should not depend on it. Otherwise, it returns the error of the failed run.
+func runWithoutMaterializedViewChanges(db database.Database, sqlParser database.Parser, options *Options, currentDDLs string, failedDDLs []string, failure error) error {
+	config := options.Config
+	config.PostgresKeepMaterializedViews = "the run failed with a change of a materialized view"
+	if unreadable, ok := errors.AsType[unreadableViewsError](failure); ok {
+		config.PostgresUnreadableViews = unreadable.views
+	}
+	executed := func(ddls []string) []string {
+		return slices.DeleteFunc(slices.Clone(ddls), database.IsCommentedOut)
+	}
+	ddls, err := schema.GenerateIdempotentDDLs(schema.GeneratorModePostgres, sqlParser, options.DesiredDDLs, currentDDLs, config, db.GetDefaultSchema())
+	if err != nil || slices.Equal(executed(ddls), executed(failedDDLs)) {
+		return failure
+	}
+	if _, ok := errors.AsType[database.PartlyAppliedError](failure); ok {
+		// This goes on from what is committed, as the next run would
+		if currentDDLs, err = db.ExportDDLs(); err != nil {
+			return failure
+		}
+		if ddls, err = schema.GenerateIdempotentDDLs(schema.GeneratorModePostgres, sqlParser, options.DesiredDDLs, currentDDLs, config, db.GetDefaultSchema()); err != nil {
+			return failure
+		}
+	}
+	slog.Warn("The run failed, so it starts over and leaves the materialized views whose definitions change as they are", "reason", failure)
+	if len(ddls) == 0 {
+		fmt.Println("-- Nothing is modified --")
+		return nil
+	}
+	return database.RunDDLs(db, ddls, options.BeforeApply, "", database.StdoutLogger{})
+}
+
+// writtenName returns a name as SQL writes it, so that PostgreSQL folds it as it folded the one in the schema
+func writtenName(name database.QualifiedName, defaultSchema string) string {
+	write := func(ident database.Ident) string {
+		if ident.Quoted {
+			return `"` + strings.ReplaceAll(ident.Name, `"`, `""`) + `"`
+		}
+		return ident.Name
+	}
+	return cmp.Or(write(name.Schema), `"`+defaultSchema+`"`) + "." + write(name.Name)
+}
+
+// unreadableViewsError is why a run that would have every later run fail is rolled back
+type unreadableViewsError struct {
+	views   []database.QualifiedName
+	reasons []error
+}
+
+func (e unreadableViewsError) Error() string { return errors.Join(e.reasons...).Error() }
+
+// canStartOver reports whether the run failed for a reason that is there in the next run too, unlike a lock
+// timeout
+func canStartOver(err error) bool {
+	var state interface{ SQLState() string }
+	if partly, ok := errors.AsType[database.PartlyAppliedError](err); ok && !partly.RolledBack {
+		return false
+	}
+	if _, ok := errors.AsType[unreadableViewsError](err); ok {
+		return true
+	}
+	if !errors.As(err, &state) {
+		return false
+	}
+	code := state.SQLState()
+	// Running out of memory or of disk space may be due to the query of a view
+	return !slices.ContainsFunc([]string{"08", "40", "53300", "55P03", "57P"}, func(class string) bool {
+		return strings.HasPrefix(code, class)
+	})
 }
 
 func ParseFiles(files []string) []string {

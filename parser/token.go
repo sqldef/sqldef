@@ -81,6 +81,7 @@ type Tokenizer struct {
 	mode                 ParserMode
 	peeking              bool // true when peeking ahead to avoid infinite recursion
 	lastIdentifierQuoted bool // true if the last scanned identifier was quoted
+	hashOperators        bool // true if # starts an operator, as in PostgreSQL, and not a comment
 
 	buf     string
 	bufPos  int
@@ -860,6 +861,9 @@ func (tkn *Tokenizer) Scan() (int, string) {
 				return int(ch), ""
 			}
 		case '#':
+			if tkn.hashOperators {
+				return tkn.scanCustomOp('#')
+			}
 			return tkn.scanCommentType1("#")
 		case '-':
 			switch tkn.lastChar {
@@ -1657,9 +1661,11 @@ func (tkn *Tokenizer) peekToken() (int, string) {
 	savedPosition := tkn.Position
 	savedBufPos := tkn.bufPos
 	savedPeeking := tkn.peeking
+	savedSpecialComment := tkn.specialComment
 
 	defer func() {
 		tkn.peeking = savedPeeking
+		tkn.specialComment = savedSpecialComment
 		tkn.lastChar, tkn.lastSize = savedLastChar, savedLastSize
 		tkn.Position = savedPosition
 		tkn.bufPos = savedBufPos
@@ -1681,10 +1687,12 @@ func (tkn *Tokenizer) peekTokens(n int) []peekedToken {
 	savedPosition := tkn.Position
 	savedBufPos := tkn.bufPos
 	savedPeeking := tkn.peeking
+	savedSpecialComment := tkn.specialComment
 	savedQuoted := tkn.lastIdentifierQuoted
 
 	defer func() {
 		tkn.peeking = savedPeeking
+		tkn.specialComment = savedSpecialComment
 		tkn.lastChar, tkn.lastSize = savedLastChar, savedLastSize
 		tkn.Position = savedPosition
 		tkn.bufPos = savedBufPos
@@ -1716,6 +1724,9 @@ func extractMysqlComment(sql string) (version string, innerSQL string) {
 		digitCount++
 		return !isAsciiDigit(c) || digitCount == 6
 	})
+	if endOfVersionIndex < 0 {
+		return sql, ""
+	}
 	version = sql[0:endOfVersionIndex]
 	innerSQL = strings.TrimFunc(sql[endOfVersionIndex:], unicode.IsSpace)
 
@@ -1825,6 +1836,7 @@ type sqlToken struct {
 func scanTokens(sql string, mode ParserMode) []sqlToken {
 	var tokens []sqlToken
 	tkn := NewTokenizer(sql, mode)
+	tkn.hashOperators = mode == ParserModePostgres
 	end := 0
 	for {
 		typ, val := tkn.Scan()
@@ -1908,6 +1920,7 @@ func EndsWithLineComment(sql string, mode ParserMode) bool {
 // MaterializedViewQuery returns the query of a CREATE MATERIALIZED VIEW statement, without WITH [NO] DATA
 func MaterializedViewQuery(sql string, mode ParserMode) string {
 	tkn := NewTokenizer(sql, mode)
+	tkn.hashOperators = mode == ParserModePostgres
 	for typ := 0; typ != AS; {
 		if typ, _ = tkn.scanSkippingComments(); typ == 0 {
 			panic(fmt.Sprintf("not a CREATE MATERIALIZED VIEW statement: %s", sql))
@@ -1922,6 +1935,12 @@ func MaterializedViewQuery(sql string, mode ParserMode) string {
 		}
 		end = tkn.offset()
 	}
+}
+
+// WithNoData returns a CREATE MATERIALIZED VIEW statement that does not fill the view
+func WithNoData(sql string, mode ParserMode) string {
+	query := MaterializedViewQuery(sql, mode)
+	return sql[:strings.LastIndex(sql, query)] + query + " WITH NO DATA"
 }
 
 // NameAt returns the name at the offset, which may follow a qualifier there, or the contents of the
@@ -1944,18 +1963,108 @@ func ReplaceToken(sql string, mode ParserMode, index int, replacement string) st
 	return sql[:token.start] + replacement + sql[token.end:]
 }
 
-// ReplaceQualifiers replaces the schema in front of the names for which the function returns true
+// CalledNames returns the names in the SQL that a parenthesis follows, and all words in its literals
+func CalledNames(sql string, mode ParserMode) []string {
+	var names []string
+	tokens := scanTokens(sql, mode)
+	for i, token := range tokens {
+		if token.typ == STRING {
+			names = append(names, Words(token.val, mode)...)
+		} else if token.isWord() && i+1 < len(tokens) && tokens[i+1].typ == '(' {
+			names = append(names, token.val)
+		}
+	}
+	return names
+}
+
+// ReplaceQualifiers replaces the schema in front of the names, other than those of functions that are
+// called, for which the function returns true. A literal may have such a name for a regclass.
 func ReplaceQualifiers(sql string, mode ParserMode, schema string, matches func(schema, name string) bool) string {
 	var replaced strings.Builder
 	written := 0
 	tokens := scanTokens(sql, mode)
-	for i := 0; i+2 < len(tokens); i++ {
-		if (i == 0 || tokens[i-1].typ != '.') && tokens[i+1].typ == '.' && matches(tokens[i].val, tokens[i+2].val) {
+	for i, token := range tokens {
+		if token.typ == STRING {
+			if literal := ReplaceQualifiers(token.val, mode, schema, matches); literal != token.val {
+				replaced.WriteString(sql[written:token.start] + "'" + strings.ReplaceAll(literal, "'", "''") + "'")
+				written = token.end
+			}
+		}
+		if i+2 >= len(tokens) {
+			continue
+		}
+		isCall := i+3 < len(tokens) && tokens[i+3].typ == '('
+		if (i == 0 || tokens[i-1].typ != '.') && tokens[i+1].typ == '.' && !isCall && matches(tokens[i].val, tokens[i+2].val) {
 			replaced.WriteString(sql[written:tokens[i].start] + schema)
 			written = tokens[i].end
 		}
 	}
 	return replaced.String() + sql[written:]
+}
+
+// IsUsedAsAlias reports whether the name is in the SQL other than as a qualifier, so that as a qualifier, it
+// may be that of a column
+func IsUsedAsAlias(sql string, mode ParserMode, name string) bool {
+	tokens := scanTokens(sql, mode)
+	for i, token := range tokens {
+		if token.isWord() && token.val == name && (i+1 == len(tokens) || tokens[i+1].typ != '.') {
+			return true
+		}
+	}
+	return false
+}
+
+// StorageOptions returns the names that a CREATE INDEX or CREATE VIEW statement has in its WITH (...), with
+// "tablespace" if an index has one
+func StorageOptions(sql string, mode ParserMode) []string {
+	var options []string
+	tokens := slices.DeleteFunc(scanTokens(sql, mode), func(token sqlToken) bool { return token.typ == COMMENT })
+	depth, hasColumns, inOptions := 0, false, false
+	for i, token := range tokens {
+		switch {
+		case token.typ == '(':
+			depth++
+			inOptions = inOptions || depth == 1 && i > 0 && tokens[i-1].typ == WITH
+		case token.typ == ')':
+			depth--
+			hasColumns = true
+			inOptions = inOptions && depth > 0
+		case depth == 0 && (token.typ == AS || token.typ == WHERE):
+			return options
+		case depth == 0 && hasColumns && token.val == "tablespace" && !token.quoted:
+			options = append(options, token.val)
+		case inOptions && depth == 1 && token.isWord() && (tokens[i-1].typ == '(' || tokens[i-1].typ == ','):
+			name := token.val
+			if i+2 < len(tokens) && tokens[i+1].typ == '.' {
+				name += "." + tokens[i+2].val
+			}
+			options = append(options, name)
+		}
+	}
+	return options
+}
+
+// WithIndexOption returns a CREATE INDEX statement that also has the assignment in its WITH (...)
+func WithIndexOption(sql, assignment string, mode ParserMode) string {
+	depth, hasColumns, end := 0, false, 0
+	tokens := slices.DeleteFunc(scanTokens(sql, mode), func(token sqlToken) bool { return token.typ == COMMENT })
+	for i, token := range tokens {
+		switch {
+		case token.typ == '(':
+			depth++
+		case token.typ == ')':
+			depth--
+			hasColumns = true
+		case depth > 0 || !hasColumns:
+		case token.typ == WITH && i+1 < len(tokens) && tokens[i+1].typ == '(':
+			open := tokens[i+1].end
+			return sql[:open] + assignment + ", " + sql[open:]
+		case token.typ == WHERE || token.typ == ';' || token.val == "tablespace" && !token.quoted:
+			return sql[:end] + " WITH (" + assignment + ")" + sql[end:]
+		}
+		end = token.end
+	}
+	return sql[:end] + " WITH (" + assignment + ")" + sql[end:]
 }
 
 // SplitLiterals returns the SQL with its string literals emptied, and what they contain
@@ -1970,6 +2079,110 @@ func SplitLiterals(sql string, mode ParserMode) (rest string, literals []string)
 		}
 	}
 	return emptied.String() + sql[written:], literals
+}
+
+// SetParameters returns the parameter that each statement sets, or an empty one for other statements than SET
+func SetParameters(sql string, mode ParserMode) []string {
+	var parameters []string
+	var words []string
+	for _, token := range append(scanTokens(sql, mode), sqlToken{typ: ';'}) {
+		switch {
+		case token.typ == COMMENT:
+		case token.typ != ';':
+			words = append(words, token.val)
+		case len(words) > 0:
+			parameter := ""
+			if len(words) > 2 && words[0] == "set" {
+				parameter = words[1]
+				if parameter == "local" || parameter == "session" {
+					parameter = words[2]
+				}
+			}
+			parameters = append(parameters, parameter)
+			words = nil
+		}
+	}
+	return parameters
+}
+
+// EndsTransaction reports whether any of the statements is one that ends a transaction
+func EndsTransaction(sql string, mode ParserMode) bool {
+	tokens := slices.DeleteFunc(scanTokens(sql, mode), func(token sqlToken) bool { return token.typ == COMMENT })
+	atStart, atomic := true, false
+	for i, token := range tokens {
+		next := func(offset int) string {
+			if i+offset < len(tokens) {
+				return tokens[i+offset].val
+			}
+			return ""
+		}
+		if token.val == "begin" && next(1) == "atomic" {
+			atomic = true
+		}
+		if atStart {
+			switch token.val {
+			case "end":
+				if !atomic {
+					return true
+				}
+				atomic = false // The end of the body of a function
+			case "commit", "abort":
+				return true
+			case "rollback":
+				if next(1) != "to" && next(2) != "to" { // A savepoint
+					return true
+				}
+			case "prepare":
+				if next(1) == "transaction" {
+					return true
+				}
+			}
+		}
+		atStart = token.typ == ';'
+	}
+	return false
+}
+
+// WithIndexName returns a CREATE INDEX that has no name with the given one, as SQL writes it
+func WithIndexName(sql, name string, mode ParserMode) string {
+	for _, token := range scanTokens(sql, mode) {
+		if token.typ == ON {
+			return sql[:token.start] + name + " " + sql[token.start:]
+		}
+	}
+	return sql
+}
+
+// WithoutConcurrently returns a CREATE INDEX statement that runs in a transaction
+func WithoutConcurrently(sql string, mode ParserMode) string {
+	for _, token := range scanTokens(sql, mode) {
+		if token.typ == ON {
+			break
+		}
+		if token.val == "concurrently" && !token.quoted {
+			return sql[:token.start] + strings.TrimLeft(sql[token.end:], " \n\r\t")
+		}
+	}
+	return sql
+}
+
+// Words returns the identifiers and the keywords of the SQL, also those in its literals such as the body
+// of a function
+func Words(sql string, mode ParserMode) []string {
+	var words []string
+	for _, token := range scanTokens(sql, mode) {
+		if token.isWord() {
+			words = append(words, token.val)
+		} else if token.typ == STRING {
+			words = append(words, Words(token.val, mode)...)
+		}
+	}
+	return words
+}
+
+func (t sqlToken) isWord() bool {
+	first, _ := utf8.DecodeRuneInString(t.val)
+	return t.quoted || t.typ != STRING && t.typ != COMMENT && (first == '_' || unicode.IsLetter(first))
 }
 
 var currentTimeWords = regexp.MustCompile(`(?i)\b(now|today|tomorrow|yesterday)\b`)
@@ -2003,17 +2216,13 @@ func ReplaceCurrentTime(sql string, mode ParserMode, date, time string) string {
 func DifferInQuotes(a, b string, mode ParserMode) bool {
 	identifiers := func(sql string) (names, folded map[string]bool) {
 		names, folded = map[string]bool{}, map[string]bool{}
-		tkn := NewTokenizer(sql, mode)
+		tokens := slices.DeleteFunc(scanTokens(sql, mode), func(token sqlToken) bool { return token.typ == COMMENT })
 		prev := 0
-		for {
-			typ, val := tkn.scanSkippingComments()
-			if typ == 0 || typ == LEX_ERROR {
-				return names, folded
-			}
-			quoted := typ == ID && tkn.lastIdentifierQuoted
+		for i, token := range tokens {
+			typ, val, quoted := token.typ, token.val, token.quoted
 			// A function or a type, such as count and date, may have the name of a column
 			kind := "column "
-			if next, _ := tkn.peekToken(); next == '(' {
+			if i+1 < len(tokens) && tokens[i+1].typ == '(' {
 				kind = "function "
 			}
 			if prev == TYPECAST {
@@ -2030,6 +2239,7 @@ func DifferInQuotes(a, b string, mode ParserMode) bool {
 			names[kind+val] = true
 			folded[kind+lowered] = true
 		}
+		return names, folded
 	}
 	namesA, foldedA := identifiers(a)
 	namesB, foldedB := identifiers(b)

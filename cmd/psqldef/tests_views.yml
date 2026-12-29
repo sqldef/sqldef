@@ -3315,6 +3315,43 @@ CreateMaterializedViewWithNoDataReadByAnother:
     CREATE MATERIALIZED VIEW my AS SELECT id FROM mx;
     CREATE MATERIALIZED VIEW mz AS SELECT id FROM my WITH NO DATA;
 
+ChangeMaterializedViewAndAddWhatDependsOnIt:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id bigint);
+    CREATE MATERIALIZED VIEW status AS SELECT id FROM t;
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t;
+  desired: |
+    CREATE TABLE t (id bigint);
+    CREATE FUNCTION f() RETURNS SETOF mv LANGUAGE sql AS 'SELECT * FROM mv';
+    CREATE POLICY p ON t USING (id IN (SELECT id FROM mv));
+    CREATE POLICY q ON t USING (id IN (SELECT id FROM status));
+    CREATE MATERIALIZED VIEW status AS SELECT id FROM t WHERE id > 1;
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE id > 1;
+
+ChangeMaterializedViewToReadOneWithNoData:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id bigint);
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WITH NO DATA;
+    CREATE VIEW v AS SELECT id FROM mv;
+    CREATE MATERIALIZED VIEW mx AS SELECT id FROM t;
+  desired: |
+    CREATE TABLE t (id bigint);
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WITH NO DATA;
+    CREATE VIEW v AS SELECT id FROM mv;
+    CREATE MATERIALIZED VIEW mx AS SELECT id FROM v;
+    CREATE MATERIALIZED VIEW my AS SELECT id FROM mv;
+  up: |
+    DROP MATERIALIZED VIEW public.mx;
+    REFRESH MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mx AS SELECT id FROM v;
+    CREATE MATERIALIZED VIEW my AS SELECT id FROM mv;
+  down: |
+    DROP MATERIALIZED VIEW public.mx;
+    CREATE MATERIALIZED VIEW mx AS SELECT id FROM t;
+    DROP MATERIALIZED VIEW public.my;
+
 ChangeMaterializedViewWithNoDataReadByAnother:
   legacy_ignore_quotes: false
   current: |

@@ -61,6 +61,8 @@ func (d *PostgresDatabase) SetGeneratorConfig(config database.GeneratorConfig) {
 	config.PostgresDefaultOperatorClasses = d.defaultOpclasses
 	config.PostgresIsSameMaterializedView = d.isSameMaterializedView
 	config.PostgresViewDependents = d.viewDependents
+	config.PostgresIsUnpopulated = d.isUnpopulated
+	config.PostgresViewAttributes = d.viewAttributes
 	config.PostgresDatePartIsExtractAlias = false
 	var serverVersionNum int
 	if err := d.db.QueryRow("SHOW server_version_num").Scan(&serverVersionNum); err != nil {

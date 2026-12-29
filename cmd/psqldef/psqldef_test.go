@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -1191,13 +1192,763 @@ func TestPsqldefChangeMaterializedViewsToReadColumnOfHeldOne(t *testing.T) {
 	resetTestDatabase()
 	const table = "CREATE TABLE t (id bigint, a int);\n"
 	const function = "CREATE FUNCTION f() RETURNS SETOF mv LANGUAGE sql AS 'SELECT * FROM mv';\n"
-	mustPgExec(testDatabaseName, table+"CREATE MATERIALIZED VIEW mv AS SELECT id FROM t; CREATE MATERIALIZED VIEW mv2 AS SELECT id FROM t; CREATE MATERIALIZED VIEW mw AS SELECT mv.id FROM mv, mv2; CREATE MATERIALIZED VIEW mx AS SELECT id FROM mv;"+function)
-	tu.WriteFile("schema.sql", table+"CREATE MATERIALIZED VIEW mv AS SELECT id, a FROM t; CREATE MATERIALIZED VIEW mv2 AS SELECT id FROM t WHERE id > 1; CREATE MATERIALIZED VIEW mw AS SELECT mv.id, mv.a FROM mv, mv2; CREATE INDEX i ON mw (a); CREATE MATERIALIZED VIEW mx AS SELECT id FROM mv WHERE id > 1;\n"+function)
+	mustPgExec(testDatabaseName, table+"CREATE MATERIALIZED VIEW mv AS SELECT id FROM t; CREATE MATERIALIZED VIEW mv2 AS SELECT id FROM t; CREATE MATERIALIZED VIEW mw AS SELECT mv.id FROM mv, mv2; CREATE MATERIALIZED VIEW mx AS SELECT id FROM mv; CREATE VIEW v AS SELECT id FROM mv;"+function)
+	tu.WriteFile("schema.sql", table+"CREATE MATERIALIZED VIEW mv AS SELECT id, a FROM t; CREATE MATERIALIZED VIEW mv2 AS SELECT id FROM t WHERE id > 1; CREATE MATERIALIZED VIEW mw AS SELECT mv.id, mv.a FROM mv, mv2; CREATE MATERIALIZED VIEW mx AS SELECT id FROM mv WHERE id > 1; CREATE VIEW v AS SELECT id FROM mv;\n"+function)
 
 	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
 	assert.NotContains(t, output, "DROP MATERIALIZED VIEW \"public\".\"mw\"")
 	assert.NotContains(t, output, "DROP MATERIALIZED VIEW \"public\".\"mv2\"")
 	assert.Contains(t, output, "DROP MATERIALIZED VIEW \"public\".\"mx\"")
+}
+
+func TestPsqldefCommitEnumValueOnlyWhenUsed(t *testing.T) {
+	const table = "CREATE TABLE t (id bigint, s text%s);\n"
+	const functions = "CREATE FUNCTION f(a text) RETURNS boolean LANGUAGE plpgsql AS $$ BEGIN RETURN a = 'b'; END $$;\n"
+	for _, tc := range []struct {
+		added    string
+		expected int
+	}{
+		{functions, 1},
+		{functions + "CREATE TABLE u (e e DEFAULT 'b');\n", 2},
+	} {
+		resetTestDatabase()
+		mustPgExec(testDatabaseName, "CREATE TYPE e AS ENUM ('a'); "+fmt.Sprintf(table, ""))
+		tu.WriteFile("schema.sql", "CREATE TYPE e AS ENUM ('a', 'b', 'c');\n"+fmt.Sprintf(table, " DEFAULT 'b'")+tc.added)
+
+		output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--before-apply", "CREATE TABLE before_apply ()", "-f", "schema.sql")...)
+		assert.Equal(t, tc.expected, strings.Count(output, "COMMIT;"), output)
+		assert.Equal(t, tc.expected, strings.Count(output, "CREATE TABLE before_apply ()"), output)
+	}
+}
+
+func TestPsqldefLeaveMaterializedViewThatCannotBeChanged(t *testing.T) {
+	const tables = "CREATE TABLE t (id bigint);\nCREATE TABLE u (id bigint%s);\n"
+	const view = "CREATE MATERIALIZED VIEW mv AS SELECT id FROM u%s;\n"
+	const other = "CREATE TABLE n (id bigint);\n"
+	const reader = "CREATE VIEW v AS SELECT pg_relation_size('mv'::regclass) AS size;\n"
+	const function = "CREATE FUNCTION f() RETURNS SETOF mv LANGUAGE sql AS 'SELECT * FROM mv';\n"
+	const role = "DROP ROLE IF EXISTS test_view_reader; CREATE ROLE test_view_reader LOGIN; GRANT CREATE ON SCHEMA public TO test_view_reader;"
+	same, changed := fmt.Sprintf(tables, ""), fmt.Sprintf(view, " WHERE id > 1")
+	for name, tc := range map[string]struct {
+		setup, desired string
+		args           []string
+	}{
+		"not the owner":          {role + "GRANT SELECT ON u TO test_view_reader;", same + changed + other, []string{"-U", "test_view_reader"}},
+		"not allowed to read":    {role + "ALTER MATERIALIZED VIEW mv OWNER TO test_view_reader;", same + changed + other, []string{"-U", "test_view_reader"}},
+		"new column of row type": {"", same + changed + "CREATE TABLE n (id bigint, r mv);\n", nil},
+		"new default":            {"", same + changed + "CREATE TABLE n (id bigint DEFAULT pg_relation_size('mv'::regclass));\n", nil},
+		"reader outside of FROM": {reader, same + changed + reader + other, nil},
+		"function not dropped":   {function, same + changed + function + other, []string{"--before-apply", "DROP TABLE IF EXISTS junk CASCADE"}},
+		"no transaction":         {"INSERT INTO u VALUES (0);", same + "CREATE MATERIALIZED VIEW mv AS SELECT 1/id AS id FROM u;\n" + other, []string{"--disable-ddl-transaction"}},
+		"failing query":          {"INSERT INTO u VALUES (0);", same + "CREATE MATERIALIZED VIEW mv AS SELECT 1/id AS id FROM u;\n" + other, nil},
+		"unknown column":         {"", fmt.Sprintf(tables, ", b int") + "CREATE MATERIALIZED VIEW mv AS SELECT id, a FROM u;\n" + other, nil},
+		"excluded table":         {"", fmt.Sprintf(tables, ", a int") + "CREATE MATERIALIZED VIEW mv AS SELECT id, a FROM u;\n" + other, []string{"--config-inline", "target_tables: |\n  public.n\n  public.t\n"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetTestDatabase()
+			mustPgExec(testDatabaseName, same+fmt.Sprintf(view, "")+tc.setup)
+			tu.WriteFile("schema.sql", tc.desired)
+
+			output := tu.MustExecute(t, "./psqldef", append(psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql"), tc.args...)...)
+			assert.Contains(t, output, "WARN")
+			rows, err := pgQuery(testDatabaseName, "SELECT pg_get_viewdef('mv'::regclass) || to_regclass('n')")
+			assert.NoError(t, err)
+			assert.Equal(t, "SELECT id\n   FROM u;n", strings.ReplaceAll(strings.TrimSpace(rows), "u.id", "id"))
+		})
+	}
+}
+
+func TestPsqldefFailWhateverMaterializedViewsChange(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TABLE t (id bigint); INSERT INTO t VALUES (NULL); CREATE MATERIALIZED VIEW mv AS SELECT id FROM t;")
+	tu.WriteFile("schema.sql", "CREATE TABLE t (id bigint NOT NULL);\nCREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE id > 1;\n")
+
+	output, err := tu.Execute("./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+	assert.Error(t, err)
+	assert.Contains(t, output, "contains null values")
+}
+
+func TestPsqldefRestoreAttributesOfViewsCreatedAgain(t *testing.T) {
+	for _, name := range []string{"test_view_deploy", "test_View.deploy"} {
+		t.Run(name, func(t *testing.T) { testRestoreAttributesOfViews(t, name) })
+	}
+}
+
+func testRestoreAttributesOfViews(t *testing.T, role string) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, fmt.Sprintf(`DROP ROLE IF EXISTS %[1]q; CREATE ROLE %[1]q LOGIN SUPERUSER`, role))
+	const query = `
+		SELECT string_agg(concat_ws(' ', c.relname, pg_get_userbyid(c.relowner), array_to_string(c.reloptions, ','), obj_description(c.oid), (
+			SELECT string_agg(a.grantee::regrole || ':' || a.privilege_type || ':' || a.is_grantable, ',' ORDER BY a.grantee::regrole::text, a.privilege_type)
+			FROM aclexplode(c.relacl) a WHERE a.grantee <> c.relowner
+		), (
+			SELECT string_agg(att.attname || att.attacl::text, ',') FROM pg_attribute att WHERE att.attrelid = c.oid AND att.attacl IS NOT NULL
+		), (
+			SELECT string_agg(d.description, ',' ORDER BY d.objsubid) FROM pg_description d WHERE d.objoid = c.oid AND d.objsubid > 0
+		), (
+			SELECT string_agg(obj_description(i.indexrelid), ',') FROM pg_index i WHERE i.indrelid = c.oid
+		), (
+			SELECT string_agg(s.stxname || ':' || pg_get_userbyid(s.stxowner), ',') FROM pg_statistic_ext s WHERE s.stxrelid = c.oid
+		), (
+			SELECT string_agg(r.rulename, ',' ORDER BY r.rulename) FROM pg_rewrite r WHERE r.ev_class = c.oid
+		), (
+			SELECT string_agg(pg_get_expr(d.adbin, d.adrelid), ',') FROM pg_attrdef d WHERE d.adrelid = c.oid
+		)), E'\n' ORDER BY c.relname) FROM pg_class c WHERE c.relkind IN ('v', 'm') AND c.relnamespace = 'public'::regnamespace`
+	const schema = "CREATE TABLE t (id bigint, x int);\nCREATE MATERIALIZED VIEW mv AS SELECT id, x FROM t%s;\nCREATE UNIQUE INDEX i ON mv (id);\nCREATE VIEW v AS SELECT id, x FROM mv;\n"
+	mustPgExec(testDatabaseName, `DROP ROLE IF EXISTS test_view_owner, "test_View_reader", test_view_default; CREATE ROLE test_view_owner; CREATE ROLE "test_View_reader"; CREATE ROLE test_view_default;`+
+		"GRANT CREATE ON SCHEMA public TO test_view_owner; ALTER DEFAULT PRIVILEGES FOR ROLE \""+role+"\" IN SCHEMA public GRANT SELECT ON TABLES TO test_view_default;"+
+		fmt.Sprintf(schema, "")+`GRANT SELECT ON t TO test_view_owner; REVOKE ALL ON mv, v FROM test_view_default;
+		ALTER MATERIALIZED VIEW mv SET (autovacuum_enabled = false, fillfactor = 50); ALTER VIEW v SET (security_barrier = true);
+		COMMENT ON MATERIALIZED VIEW mv IS 'it''s'; CREATE STATISTICS st ON id, x FROM mv;
+		COMMENT ON COLUMN mv.x IS 'x of mv'; COMMENT ON COLUMN v.id IS 'id of v'; COMMENT ON INDEX i IS 'index';
+		CREATE RULE r AS ON INSERT TO v DO INSTEAD INSERT INTO t VALUES (NEW.id); ALTER VIEW v ALTER COLUMN x SET DEFAULT 5;
+		ALTER MATERIALIZED VIEW mv OWNER TO test_view_owner; ALTER VIEW v OWNER TO test_view_owner;
+		GRANT SELECT ON mv, v TO "test_View_reader" WITH GRANT OPTION; GRANT UPDATE ON v TO "test_View_reader"; GRANT SELECT (id) ON v TO test_view_default;
+		INSERT INTO t VALUES (1), (2); ALTER TABLE t ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON t USING (id = 2)`)
+	expected, err := pgQuery(testDatabaseName, query)
+	assert.NoError(t, err)
+	assert.Contains(t, expected, "autovacuum_enabled=false,fillfactor=50 it's")
+	tu.WriteFile("schema.sql", fmt.Sprintf(schema, " WHERE id > 0")+"ALTER TABLE t ENABLE ROW LEVEL SECURITY;\nCREATE POLICY p ON t USING (id = 2);\n")
+
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-U", role, "--enable-drop", "-f", "schema.sql")...)
+	assert.Contains(t, output, "DROP MATERIALIZED VIEW")
+	assert.NotContains(t, output, "WARN")
+	actual, err := pgQuery(testDatabaseName, query)
+	assert.NoError(t, err)
+	assert.Equal(t, expected, actual)
+	rows, err := pgQuery(testDatabaseName, "SELECT id FROM mv")
+	assert.NoError(t, err)
+	assert.Equal(t, "2\n", rows)
+	output = tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-U", role, "--enable-drop", "-f", "schema.sql")...)
+	assert.Equal(t, nothingModified, output)
+}
+
+func TestPsqldefKeepPrivilegesThatMayNotBeRevokedOnMaterializedView(t *testing.T) {
+	resetTestDatabase()
+	const table = "CREATE TABLE t (id bigint);\n"
+	mustPgExec(testDatabaseName, "DROP ROLE IF EXISTS test_view_kept; CREATE ROLE test_view_kept;"+table+"CREATE MATERIALIZED VIEW mv AS SELECT id FROM t; GRANT SELECT, UPDATE ON mv TO test_view_kept;")
+	tu.WriteFile("schema.sql", table+"CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE id > 0;\nGRANT SELECT ON mv TO test_view_kept;\n")
+
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--config-inline", "{enable_drop: true, manage: {owner: false, privilege: [{target: test_view_kept}]}}", "-f", "schema.sql")...)
+	assert.Equal(t, 1, strings.Count(output, "GRANT SELECT"), output)
+	assert.Equal(t, 1, strings.Count(output, "GRANT UPDATE"), output)
+}
+
+func TestPsqldefFailAfterCommitWithMaterializedViewChange(t *testing.T) {
+	resetTestDatabase()
+	const table = "CREATE TABLE t (id bigint, x int);\n"
+	mustPgExec(testDatabaseName, table+"INSERT INTO t VALUES (1, 1), (2, 1); CREATE TABLE u (n int); CREATE MATERIALIZED VIEW mv AS SELECT id FROM t; CREATE UNIQUE INDEX i ON mv (id);")
+	args := psqldefArgs(testDatabaseName, "--config-inline", "{enable_drop: true, create_index_concurrently: true}", "--before-apply", "SET lock_timeout = '5s'", "-f", "schema.sql")
+
+	// The index of the view is created in the transaction, so the old view stays when it fails
+	for _, index := range []string{"INDEX", "INDEX CONCURRENTLY"} {
+		tu.WriteFile("schema.sql", table+"CREATE TABLE u (n int);\nCREATE MATERIALIZED VIEW mv AS SELECT x AS id FROM t;\nCREATE UNIQUE "+index+" i ON mv (id);\n")
+		output := tu.MustExecute(t, "./psqldef", args...)
+		assert.Contains(t, output, nothingModified)
+	}
+
+	// What --before-apply does may change the views
+	tu.WriteFile("schema.sql", table+"CREATE TABLE u (n int);\nCREATE MATERIALIZED VIEW mv AS SELECT 1/(id-id) AS id FROM t;\nCREATE UNIQUE INDEX i ON mv (id);\n")
+	kept := tu.MustExecute(t, "./psqldef", append(args[:len(args):len(args)], "--before-apply", "INSERT INTO u VALUES (2)")...)
+	assert.Contains(t, kept, "WARN The definition of a materialized view may have changed")
+	assert.Contains(t, kept, nothingModified)
+
+	tu.WriteFile("schema.sql", table+"CREATE TABLE u (n int);\nCREATE UNIQUE INDEX ti ON t (x);\nCREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE id > 0;\nCREATE UNIQUE INDEX i ON mv (id);\n")
+	output, err := tu.Execute("./psqldef", args...)
+	assert.Error(t, err)
+	assert.Contains(t, output, "could not create unique index")
+	indexes, err := pgQuery(testDatabaseName, "SELECT indisvalid FROM pg_index WHERE indexrelid = 'i'::regclass")
+	assert.NoError(t, err)
+	assert.Equal(t, "true\n", indexes)
+}
+
+func TestPsqldefFillMaterializedViewAfterPolicies(t *testing.T) {
+	resetTestDatabase()
+	const tables = "CREATE TABLE t (id bigint);\nCREATE TABLE u (id bigint);\nALTER TABLE t ENABLE ROW LEVEL SECURITY;\n"
+	const views = "CREATE MATERIALIZED VIEW a AS SELECT id FROM u%[1]s;\nCREATE MATERIALIZED VIEW s AS SELECT id FROM t%[1]s;\n"
+	const policies = "CREATE POLICY p ON t USING (true);\nCREATE POLICY q ON t AS RESTRICTIVE USING (id < %s);\n"
+	mustPgExec(testDatabaseName, "DROP ROLE IF EXISTS test_view_owner; CREATE ROLE test_view_owner; GRANT CREATE ON SCHEMA public TO test_view_owner;"+
+		tables+fmt.Sprintf(views, "")+fmt.Sprintf(policies, "2")+"INSERT INTO t VALUES (1), (2); INSERT INTO u VALUES (2); GRANT SELECT ON t, u TO test_view_owner; ALTER MATERIALIZED VIEW a OWNER TO test_view_owner; ALTER MATERIALIZED VIEW s OWNER TO test_view_owner;")
+	tu.WriteFile("schema.sql", tables+fmt.Sprintf(views, " WHERE id > 0")+fmt.Sprintf(policies, "(SELECT max(a.id) FROM a)"))
+
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+	assert.Contains(t, output, "REFRESH MATERIALIZED VIEW")
+	assert.NotContains(t, output, "WARN")
+}
+
+func TestPsqldefChangeMaterializedViewToView(t *testing.T) {
+	const table = "CREATE TABLE t (id bigint, x int);\n"
+	const roles = "DROP ROLE IF EXISTS test_view_deploy, test_view_owner; CREATE ROLE test_view_owner; CREATE ROLE test_view_deploy LOGIN %s IN ROLE test_view_owner; "
+	for name, tc := range map[string]struct {
+		setup string
+		args  []string
+	}{
+		"no transaction":             {"", []string{"--disable-ddl-transaction"}},
+		"owner that may not create":  {fmt.Sprintf(roles, "INHERIT") + "REVOKE CREATE ON SCHEMA public FROM PUBLIC; ALTER SCHEMA public OWNER TO test_view_deploy; ALTER TABLE t OWNER TO test_view_deploy; ALTER MATERIALIZED VIEW mv OWNER TO test_view_owner", []string{"-U", "test_view_deploy"}},
+		"role set by --before-apply": {fmt.Sprintf(roles, "NOINHERIT") + "ALTER SCHEMA public OWNER TO test_view_owner; ALTER TABLE t OWNER TO test_view_owner; ALTER MATERIALIZED VIEW mv OWNER TO test_view_owner", []string{"-U", "test_view_deploy", "--before-apply", "SET ROLE test_view_owner"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetTestDatabase()
+			mustPgExec(testDatabaseName, table+"CREATE MATERIALIZED VIEW mv AS SELECT id, x FROM t;"+tc.setup)
+			tu.WriteFile("schema.sql", table+"CREATE VIEW mv AS SELECT id FROM t;\n")
+
+			tu.MustExecute(t, "./psqldef", append(psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql"), tc.args...)...)
+			output := tu.MustExecute(t, "./psqldef", append(psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql"), tc.args...)...)
+			assert.Equal(t, nothingModified, output)
+			rows, err := pgQuery(testDatabaseName, "SELECT relkind FROM pg_class WHERE oid = 'mv'::regclass")
+			assert.NoError(t, err)
+			assert.Equal(t, "v\n", rows)
+		})
+	}
+}
+
+func TestPsqldefRestoreDetailsOfViewsCreatedAgain(t *testing.T) {
+	resetTestDatabase()
+	const table = "CREATE TABLE t (id bigint, x text, n int);\n"
+	const readers = "CREATE INDEX ON mv (id);\nCREATE INDEX ON mv (n);\nCREATE VIEW w AS SELECT id FROM mv;\n"
+	mustPgExec(testDatabaseName, table+"CREATE MATERIALIZED VIEW mv AS SELECT id, x, n FROM t;"+readers+`
+		ALTER INDEX mv_n_idx RENAME TO other;
+		ALTER MATERIALIZED VIEW mv SET (toast.autovacuum_enabled = false, autovacuum_enabled = true);
+		CREATE STATISTICS st ON id, n FROM mv;
+		CREATE RULE r AS ON INSERT TO w DO INSTEAD NOTHING;
+		COMMENT ON STATISTICS st IS 'statistics';
+		COMMENT ON RULE r ON w IS 'rule';
+		COMMENT ON INDEX mv_id_idx IS 'index';
+		COMMENT ON INDEX other IS 'other index';
+		REVOKE INSERT, UPDATE, DELETE ON w FROM CURRENT_USER;
+		ALTER INDEX other SET (fillfactor = 50);
+	`)
+	const query = `
+		SELECT string_agg(description, ',' ORDER BY description) FROM pg_description
+		WHERE objoid IN ('mv_id_idx'::regclass, 'other'::regclass, (SELECT oid FROM pg_statistic_ext WHERE stxname = 'st'), (SELECT oid FROM pg_rewrite WHERE rulename = 'r'))
+		UNION ALL SELECT array_to_string(reloptions, ',') FROM pg_class WHERE oid = (SELECT reltoastrelid FROM pg_class WHERE oid = 'mv'::regclass)
+		UNION ALL SELECT array_to_string(reloptions, ',') FROM pg_class WHERE oid = 'mv'::regclass
+		UNION ALL SELECT array_to_string(reloptions, ',') FROM pg_class WHERE oid = 'other'::regclass
+		UNION ALL SELECT relacl::text FROM pg_class WHERE oid = 'w'::regclass`
+	before, err := pgQuery(testDatabaseName, query)
+	assert.NoError(t, err)
+	for _, config := range []string{"legacy_ignore_quotes: true", "legacy_ignore_quotes: false"} {
+		tu.WriteFile("schema.sql", table+"CREATE MATERIALIZED VIEW mv AS SELECT id, x, n FROM t WHERE id > "+strconv.Itoa(len(config))+";\n"+readers)
+		output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "--config-inline", config, "-f", "schema.sql")...)
+		assert.Contains(t, output, "DROP MATERIALIZED VIEW")
+		assert.NotContains(t, output, "WARN")
+		after, err := pgQuery(testDatabaseName, query)
+		assert.NoError(t, err)
+		assert.Equal(t, before, after)
+	}
+}
+
+func TestPsqldefRenameToMixedCaseWhatMaterializedViewReads(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TABLE t (id bigint, b int); CREATE MATERIALIZED VIEW mv AS SELECT id, b AS x FROM t;")
+	tu.WriteFile("schema.sql", `
+		CREATE TABLE userTab ( -- @renamed from=t
+			id bigint,
+			userId int -- @renamed from=b
+		);
+		CREATE MATERIALIZED VIEW mv AS SELECT id, "userId" AS x FROM "userTab";
+	`)
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+	assert.Contains(t, output, "RENAME")
+	assert.NotContains(t, output, "DROP")
+}
+
+func TestPsqldefRestoreColumnsOfViewsCreatedAgain(t *testing.T) {
+	const parts = "COMMENT ON COLUMN %[1]s.x IS 'x'; GRANT SELECT (y) ON %[1]s TO PUBLIC;"
+	const statistics = "CREATE STATISTICS st ON x, y FROM %[1]s;"
+	const f = "CREATE FUNCTION f() RETURNS TABLE (x int, y int) LANGUAGE sql AS 'SELECT 1, 2';\n"
+	for name, tc := range map[string]struct{ current, desired, view, parts string }{
+		"function":            {"CREATE MATERIALIZED VIEW mv AS SELECT * FROM f();", "CREATE MATERIALIZED VIEW mv AS SELECT * FROM f() WHERE x > 0;", "mv", parts + statistics},
+		"function in reader":  {"CREATE MATERIALIZED VIEW mv AS SELECT 1 AS a; CREATE VIEW v AS SELECT * FROM f() WHERE x IN (SELECT a FROM mv);", "CREATE MATERIALIZED VIEW mv AS SELECT 2 AS a; CREATE VIEW v AS SELECT * FROM f() WHERE x IN (SELECT a FROM mv);", "v", parts},
+		"materialized before": {"CREATE MATERIALIZED VIEW mv AS SELECT x, y FROM f();", "CREATE VIEW mv AS SELECT x, y FROM f();", "mv", parts},
+		"materialized after":  {"CREATE VIEW mv AS SELECT x, y FROM f();", "CREATE MATERIALIZED VIEW mv AS SELECT x, y FROM f();", "mv", parts},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetTestDatabase()
+			mustPgExec(testDatabaseName, f+tc.current+fmt.Sprintf(tc.parts, tc.view))
+			query := fmt.Sprintf("SELECT col_description('%[1]s'::regclass, 1) || (SELECT attacl::text FROM pg_attribute WHERE attrelid = '%[1]s'::regclass AND attname = 'y') || (SELECT count(*) FROM pg_statistic_ext)", tc.view)
+			before, err := pgQuery(testDatabaseName, query)
+			assert.NoError(t, err)
+
+			tu.WriteFile("schema.sql", f+tc.desired)
+			output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+			assert.Contains(t, output, "DROP ")
+			assert.NotContains(t, output, "WARN")
+			after, err := pgQuery(testDatabaseName, query)
+			assert.NoError(t, err)
+			assert.Equal(t, before, after)
+		})
+	}
+}
+
+func TestPsqldefLeaveMaterializedViewThatCannotBeRead(t *testing.T) {
+	resetTestDatabase()
+	const table = "CREATE TABLE t (id int, j jsonb);\n"
+	mustPgExec(testDatabaseName, table+"CREATE MATERIALIZED VIEW mv AS SELECT id FROM t;")
+	tu.WriteFile("schema.sql", table+"CREATE TABLE n (id int);\nCREATE MATERIALIZED VIEW mv AS SELECT id, j #>> '{a,b}' AS x FROM t;")
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+	assert.Contains(t, output, "psqldef could not read the definition")
+	assert.Contains(t, output, "CREATE TABLE n")
+	output = tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+	assert.Contains(t, output, nothingModified)
+}
+
+func TestPsqldefDropColumnThatMaterializedViewDoesNotRead(t *testing.T) {
+	const others = "CREATE TABLE u (id bigint, b int);\nCREATE INDEX CONCURRENTLY ui ON u (id);\n"
+	for query, tc := range map[string]struct{ first, second string }{
+		"SELECT * FROM t":                   {"DROP COLUMN", nothingModified},
+		"SELECT t.id FROM t NATURAL JOIN u": {"WARN", "DROP MATERIALIZED VIEW"},
+		"SELECT id, b FROM t":               {"WARN", nothingModified},
+	} {
+		t.Run(query, func(t *testing.T) {
+			resetTestDatabase()
+			mustPgExec(testDatabaseName, "CREATE TABLE t (id bigint, b int); CREATE TABLE u (id bigint, b int); CREATE MATERIALIZED VIEW mv AS SELECT id FROM t;")
+			tu.WriteFile("schema.sql", "CREATE TABLE t (id bigint);\n"+others+"CREATE MATERIALIZED VIEW mv AS "+query+";")
+			for _, expected := range []string{tc.first, tc.second} {
+				output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+				assert.Contains(t, output, expected)
+				assert.Equal(t, expected == "DROP MATERIALIZED VIEW", strings.Contains(output, "DROP MATERIALIZED VIEW"))
+			}
+		})
+	}
+}
+
+func TestPsqldefAddColumnToTableWithNameOfFunctionInMaterializedView(t *testing.T) {
+	resetTestDatabase()
+	const f = "CREATE FUNCTION score(a int) RETURNS int LANGUAGE sql AS 'SELECT a';\n"
+	const mv = "CREATE MATERIALIZED VIEW mv AS SELECT id, public.score(b) AS s FROM public.score;\n"
+	mustPgExec(testDatabaseName, "CREATE TABLE score (id int, b int);"+f+mv)
+	tu.WriteFile("schema.sql", "CREATE TABLE score (id int, b int, c int);\n"+f+mv)
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+	assert.Contains(t, output, "ADD COLUMN")
+	assert.NotContains(t, output, "DROP")
+}
+
+func TestPsqldefRestoreNoRevokedColumnPrivileges(t *testing.T) {
+	resetTestDatabase()
+	const table = "CREATE TABLE t (id bigint, a int);\n"
+	const reader = "CREATE VIEW v AS SELECT id FROM mv;\n"
+	mustPgExec(testDatabaseName, "DROP ROLE IF EXISTS test_view_reader, test_view_other; CREATE ROLE test_view_reader; CREATE ROLE test_view_other;"+table+"CREATE MATERIALIZED VIEW mv AS SELECT id, a FROM t;"+reader+
+		"GRANT SELECT (id), SELECT (a) ON mv TO test_view_reader, test_view_other; GRANT SELECT (id) ON v TO test_view_reader;")
+	tu.WriteFile("schema.sql", table+"CREATE MATERIALIZED VIEW mv AS SELECT id, a FROM t WHERE id > 1;\n"+reader+"GRANT SELECT (id) ON mv TO test_view_reader;")
+	args := psqldefArgs(testDatabaseName, "--enable-drop", "--config-inline", "managed_roles: [test_view_reader]", "-f", "schema.sql")
+	output := tu.MustExecute(t, "./psqldef", args...)
+	assert.Contains(t, output, "DROP MATERIALIZED VIEW")
+	rows, err := pgQuery(testDatabaseName, `
+		SELECT string_agg(attrelid::regclass || '.' || attname || ' ' || grantee::regrole, ', ' ORDER BY 1) FROM (
+			SELECT attrelid, attname, (aclexplode(attacl)).grantee FROM pg_attribute WHERE attrelid IN ('mv'::regclass, 'v'::regclass) ORDER BY 3, 1, 2
+		) a`)
+	assert.NoError(t, err)
+	assert.Equal(t, "mv.id test_view_reader, mv.a test_view_other, mv.id test_view_other\n", rows)
+	assert.Contains(t, tu.MustExecute(t, "./psqldef", args...), nothingModified)
+}
+
+func TestPsqldefLeaveViewOfOtherType(t *testing.T) {
+	const table = "CREATE TABLE t (id bigint);\n"
+	for name, tc := range map[string]struct {
+		current, desired string
+		args             []string
+	}{
+		"failing without transaction": {"CREATE MATERIALIZED VIEW mv AS SELECT id FROM t", "CREATE VIEW mv AS SELECT id FROM t WHERE nope > 1", []string{"--disable-ddl-transaction"}},
+		"unquoted name":               {`CREATE VIEW "Mv" AS SELECT id FROM t`, "CREATE MATERIALIZED VIEW Mv AS SELECT id FROM t", nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetTestDatabase()
+			mustPgExec(testDatabaseName, table+tc.current)
+			tu.WriteFile("schema.sql", table+tc.desired+";")
+			output := tu.MustExecute(t, "./psqldef", append(psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql"), tc.args...)...)
+			assert.Contains(t, output, "WARN This run leaves a view as it is")
+			assert.Contains(t, output, nothingModified)
+		})
+	}
+}
+
+func TestPsqldefFailToReadMaterializedViewOfNewTable(t *testing.T) {
+	const query = "ORDER BY id LIMIT 10 OFFSET 2;"
+	for name, tc := range map[string]struct{ current, desired string }{
+		"new table":  {"CREATE MATERIALIZED VIEW mv AS SELECT id FROM t;", "CREATE TABLE u (id bigint); CREATE MATERIALIZED VIEW mv AS SELECT id FROM u " + query},
+		"other type": {"CREATE VIEW mv AS SELECT id FROM t;", "CREATE TABLE u (id bigint); CREATE MATERIALIZED VIEW mv AS SELECT id FROM u " + query},
+		"reader":     {"CREATE MATERIALIZED VIEW mv AS SELECT id FROM t; CREATE MATERIALIZED VIEW r AS SELECT id FROM mv;", "CREATE TABLE u (id bigint); CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE id > 1; CREATE MATERIALIZED VIEW r AS SELECT id FROM mv " + query},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetTestDatabase()
+			const table = "CREATE TABLE t (id bigint);\n"
+			mustPgExec(testDatabaseName, table+tc.current)
+			tu.WriteFile("schema.sql", table+tc.desired)
+			output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+			assert.Contains(t, output, "psqldef could not read the definition")
+			_, err := pgQuery(testDatabaseName, "SELECT id FROM u")
+			assert.NoError(t, err)
+			tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+		})
+	}
+}
+
+func TestPsqldefRestoreIndexOfReader(t *testing.T) {
+	resetTestDatabase()
+	const table = "CREATE TABLE t (id bigint);\n"
+	const reader = "CREATE MATERIALIZED VIEW r AS SELECT id FROM mv;\nCREATE INDEX ON r (id);\n"
+	mustPgExec(testDatabaseName, table+"CREATE MATERIALIZED VIEW mv AS SELECT id FROM t;"+reader+"ALTER INDEX r_id_idx RENAME TO foo; COMMENT ON INDEX foo IS 'keep';")
+	tu.WriteFile("schema.sql", table+"CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE id > 1;\n"+reader)
+	tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+	rows, err := pgQuery(testDatabaseName, "SELECT obj_description('foo'::regclass)")
+	assert.NoError(t, err)
+	assert.Equal(t, "keep\n", rows)
+}
+
+func TestPsqldefCreateDroppedReadersOfMaterializedView(t *testing.T) {
+	resetTestDatabase()
+	const table = "CREATE TABLE t (id bigint, f int);\n"
+	const readers = `CREATE FUNCTION f() RETURNS SETOF mv LANGUAGE sql AS 'SELECT * FROM mv';
+		COMMENT ON FUNCTION f() IS 'fc';
+		CREATE POLICY p ON t AS RESTRICTIVE USING (id IN (SELECT id FROM mv));
+	`
+	mustPgExec(testDatabaseName, table+"CREATE MATERIALIZED VIEW mv AS SELECT id FROM t;"+readers)
+	tu.WriteFile("schema.sql", table+"CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE id > 1;\n"+readers)
+	args := psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")
+
+	output := tu.MustExecute(t, "./psqldef", append(args[:len(args):len(args)], "--before-apply", "DROP FUNCTION f(); DROP POLICY p ON t")...)
+	assert.Contains(t, output, nothingModified)
+
+	mustPgExec(testDatabaseName, "DROP FUNCTION f(); DROP POLICY p ON t")
+	output = tu.MustExecute(t, "./psqldef", args...)
+	assert.Contains(t, output, "DROP MATERIALIZED VIEW")
+	assert.Equal(t, nothingModified, tu.MustExecute(t, "./psqldef", args...))
+}
+
+func TestPsqldefRestoreIndexesThatTargetTablesHides(t *testing.T) {
+	resetTestDatabase()
+	const table = "CREATE TABLE t (id bigint);\n"
+	const others = "CREATE UNIQUE INDEX i ON mv (id);\nCREATE MATERIALIZED VIEW r AS SELECT id FROM mv;\nCREATE INDEX j ON r (id);\n"
+	mustPgExec(testDatabaseName, table+"CREATE MATERIALIZED VIEW mv AS SELECT id FROM t;"+others+"COMMENT ON INDEX i IS 'c';")
+	tu.WriteFile("schema.sql", table+"CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE id > 1;\n"+others)
+	args := psqldefArgs(testDatabaseName, "--enable-drop", "--config-inline", "{target_tables: public.t, manage: {owner: false, privilege: [{target: '.*', drop: true}]}}", "-f", "schema.sql")
+	assert.Contains(t, tu.MustExecute(t, "./psqldef", args...), "DROP MATERIALIZED VIEW")
+	rows, err := pgQuery(testDatabaseName, "SELECT string_agg(concat_ws(' ', indexrelid::regclass, indisunique, obj_description(indexrelid)), ', ' ORDER BY indexrelid::regclass::text) FROM pg_index WHERE indrelid IN ('mv'::regclass, 'r'::regclass)")
+	assert.NoError(t, err)
+	assert.Equal(t, "i t c, j f\n", rows)
+	assert.Equal(t, nothingModified, tu.MustExecute(t, "./psqldef", args...))
+}
+
+func TestPsqldefLeaveMaterializedViewWithWholeRow(t *testing.T) {
+	t.Setenv("PSQLDEF_PARSER", "auto")
+	const table = "CREATE TABLE t (id bigint);\n"
+	const mv = "CREATE MATERIALIZED VIEW mv AS SELECT id FROM t;"
+	for name, tc := range map[string]struct{ current, desired string }{
+		"materialized view": {mv, "CREATE MATERIALIZED VIEW mv AS SELECT id, t AS r FROM t;"},
+		"view":              {mv, "CREATE VIEW mv AS SELECT t AS id FROM t;"},
+		"view of new table": {mv, "CREATE VIEW mv AS SELECT extra AS r FROM extra;"},
+		"reader":            {mv + "CREATE VIEW w AS SELECT id FROM mv;", "CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE id > 1; CREATE VIEW w AS SELECT mv FROM mv;"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetTestDatabase()
+			mustPgExec(testDatabaseName, table+tc.current)
+			tu.WriteFile("schema.sql", table+"CREATE TABLE extra (id bigint);\n"+tc.desired)
+			output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+			assert.Contains(t, output, "WARN")
+			_, err := pgQuery(testDatabaseName, "SELECT id FROM extra")
+			assert.NoError(t, err)
+		})
+	}
+}
+
+func TestPsqldefCreateManyLayersOfMaterializedViewsWithNoData(t *testing.T) {
+	resetTestDatabase()
+	schema := "CREATE TABLE t (id bigint);\nCREATE MATERIALIZED VIEW m0 AS SELECT id FROM t WITH NO DATA;\nCREATE MATERIALIZED VIEW m1 AS SELECT id FROM m0 WITH NO DATA;\n"
+	for i := 2; i < 60; i++ {
+		schema += fmt.Sprintf("CREATE MATERIALIZED VIEW m%d AS SELECT a.id FROM m%d a JOIN m%d b ON a.id = b.id WITH NO DATA;\n", i, i-1, i-2)
+	}
+	tu.WriteFile("schema.sql", schema)
+	assertApplyOutput(t, schema, wrapWithTransaction(schema))
+}
+
+func TestPsqldefRestoreOptionThatQueryNames(t *testing.T) {
+	resetTestDatabase()
+	const readers = "CREATE VIEW v AS SELECT id FROM mv WHERE k <> 'security_barrier';\nCREATE INDEX i ON mv (id) WHERE k <> 'fillfactor';\n"
+	mustPgExec(testDatabaseName, "CREATE TABLE t (id bigint, k text); CREATE MATERIALIZED VIEW mv AS SELECT id, k FROM t;"+readers+"ALTER VIEW v SET (security_barrier = true); ALTER INDEX i SET (fillfactor = 50);")
+	tu.WriteFile("schema.sql", "CREATE TABLE t (id bigint, k text);\nCREATE MATERIALIZED VIEW mv AS SELECT id, k, 1 AS n FROM t;\n"+readers)
+	tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+	options, err := pgQuery(testDatabaseName, "SELECT string_agg(relname || array_to_string(reloptions, ','), ' ' ORDER BY relname) FROM pg_class WHERE relname IN ('i', 'v')")
+	assert.NoError(t, err)
+	assert.Equal(t, "ifillfactor=50 vsecurity_barrier=true\n", options)
+}
+
+func TestPsqldefLeaveMaterializedViewWhoseReadersWouldBeRenamed(t *testing.T) {
+	for name, tc := range map[string]struct{ current, desired string }{
+		"view":  {`CREATE VIEW "UserStats" AS SELECT id AS "userId" FROM mv;`, "CREATE VIEW UserStats AS SELECT id AS userId FROM mv;"},
+		"index": {`CREATE INDEX "ByUser" ON mv (id);`, "CREATE INDEX ByUser ON mv (id);"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetTestDatabase()
+			mustPgExec(testDatabaseName, "CREATE TABLE t (id bigint); CREATE MATERIALIZED VIEW mv AS SELECT id FROM t;"+tc.current)
+			tu.WriteFile("schema.sql", "CREATE TABLE t (id bigint);\nCREATE MATERIALIZED VIEW mv AS SELECT id, 1 AS n FROM t;\n"+tc.desired)
+			output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "--config-inline", "legacy_ignore_quotes: true", "-f", "schema.sql")...)
+			assert.Contains(t, output, "would rename what differs")
+			assert.Contains(t, output, nothingModified)
+		})
+	}
+}
+
+func TestPsqldefAddColumnToTableOfMaterializedViewWithAliasNamedAsSchema(t *testing.T) {
+	resetTestDatabase()
+	const view = "CREATE MATERIALIZED VIEW app.mv AS SELECT app.orders AS n FROM app.orders AS app;\n"
+	mustPgExec(testDatabaseName, "CREATE SCHEMA app; CREATE TABLE app.orders (id bigint, orders bigint);"+view)
+	tu.WriteFile("schema.sql", "CREATE SCHEMA app;\nCREATE TABLE app.orders (id bigint, orders bigint, z bigint);\n"+view)
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+	assert.Contains(t, output, "ADD COLUMN")
+	assert.NotContains(t, output, "DROP")
+}
+
+func TestPsqldefAddColumnToTableThatMaterializedViewNamesInLiteral(t *testing.T) {
+	const query = "SELECT pg_total_relation_size('public.%[1]s') AS s, 'public.%[1]s'::regclass AS r, 'public.%[1]s[]'::regtype AS a, 'it''s' AS x, count(*) AS c FROM public.%[1]s;\n"
+	for name, renamed := range map[string]string{"add": "t", "rename": "t9"} {
+		t.Run(name, func(t *testing.T) {
+			resetTestDatabase()
+			mustPgExec(testDatabaseName, "CREATE TABLE t (id bigint); CREATE MATERIALIZED VIEW mv AS "+fmt.Sprintf(query, "t"))
+			tu.WriteFile("schema.sql", "CREATE TABLE "+renamed+" ( -- @renamed from=t\n id bigint, x int);\nCREATE MATERIALIZED VIEW mv AS "+fmt.Sprintf(query, renamed))
+			output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+			assert.Contains(t, output, "ADD COLUMN")
+			assert.NotContains(t, output, "DROP")
+			assert.NotContains(t, output, "WARN")
+		})
+	}
+}
+
+func TestPsqldefRestoreOwnerPrivilegesThatDefaultsRevoke(t *testing.T) {
+	resetTestDatabase()
+	const readers = "CREATE VIEW v AS SELECT id FROM mv;\n"
+	mustPgExec(testDatabaseName, `DROP ROLE IF EXISTS test_defaults; CREATE ROLE test_defaults LOGIN SUPERUSER; SET ROLE test_defaults;
+		CREATE TABLE t (id bigint); CREATE MATERIALIZED VIEW mv AS SELECT id FROM t;`+readers+`REVOKE DELETE ON v FROM test_defaults;
+		ALTER DEFAULT PRIVILEGES REVOKE INSERT ON TABLES FROM test_defaults; ALTER DEFAULT PRIVILEGES REVOKE UPDATE ON TABLES FROM test_defaults`)
+	tu.WriteFile("schema.sql", "CREATE TABLE t (id bigint);\nCREATE MATERIALIZED VIEW mv AS SELECT id, 1 AS n FROM t;\n"+readers)
+	const query = `SELECT string_agg(c.relname || ' ' || a.privilege_type, ',' ORDER BY c.relname, a.privilege_type)
+		FROM pg_class c, aclexplode(coalesce(c.relacl, acldefault('r', c.relowner))) a WHERE c.relname IN ('mv', 'v')`
+	before, err := pgQuery(testDatabaseName, query)
+	assert.NoError(t, err)
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-U", "test_defaults", "--enable-drop", "-f", "schema.sql")...)
+	assert.Contains(t, output, "DROP MATERIALIZED VIEW")
+	after, err := pgQuery(testDatabaseName, query)
+	assert.NoError(t, err)
+	assert.Equal(t, before, after)
+}
+
+func TestPsqldefChangeMaterializedViewsThatSeemToReadEachOther(t *testing.T) {
+	resetTestDatabase()
+	const table = "CREATE TABLE t (id bigint);\n"
+	const reader = "CREATE MATERIALIZED VIEW \"T\" AS SELECT id FROM b WITH NO DATA;\n"
+	mustPgExec(testDatabaseName, table+"CREATE MATERIALIZED VIEW b AS SELECT id FROM t WITH NO DATA;"+reader)
+	tu.WriteFile("schema.sql", table+"CREATE TABLE z (id bigint);\nCREATE MATERIALIZED VIEW b AS SELECT id FROM t WHERE id > 1 WITH NO DATA;\n"+reader)
+	tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+	_, err := pgQuery(testDatabaseName, "SELECT id FROM z")
+	assert.NoError(t, err)
+}
+
+func TestPsqldefBuildWithRestoredOptions(t *testing.T) {
+	const table = "CREATE TABLE t (id bigint);\n"
+	const index = "CREATE INDEX i ON mv (id) WHERE id > 0;\n"
+	for name, args := range map[string][]string{"managed index": nil, "hidden index": {"--config-inline", "skip_tables: public.mv"}} {
+		t.Run(name, func(t *testing.T) {
+			resetTestDatabase()
+			mustPgExec(testDatabaseName, table+"INSERT INTO t SELECT generate_series(1, 5000);"+
+				"CREATE MATERIALIZED VIEW mv WITH (fillfactor = 20) AS SELECT id FROM t; CREATE INDEX i ON mv (id) WITH (fillfactor = 20, deduplicate_items = off) WHERE id > 0;")
+			const query = "SELECT pg_relation_size('mv') || ' ' || pg_relation_size('i') || ' ' || (SELECT string_agg(o, ',' ORDER BY o) FROM pg_class, unnest(reloptions) o WHERE relname = 'i')"
+			before, err := pgQuery(testDatabaseName, query)
+			assert.NoError(t, err)
+			tu.WriteFile("schema.sql", table+"CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE id <> 0;\n"+index)
+			output := tu.MustExecute(t, "./psqldef", psqldefArgs(append([]string{testDatabaseName, "--enable-drop", "-f", "schema.sql"}, args...)...)...)
+			assert.Contains(t, output, "DROP MATERIALIZED VIEW")
+			after, err := pgQuery(testDatabaseName, query)
+			assert.NoError(t, err)
+			assert.Equal(t, before, after)
+		})
+	}
+}
+
+func TestPsqldefDoNotStartOverForSkippedMaterializedView(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TABLE t (id bigint); INSERT INTO t VALUES (NULL); CREATE MATERIALIZED VIEW mv AS SELECT id FROM t;")
+	tu.WriteFile("schema.sql", "CREATE TABLE t (id bigint NOT NULL);\nCREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE id > 1;\n")
+	output, err := tu.Execute("./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...)
+	assert.Error(t, err)
+	assert.Equal(t, 1, strings.Count(output, "SET NOT NULL"))
+}
+
+func TestPsqldefStartOverAfterCommitOfEnumValue(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TYPE e AS ENUM ('a'); CREATE TABLE t (id int, a int, c e); INSERT INTO t VALUES (1, 0, 'a'); CREATE MATERIALIZED VIEW mv AS SELECT id FROM t;")
+	tu.WriteFile("schema.sql", "CREATE TYPE e AS ENUM ('a', 'b');\nCREATE TABLE t (id int, a int, c e);\nCREATE TABLE z (id int);\nCREATE MATERIALIZED VIEW mv AS SELECT id / a AS id FROM t WHERE c <> 'b';\n")
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+	assert.Contains(t, output, "division by zero")
+	_, err := pgQuery(testDatabaseName, "SELECT 'b'::e FROM z")
+	assert.NoError(t, err)
+}
+
+func TestPsqldefChangeToViewThatFallbackCannotConvert(t *testing.T) {
+	t.Setenv("PSQLDEF_PARSER", "auto")
+	resetTestDatabase()
+	const others = "CREATE TABLE t (id bigint, x int, ts timestamptz);\nCREATE VIEW iv AS SELECT ts + INTERVAL '3' MONTH AS q FROM t;\n"
+	mustPgExec(testDatabaseName, others+"CREATE MATERIALIZED VIEW mv AS SELECT -x AS q FROM t;")
+	tu.WriteFile("schema.sql", others+"CREATE VIEW mv AS SELECT -x AS q FROM t;\n")
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+	assert.Contains(t, output, "DROP MATERIALIZED VIEW")
+	output = tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+	assert.Contains(t, output, nothingModified)
+}
+
+func TestPsqldefChangeToViewThatOnlyFallbackReads(t *testing.T) {
+	t.Setenv("PSQLDEF_PARSER", "auto")
+	resetTestDatabase()
+	const table = "CREATE TABLE t (id bigint);\n"
+	mustPgExec(testDatabaseName, table+"CREATE MATERIALIZED VIEW mv AS SELECT 1 AS zz;")
+	tu.WriteFile("schema.sql", table+"CREATE VIEW mv AS SELECT id FROM ONLY t;")
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+	assert.Contains(t, output, "DROP MATERIALIZED VIEW")
+}
+
+func TestPsqldefSkipReaderOfMaterializedViewThatBecomesView(t *testing.T) {
+	resetTestDatabase()
+	const table = "CREATE TABLE t (id bigint, x int);\n"
+	mustPgExec(testDatabaseName, table+"CREATE MATERIALIZED VIEW mv AS SELECT id, x FROM t; CREATE VIEW v AS SELECT id FROM mv;")
+	tu.WriteFile("schema.sql", table+"CREATE VIEW mv AS SELECT id, x AS y FROM t;\nCREATE VIEW v AS SELECT id, y FROM mv;\nCREATE TABLE n (id int);")
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...)
+	assert.Contains(t, output, "\nCREATE TABLE n")
+}
+
+func TestPsqldefChangeMaterializedViewToOtherView(t *testing.T) {
+	const wide = "CREATE TABLE t (id bigint, name text, z int);\n"
+	const narrow = "CREATE TABLE t (id bigint, name text);\n"
+	const roles = "DROP ROLE IF EXISTS test_view_deploy, test_view_owner; CREATE ROLE test_view_owner; CREATE ROLE test_view_deploy LOGIN IN ROLE test_view_owner; REVOKE CREATE ON SCHEMA public FROM PUBLIC; ALTER SCHEMA public OWNER TO test_view_deploy; ALTER TABLE t OWNER TO test_view_deploy; ALTER MATERIALIZED VIEW a OWNER TO test_view_owner;"
+	const policies = "ALTER TABLE t ENABLE ROW LEVEL SECURITY;\nCREATE POLICY p ON t AS RESTRICTIVE USING (%s);\n"
+	noTransaction := []string{"--disable-ddl-transaction"}
+	for name, tc := range map[string]struct {
+		current, desired string
+		args             []string
+	}{
+		"changed function": {"CREATE FUNCTION g(r a) RETURNS int LANGUAGE sql AS 'SELECT 1';", narrow + "CREATE INDEX CONCURRENTLY tn ON t (name);\nCREATE VIEW a AS SELECT id, name FROM t;\nCREATE FUNCTION g(r t) RETURNS int LANGUAGE sql AS 'SELECT 1';", nil},
+		"other quotes":     {"", wide + "CREATE VIEW a AS SELECT id AS ID FROM t;", nil},
+		"new table":        {"", narrow + "CREATE TABLE u (id bigint, q text);\nCREATE VIEW a AS SELECT t.id, u.q FROM t JOIN u ON u.id = t.id;", noTransaction},
+		"owner":            {roles, wide + "CREATE VIEW a AS SELECT id FROM t;\nCREATE TABLE n (id int);", append([]string{"-U", "test_view_deploy"}, noTransaction...)},
+		"changed policy":   {fmt.Sprintf(policies, "id = 1"), wide + "CREATE VIEW a AS SELECT id FROM t;\n" + fmt.Sprintf(policies, "id = (SELECT 1 AS a)"), noTransaction},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetTestDatabase()
+			mustPgExec(testDatabaseName, wide+`CREATE MATERIALIZED VIEW a AS SELECT id AS "Id", name, z FROM t;`+tc.current)
+			tu.WriteFile("schema.sql", tc.desired)
+			args := append(psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql"), tc.args...)
+			output := tu.MustExecute(t, "./psqldef", args...)
+			assert.Contains(t, output, "DROP MATERIALIZED VIEW")
+			assert.NotContains(t, output, "WARN")
+			if name == "changed policy" {
+				assert.Regexp(t, `DROP POLICY[^\n]*\nCREATE POLICY`, output)
+				return
+			}
+			assert.Equal(t, nothingModified, tu.MustExecute(t, "./psqldef", args...))
+		})
+	}
+}
+
+func TestPsqldefLeaveMaterializedViewThatBecomesView(t *testing.T) {
+	const table = "CREATE TABLE t (id bigint, x int);\n"
+	for name, tc := range map[string]struct {
+		desired string
+		args    []string
+	}{
+		"starting over":  {"CREATE VIEW mv AS SELECT id, x FROM t; CREATE MATERIALIZED VIEW r AS SELECT 1 / (id - id) AS id FROM t;", nil},
+		"no transaction": {"CREATE VIEW mv AS SELECT id, x FROM t; CREATE MATERIALIZED VIEW r AS SELECT 1 / (id - id) AS id FROM mv;", []string{"--disable-ddl-transaction"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetTestDatabase()
+			mustPgExec(testDatabaseName, table+"INSERT INTO t VALUES (1, 1); CREATE MATERIALIZED VIEW mv AS SELECT id FROM t; CREATE MATERIALIZED VIEW r AS SELECT id FROM mv;")
+			tu.WriteFile("schema.sql", table+tc.desired)
+			output := tu.MustExecute(t, "./psqldef", append(psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql"), tc.args...)...)
+			assert.Contains(t, output, nothingModified)
+			rows, err := pgQuery(testDatabaseName, "SELECT id FROM r")
+			assert.NoError(t, err)
+			assert.Equal(t, "1\n", rows)
+		})
+	}
+}
+
+func TestPsqldefReplaceReaderOfMaterializedViewThatBecomesViewWithoutDrop(t *testing.T) {
+	resetTestDatabase()
+	const table = "CREATE TABLE t (id bigint);\n"
+	mustPgExec(testDatabaseName, table+"CREATE MATERIALIZED VIEW mv AS SELECT id FROM t; CREATE VIEW v AS SELECT id FROM mv;")
+	tu.WriteFile("schema.sql", table+"CREATE VIEW mv AS SELECT id FROM t;\nCREATE VIEW v AS SELECT id, 2 AS k FROM mv WHERE id > 5;\n")
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...)
+	assert.Contains(t, output, "\nCREATE OR REPLACE VIEW")
+}
+
+func TestPsqldefFillOnlyMaterializedViewsThatAreRead(t *testing.T) {
+	const table = "CREATE TABLE t (id bigint);\n"
+	const m1 = "CREATE MATERIALIZED VIEW m1 AS SELECT id FROM t WITH NO DATA;\n"
+	const m2 = "CREATE MATERIALIZED VIEW m2 AS SELECT id FROM m1"
+	const m3 = "CREATE VIEW v AS SELECT id FROM m2;\nCREATE MATERIALIZED VIEW m3 AS SELECT id FROM v;\n"
+	for name, tc := range map[string]struct {
+		current, desired string
+		refreshed        []string
+	}{
+		"source with data":         {m1 + "REFRESH MATERIALIZED VIEW m1;" + m2 + "; REFRESH MATERIALIZED VIEW m1 WITH NO DATA;", m1 + m2 + ";\n" + m3, nil},
+		"sources without data":     {m1 + m2 + " WITH NO DATA;", m1 + m2 + " WITH NO DATA;\n" + m3, []string{"m1", "m2"}},
+		"new source without data":  {m1, m1 + m2 + " WITH NO DATA;\n" + m3, []string{"m1", "m2"}},
+		"new sources without data": {"", m1 + m2 + " WITH NO DATA;\n" + m3, []string{"m1", "m2"}},
+		"new reader without data":  {m1, m1 + m2 + " WITH NO DATA;\n", nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetTestDatabase()
+			mustPgExec(testDatabaseName, table+tc.current)
+			tu.WriteFile("schema.sql", table+tc.desired)
+			output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+			var refreshed []string
+			for _, match := range regexp.MustCompile(`REFRESH MATERIALIZED VIEW "public"."(\w+)"`).FindAllStringSubmatch(output, -1) {
+				refreshed = append(refreshed, match[1])
+			}
+			assert.Equal(t, tc.refreshed, refreshed, output)
+		})
+	}
+}
+
+func TestPsqldefDefineMaterializedViewTwice(t *testing.T) {
+	resetTestDatabase()
+	const table = "CREATE TABLE t (id bigint);\n"
+	mustPgExec(testDatabaseName, table+"CREATE MATERIALIZED VIEW mv AS SELECT id FROM t;")
+	tu.WriteFile("schema.sql", table+"CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT id FROM t;\nCREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT id FROM t WHERE id > 1;\n")
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+	assert.Equal(t, nothingModified, output)
+
+	tu.WriteFile("schema.sql", table+strings.Repeat("CREATE MATERIALIZED VIEW IF NOT EXISTS mv AS SELECT id FROM t WHERE id > 1;\n", 2))
+	output = tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+	assert.Equal(t, 1, strings.Count(output, "DROP MATERIALIZED VIEW"), output)
+}
+
+func TestPsqldefFillMaterializedViewOnlyForNewReader(t *testing.T) {
+	resetTestDatabase()
+	const table = "CREATE TABLE t (id bigint);\n"
+	mustPgExec(testDatabaseName, table+"INSERT INTO t VALUES (1); CREATE MATERIALIZED VIEW b AS SELECT id FROM t;")
+	tu.WriteFile("schema.sql", table+"CREATE MATERIALIZED VIEW a AS SELECT 1/(id-id) AS id FROM t WITH NO DATA;\nCREATE MATERIALIZED VIEW b AS SELECT id FROM a;\n")
+
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...)
+	assert.NotContains(t, output, "\nREFRESH")
+	tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
+}
+
+func TestPsqldefReplaceReaderOfViewThatBecomesMaterializedWithoutDrop(t *testing.T) {
+	resetTestDatabase()
+	const table = "CREATE TABLE t (id bigint, x int);\n"
+	mustPgExec(testDatabaseName, table+"CREATE VIEW v AS SELECT id, x FROM t; CREATE VIEW w AS SELECT id FROM v;")
+	tu.WriteFile("schema.sql", table+"CREATE MATERIALIZED VIEW v AS SELECT id, x FROM t;\nCREATE VIEW w AS SELECT id, x FROM v;\nCREATE VIEW z AS SELECT x FROM w;\n")
+
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...)
+	assert.Contains(t, output, "\nCREATE OR REPLACE VIEW")
+}
+
+func TestPsqldefAddReaderOfMaterializedViewWithNoDataWithoutDrop(t *testing.T) {
+	resetTestDatabase()
+	const table = "CREATE TABLE t (id bigint);\n"
+	mustPgExec(testDatabaseName, table+"CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WITH NO DATA;")
+	tu.WriteFile("schema.sql", table+"CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE id > 1 WITH NO DATA; CREATE MATERIALIZED VIEW mw AS SELECT id FROM mv;")
+
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql")...)
+	assert.Contains(t, output, "\nREFRESH MATERIALIZED VIEW")
 }
 
 func TestPsqldefRenameColumnOfRowTypeReadByMaterializedView(t *testing.T) {
@@ -1213,16 +1964,6 @@ func TestPsqldefRenameColumnOfRowTypeReadByMaterializedView(t *testing.T) {
 
 	output = tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "-f", "schema.sql")...)
 	assert.NotContains(t, output, "DROP")
-}
-
-func TestPsqldefDropDependentOfMaterializedViewBeforeApply(t *testing.T) {
-	resetTestDatabase()
-	const table = "CREATE TABLE t (id bigint);\n"
-	mustPgExec(testDatabaseName, table+"CREATE MATERIALIZED VIEW mv AS SELECT id FROM t; CREATE SCHEMA o; CREATE VIEW o.v AS SELECT id FROM mv;")
-	tu.WriteFile("schema.sql", table+"CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE id > 1;")
-
-	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--enable-drop", "--config-inline", "target_schema: public", "--before-apply", "DROP VIEW o.v", "-f", "schema.sql")...)
-	assert.Contains(t, output, "DROP MATERIALIZED VIEW")
 }
 
 func TestPsqldefSkipExtension(t *testing.T) {

@@ -174,8 +174,31 @@ type Generator struct {
 	// changedMaterializedViews are the names of the current materialized views whose definitions differ
 	// from the desired ones
 	changedMaterializedViews map[string]bool
-	// heldViews are the names of those that differ but are left as they are, because of their dependents
-	heldViews map[string]bool
+	// filledViews are the names of the views that this run creates, or fills because another one reads them
+	filledViews map[string]bool
+	// materializedSources and fillsForReaders cache what findMaterializedSources and fillsForReader return
+	materializedSources map[string][]*View
+	fillsForReaders     map[string]bool
+	// sqlParser and currentSQL are what the current schema was read with and from
+	sqlParser  database.Parser
+	currentSQL string
+	// storedColumns are the columns that PostgreSQL gives the changed materialized views
+	storedColumns map[string][]string
+	// restoredViews are the names of the views that this run creates again to change a materialized view
+	restoredViews map[string]bool
+	// restoredIndexParts are what their indexes get back
+	restoredIndexParts map[string][]database.ViewPart
+	// restoredIndexNames are their current indexes for which the desired schema has no name
+	restoredIndexNames map[string][]Index
+	// fillsViewsLate is whether policies are created after the views. These may hide rows from the owner of a
+	// materialized view, so the views are filled after the policies, by lateFills.
+	fillsViewsLate bool
+	lateFills      []statement
+	// desiredViewDependencies is set once a view is filled
+	desiredViewDependencies map[string][]string
+	// createdAfterViews are the desired functions and policies that would keep PostgreSQL from dropping
+	// the changed materialized views
+	createdAfterViews map[DDL]bool
 
 	desiredExtensions []*Extension
 	currentExtensions []*Extension
@@ -279,12 +302,21 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 		indexToTable:        make(map[string]QualifiedName),
 		postgresCheckPlans:  make(map[string]*postgresCheckMatchPlan),
 		emittedPrivileges:   make(map[string]bool),
+		filledViews:         make(map[string]bool),
+		materializedSources: make(map[string][]*View),
+		fillsForReaders:     make(map[string]bool),
+		restoredViews:       make(map[string]bool),
+		storedColumns:       make(map[string][]string),
+		sqlParser:           sqlParser,
+		currentSQL:          currentSQL,
+		restoredIndexParts:  make(map[string][]database.ViewPart),
+		restoredIndexNames:  make(map[string][]Index),
 		postgresIndexPlans:  make(map[string]*postgresIndexMatchPlan),
 	}
 	if mode == GeneratorModePostgres {
 		generator.desiredSizedVarcharColumns = sizedVarcharColumns(desiredAggregated.Tables, mode)
 		generator.resolveExpressionTypes()
-		generator.findChangedMaterializedViews()
+		generator.findChangedMaterializedViews(desiredDDLs)
 	}
 	// Build index-to-table mapping before any tables are dropped
 	generator.buildIndexToTableMap()
@@ -323,6 +355,16 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	exclusionDDLs := []statement{}
 	viewDDLs := []statement{}
 	viewTriggerDDLs := []statement{}
+	viewReaderDDLs := []statement{}
+	// A DROP of what is created again stays before the views, as its current definition may read them too
+	appendReader := func(desired DDL, ddls []statement) {
+		if last := len(ddls) - 1; last >= 0 && g.createdAfterViews[desired] {
+			interDDLs = append(interDDLs, ddls[:last]...)
+			viewReaderDDLs = append(viewReaderDDLs, ddls[last])
+		} else {
+			interDDLs = append(interDDLs, ddls...)
+		}
+	}
 	ownerDDLs := []statement{} // Owners must come after CREATE VIEW, which resets them
 	// PostgreSQL refuses to give a sequence another owner than that of the table it is tied to
 	sequenceOwnerDDLs := []statement{}
@@ -413,11 +455,17 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 			}
 			// For now, we don't support modifying partition bounds - only create or keep as-is
 		case *CreateIndex:
+			desired = g.withRestoredName(desired)
 			idxDDLs, err := g.generateDDLsForCreateIndex(desired.tableName, desired.index, desired)
 			if err != nil {
 				return nil, err
 			}
-			indexDDLs = append(indexDDLs, idxDDLs...)
+			if g.restoredViews[g.viewKey(&View{name: desired.tableName})] {
+				// Before what may commit the transaction that drops the old view
+				viewDDLs = append(viewDDLs, g.restoreIndex(desired, idxDDLs)...)
+			} else {
+				indexDDLs = append(indexDDLs, idxDDLs...)
+			}
 		case *AddIndex:
 			idxDDLs, err := g.generateDDLsForCreateIndex(desired.tableName, desired.index, desired)
 			if err != nil {
@@ -444,7 +492,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
-			interDDLs = append(interDDLs, policyDDLs...)
+			appendReader(desired, policyDDLs)
 		case *SetTableOwner:
 			ddls, err := g.generateDDLsForSetTableOwner(desired)
 			if err != nil {
@@ -492,7 +540,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
-			interDDLs = append(interDDLs, functionDDLs...)
+			appendReader(desired, functionDDLs)
 		case *Type:
 			typeDDLs, err := g.generateDDLsForCreateType(desired)
 			if err != nil {
@@ -560,6 +608,8 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	ddls = append(ddls, createSchemaDDLs...)
 	ddls = append(ddls, interDDLs...)
 	ddls = append(ddls, viewDDLs...)
+	ddls = append(ddls, viewReaderDDLs...)
+	ddls = append(ddls, g.lateFills...)
 	ddls = append(ddls, viewTriggerDDLs...)
 	ddls = append(ddls, metadataDDLs...)
 	// After viewDDLs: a recreated view is owned by the connecting role until this runs.
@@ -837,9 +887,6 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 			desiredView := g.findViewByName(g.desiredViews, currentView.name)
 			if desiredView == nil {
 				continue // Already handled in drop views above
-			}
-			if g.heldViews[g.viewKey(currentView)] && desiredView.viewType != "MATERIALIZED VIEW" {
-				continue // The desired view cannot have indexes
 			}
 			plan := g.postgresIndexMatchPlan(currentView.name, nil, currentView.indexes, desiredView.indexes)
 			for currentIndex, index := range plan.current {
@@ -2064,16 +2111,26 @@ func (g *Generator) generateDDLsForCreateIndex(tableName QualifiedName, desiredI
 	var indexDDL statement
 	switch input := input.(type) {
 	case *CreateIndex:
+		// Nobody reads a materialized view that is created again yet, and when one of its indexes fails,
+		// the transaction brings the old view back
+		onRestoredView := g.restoredViews[g.viewKey(&View{name: tableName})]
+		concurrently := g.mode == GeneratorModePostgres && g.config.CreateIndexConcurrently && !onRestoredView
+		if onRestoredView {
+			desiredIndex.concurrently = false
+		}
 		// For CREATE INDEX, handle statement regeneration based on mode
 		if g.mode == GeneratorModePostgres && !g.legacyIgnoreQuotes {
 			// Quote-aware mode: always regenerate to ensure proper schema qualification and quoting
-			if g.config.CreateIndexConcurrently {
+			if concurrently {
 				desiredIndex.concurrently = true
 			}
 			indexDDL = createIndexStatement{d: g.dialect, table: tableName, index: desiredIndex}
 		} else {
 			createIndex := input.statement
-			if g.mode == GeneratorModePostgres && g.config.CreateIndexConcurrently && !desiredIndex.concurrently {
+			if onRestoredView {
+				createIndex = parser.WithoutConcurrently(createIndex, parser.ParserModePostgres)
+			}
+			if concurrently && !desiredIndex.concurrently {
 				// Legacy mode with CONCURRENTLY config: insert CONCURRENTLY into original statement
 				// This preserves the original formatting while adding the keyword
 				createIndex = insertConcurrentlyIntoCreateIndex(createIndex)
@@ -2092,10 +2149,6 @@ func (g *Generator) generateDDLsForCreateIndex(tableName QualifiedName, desiredI
 	if currentTable == nil { // Views or non-existent tables
 		currentView := g.findViewByName(g.currentViews, tableName)
 		if currentView != nil {
-			if g.lacksIndexColumns(currentView, desiredIndex) {
-				g.trackHeldBackIndex(tableName, desiredIndex.name)
-				return ddls, nil
-			}
 			if g.mode == GeneratorModePostgres {
 				// Built before this statement changes currentView.indexes, even for a named index.
 				desiredView := g.findViewByName(g.desiredViews, tableName)
@@ -2505,7 +2558,14 @@ func (g *Generator) shouldDropAndCreateView(currentView *View, desiredView *View
 		if currentView.viewType == "MATERIALIZED VIEW" || desiredView.viewType == "MATERIALIZED VIEW" {
 			return true
 		}
+	}
+	return g.changesViewColumns(currentView, desiredView)
+}
 
+// changesViewColumns reports whether CREATE OR REPLACE VIEW refuses to change a plain view to the desired
+// one for its columns
+func (g *Generator) changesViewColumns(currentView *View, desiredView *View) bool {
+	if g.mode == GeneratorModePostgres {
 		// A quoted output column renamed only in case is a renamed column
 		if !g.legacyIgnoreQuotes {
 			tableLookup := g.createTableLookup()
@@ -2638,6 +2698,7 @@ func datePartCallsByColumn(definition parser.SelectStatement) map[string][]strin
 type recreatedView struct {
 	view     *View
 	heldBack bool
+	restored bool // Whether it gets back what the desired schema does not have
 }
 
 func (g *Generator) generateDDLsForCreateView(desiredView *View) ([]statement, error) {
@@ -2651,10 +2712,7 @@ func (g *Generator) generateDDLsForCreateView(desiredView *View) ([]statement, e
 			// The dependent view was dropped by the recreation of a view it depends on, which
 			// decided whether this CREATE runs too.
 			view.owner = previous.view.owner
-			recreateDDLs := g.createFilledView(view)
-			if owner, ok := g.restoreViewOwner(&view); ok {
-				recreateDDLs = append(recreateDDLs, owner)
-			}
+			recreateDDLs := g.recreateView(previous.view, &view, previous.restored)
 			if previous.heldBack {
 				ddls = append(ddls, skippedStatements(recreateDDLs)...)
 				// A held-back recreation keeps its existing indexes.
@@ -2664,11 +2722,7 @@ func (g *Generator) generateDDLsForCreateView(desiredView *View) ([]statement, e
 				view.indexes = nil
 			}
 		} else {
-			if g.mode == GeneratorModePostgres && view.withNoData {
-				ddls = append(ddls, g.createFilledView(view)...)
-			} else {
-				ddls = append(ddls, inputStatement{statement: desiredView.statement})
-			}
+			ddls = append(ddls, g.createFilledView(&view, inputStatement{statement: desiredView.statement}, nil, false)...)
 			view.indexes = nil
 		}
 		g.currentViews = append(g.currentViews, &view)
@@ -2679,34 +2733,30 @@ func (g *Generator) generateDDLsForCreateView(desiredView *View) ([]statement, e
 				var recreateDDLs []statement
 				var dependents []*View
 				// The dependents of a materialized view that is held back can still be replaced
-				heldBack := !g.config.EnableDrop && currentView.viewType == "MATERIALIZED VIEW"
+				materialized := currentView.viewType == "MATERIALIZED VIEW" || desiredView.viewType == "MATERIALIZED VIEW"
+				heldBack := !g.config.EnableDrop && materialized && !g.changesToOtherView(currentView, desiredView)
 				if g.mode == GeneratorModePostgres && !heldBack {
 					// Drop current dependents first. The main loop recreates them in desired
 					// dependency order, which may differ from the current graph.
 					for _, depView := range slices.Backward(g.findDependentViews(desiredView.name)) {
 						recreateDDLs = append(recreateDDLs, g.dropView(depView))
-						dependents = append(dependents, depView)
+						kept := *depView
+						dependents = append(dependents, &kept)
 						g.forgetViewMetadata(depView)
 						g.currentViews = slices.DeleteFunc(g.currentViews, func(v *View) bool { return v == depView })
 					}
 				}
 				recreateDDLs = append(recreateDDLs, g.dropView(currentView))
-				recreateDDLs = append(recreateDDLs, g.createFilledView(*desiredView)...)
-				g.forgetViewMetadata(currentView)
-				if g.config.EnableDrop && currentView.viewType == "MATERIALIZED VIEW" {
-					slog.Warn("A materialized view is dropped and created again to change it. Its comment, and the owner and the privileges of roles that sqldef does not manage, are not restored.",
-						"view", currentView.name.RawString())
-				}
 				view := *desiredView
 				view.owner = currentView.owner
-				if owner, ok := g.restoreViewOwner(&view); ok {
-					recreateDDLs = append(recreateDDLs, owner)
-				}
+				restored := g.config.PostgresKeepMaterializedViews == "" && !g.config.DisableDdlTransaction && (currentView.viewType == "MATERIALIZED VIEW" || desiredView.viewType == "MATERIALIZED VIEW")
+				recreateDDLs = append(recreateDDLs, g.recreateView(currentView, &view, restored)...)
+				g.forgetViewMetadata(currentView)
 
 				var recreated bool
 				ddls, recreated = g.appendRecreateStatements(ddls, recreate{statements: recreateDDLs})
 				for _, depView := range dependents {
-					g.recreatedViews[g.viewKey(depView)] = recreatedView{view: depView, heldBack: !recreated}
+					g.recreatedViews[g.viewKey(depView)] = recreatedView{view: depView, heldBack: !recreated, restored: restored}
 				}
 			} else {
 				ddls = append(ddls, g.createView(*desiredView, true))
@@ -2727,6 +2777,9 @@ func (g *Generator) generateDDLsForCreateView(desiredView *View) ([]statement, e
 			currentView.viewType = desiredView.viewType
 		}
 	}
+
+	// The schema may define the view again
+	delete(g.changedMaterializedViews, g.viewKey(desiredView))
 
 	// Examine policies in desiredTable to delete obsoleted policies later
 	// Only add to desiredViews if it doesn't already exist (it may have been pre-populated from aggregation)
