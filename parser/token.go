@@ -703,7 +703,7 @@ func (tkn *Tokenizer) recordGenerationSource(typ int) {
 		if tkn.generationDepth == 0 {
 			source := ""
 			if tkn.generationStart >= 0 {
-				source = strings.TrimSpace(tkn.buf[tkn.generationStart:tkn.offset()-1])
+				source = strings.TrimSpace(tkn.buf[tkn.generationStart : tkn.offset()-1])
 			}
 			tkn.generationSources = append(tkn.generationSources, source)
 		}

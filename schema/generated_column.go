@@ -511,8 +511,8 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table, createsIn
 					}
 					// PostgreSQL changes the column of both tables at once, while the schema has two of them
 					if slices.ContainsFunc(limits.Relatives, func(relative QualifiedName) bool {
-					return change == generatedColumnRecreate || g.findTableByName(g.currentTables, relative) != nil
-				}) {
+						return change == generatedColumnRecreate || g.findTableByName(g.currentTables, relative) != nil
+					}) {
 						slog.Warn("psqldef leaves a generated column as it is, as another table inherits it or has it inherited",
 							"table", current.name.RawString(), "column", currentColumn.name.Name)
 						left = append(left, currentColumn)
