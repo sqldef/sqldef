@@ -1,0 +1,27 @@
+package sqldef
+
+import (
+	"errors"
+	"fmt"
+	"testing"
+
+	"github.com/lib/pq"
+)
+
+func TestIsRejection(t *testing.T) {
+	for _, test := range []struct {
+		err  error
+		want bool
+	}{
+		{&pq.Error{Code: "42P07"}, true},
+		{fmt.Errorf("wrapped: %w", &pq.Error{Code: "55P04"}), true},
+		{&pq.Error{Code: "55P03"}, false},
+		{&pq.Error{Code: "40P01"}, false},
+		{&pq.Error{Code: "57014"}, false},
+		{errors.New("connection reset by peer"), false},
+	} {
+		if got := isRejection(test.err); got != test.want {
+			t.Errorf("isRejection(%v) = %v, want %v", test.err, got, test.want)
+		}
+	}
+}

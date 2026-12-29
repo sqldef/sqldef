@@ -182,10 +182,8 @@ func TestPsqldefEnumRecreationInSecondRun(t *testing.T) {
 		"PrimaryKeyOfPartition":          {before + "CREATE TABLE p (id bigint NOT NULL) PARTITION BY RANGE (id); CREATE TABLE p_1 PARTITION OF p FOR VALUES FROM (0) TO (9); CREATE TABLE a (id bigint, m mood); CREATE INDEX p_1_pkey ON a (id) WHERE m = 'ok';", after + "CREATE TABLE p (id bigint NOT NULL, CONSTRAINT pk PRIMARY KEY (id)); CREATE TABLE p_1 PARTITION OF p FOR VALUES FROM (0) TO (9); CREATE TABLE a (id bigint, m mood); CREATE INDEX p_1_pkey ON a (id) WHERE m = 'ok';", "PRIMARY KEY"},
 		"IndexOfAddedPartition":          {before + "CREATE TABLE p (id bigint PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE a (id bigint, m mood); CREATE INDEX p_2_pkey ON a (id) WHERE m = 'ok';", after + "CREATE TABLE p (id bigint PRIMARY KEY); CREATE TABLE p_2 PARTITION OF p FOR VALUES FROM (0) TO (9); CREATE TABLE a (id bigint, m mood); CREATE INDEX p_2_pkey ON a (id) WHERE m = 'ok';", "PARTITION OF p"},
 		"UnnamedIndexOfCapitalizedTable": {before + "CREATE TABLE people (id bigint, m mood); CREATE INDEX people_id_idx ON people (id) WHERE m = 'ok';", after + "CREATE TABLE People (id bigint, m mood); CREATE INDEX ON People (id); CREATE INDEX people_id_idx ON People (id) WHERE m = 'ok';", "CREATE INDEX ON"},
-		"NotNullOfPrimaryKey":            {before + "CREATE TABLE a (m mood, CONSTRAINT a_id_not_null CHECK (m = 'ok'));", after + "CREATE TABLE a (m mood, id bigint PRIMARY KEY, CONSTRAINT a_id_not_null CHECK (m = 'ok'));", "ADD COLUMN id"},
 		"UniqueColumnOfTable":            {before + "CREATE TABLE b (n int); CREATE TABLE a (id bigint, m mood); CREATE INDEX b_id_key ON a (id) WHERE m = 'ok';", after + "CREATE TABLE b (n int, id bigint UNIQUE); CREATE TABLE a (id bigint, m mood); CREATE INDEX b_id_key ON a (id) WHERE m = 'ok';", "ADD COLUMN id"},
 		"PrimaryKeyOfOtherTable":         {before + "CREATE TABLE a (id bigint, m mood); CREATE INDEX b_pkey ON a (id) WHERE m = 'ok';", after + "CREATE TABLE b (id bigint, PRIMARY KEY (id)); CREATE TABLE a (id bigint, m mood); CREATE INDEX b_pkey ON a (id) WHERE m = 'ok';", "CREATE TABLE b"},
-		"UnnamedForeignKeyOfTable":       {before + "CREATE TABLE b (id bigint PRIMARY KEY); CREATE TABLE a (id bigint, m mood, CONSTRAINT a_id_fkey CHECK (m = 'ok' OR id > 1));", after + "CREATE TABLE b (id bigint PRIMARY KEY); CREATE TABLE a (id bigint, m mood, CONSTRAINT a_id_fkey CHECK (m = 'ok' OR id > 1), FOREIGN KEY (id) REFERENCES b (id));", "FOREIGN KEY"},
 		"ConcurrentIndexOfTable":         {before + "CREATE TABLE a (id bigint, m mood); CREATE INDEX a_ok ON a (id) WHERE m = 'ok';", after + "CREATE TABLE a (id bigint, m mood); CREATE INDEX a_ok ON a (id) WHERE m = 'ok'; CREATE INDEX CONCURRENTLY a_id ON a ((id + 1));", "CREATE INDEX CONCURRENTLY a_id"},
 		"UnnamedCheckOfSameName":         {before + "CREATE TABLE a (id bigint, m mood, CONSTRAINT a_id_check CHECK (m = 'ok' OR id > 1));", after + "CREATE TABLE a (id bigint CHECK (id > 0), m mood, CONSTRAINT a_id_check CHECK (m = 'ok' OR id > 1));", "ADD CHECK (id > 0);"},
 		"ObsoleteTableRename":            {before + "CREATE TABLE old (mood mood); CREATE TABLE people (mood mood);", after + "CREATE TABLE people /* @renamed from=old */ (mood mood);", "DROP TABLE public.old;"},
@@ -202,6 +200,24 @@ func TestPsqldefEnumRecreationInSecondRun(t *testing.T) {
 			assert.NotContains(t, out, "CONCURRENTLY")
 			out, _ = applyEnumSchema(t, test.desired, database.GeneratorConfig{})
 			assert.Equal(t, nothingModified, out)
+		})
+	}
+}
+
+func TestPsqldefEnumRecreationThatPostgresRejects(t *testing.T) {
+	for name, test := range map[string]struct{ current, desired, reason string }{
+		"RemovedValueInUse":      {"CREATE TABLE t (m public.mood DEFAULT 'sad');", "CREATE TABLE t (m public.mood DEFAULT 'sad', note text);", "invalid input value for enum"},
+		"SchemaNamedLikeKeyword": {`CREATE SCHEMA "position"; CREATE TYPE "position".kind AS ENUM ('a', 'b'); CREATE TABLE t (k "position".kind);`, `CREATE SCHEMA "position"; CREATE TYPE "position".kind AS ENUM ('b'); CREATE TABLE t (k "position".kind, note text);`, "syntax error"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetTestDatabase()
+			mustPgExec(testDatabaseName, "CREATE TYPE mood AS ENUM ('sad', 'ok');"+test.current)
+			out, warnings := applyEnumSchema(t, "CREATE TYPE mood AS ENUM ('ok');"+test.desired, database.GeneratorConfig{})
+			assert.Contains(t, out, "ROLLBACK;")
+			assert.Contains(t, out, "-- Skipped: CREATE TYPE")
+			assert.Contains(t, out, "ADD COLUMN note text;\nCOMMIT;")
+			assert.Contains(t, warnings, "PostgreSQL rejected the migration with it")
+			assert.Contains(t, warnings, test.reason)
 		})
 	}
 }

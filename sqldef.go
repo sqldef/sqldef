@@ -2,12 +2,14 @@ package sqldef
 
 import (
 	_ "embed"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"log/slog"
 	"os"
 	"runtime/debug"
+	"slices"
 	"strings"
 
 	"github.com/sqldef/sqldef/v3/database"
@@ -89,12 +91,7 @@ func Run(generatorMode schema.GeneratorMode, db database.Database, sqlParser dat
 
 	defaultSchema := db.GetDefaultSchema()
 
-	var ddlSuffix string
-	if generatorMode == schema.GeneratorModeMssql {
-		ddlSuffix = "GO\n"
-	} else {
-		ddlSuffix = ""
-	}
+	ddlSuffix := ddlSuffixOf(generatorMode)
 
 	if options.Export {
 		if currentDDLs == "" {
@@ -144,7 +141,7 @@ func Run(generatorMode schema.GeneratorMode, db database.Database, sqlParser dat
 		db = dryRunDB
 	}
 
-	err = database.RunDDLs(db, ddls, options.BeforeApply, ddlSuffix, database.StdoutLogger{})
+	err = RunDDLs(generatorMode, db, sqlParser, options, currentDDLs, ddls, database.StdoutLogger{})
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -153,6 +150,45 @@ func Run(generatorMode schema.GeneratorMode, db database.Database, sqlParser dat
 		// Schema is out of sync: signal to CI without erroring.
 		os.Exit(CheckExitCode)
 	}
+}
+
+// RunDDLs runs the DDLs generated for the options and the current schema. If PostgreSQL rejects them
+// while they create an enum type again, it applies the other changes only. The transaction is a
+// single one then, so that the database is as before.
+func RunDDLs(generatorMode schema.GeneratorMode, db database.Database, sqlParser database.Parser, options *Options, currentDDLs string, ddls []string, logger database.Logger) error {
+	ddlSuffix := ddlSuffixOf(generatorMode)
+	err := database.RunDDLs(db, ddls, options.BeforeApply, ddlSuffix, logger)
+	if err == nil || generatorMode != schema.GeneratorModePostgres || !isRejection(err) {
+		return err
+	}
+	others, generateErr := schema.GenerateIdempotentDDLsKeepingEnumTypes(generatorMode, sqlParser, options.DesiredDDLs, currentDDLs, options.Config, db.GetDefaultSchema(),
+		"PostgreSQL rejected the migration with it: "+err.Error())
+	if generateErr != nil || slices.Equal(others, ddls) {
+		return err
+	}
+	return database.RunDDLs(db, others, options.BeforeApply, ddlSuffix, logger)
+}
+
+// isRejection reports whether PostgreSQL rejected a statement for what it does, rather than for the
+// state of the server or of other transactions, which the caller may want to wait for
+func isRejection(err error) bool {
+	var state interface{ SQLState() string }
+	if !errors.As(err, &state) {
+		return false
+	}
+	code := state.SQLState()
+	if code == "55P03" { // lock_not_available
+		return false
+	}
+	transient := []string{"08", "40", "53", "57", "58", "XX"}
+	return !slices.ContainsFunc(transient, func(class string) bool { return strings.HasPrefix(code, class) })
+}
+
+func ddlSuffixOf(generatorMode schema.GeneratorMode) string {
+	if generatorMode == schema.GeneratorModeMssql {
+		return "GO\n"
+	}
+	return ""
 }
 
 func ParseFiles(files []string) []string {
