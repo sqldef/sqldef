@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/sqldef/sqldef/v3/database"
 	"github.com/sqldef/sqldef/v3/parser"
 	"github.com/sqldef/sqldef/v3/schema/pgcatalog"
 	"github.com/sqldef/sqldef/v3/util"
@@ -15,8 +16,8 @@ import (
 
 // generateDDLsForEnumValues changes the values of an existing enum type. PostgreSQL can rename a
 // value and add one anywhere, but it can neither remove nor move one, for which the type is
-// created again.
-func (g *Generator) generateDDLsForEnumValues(current, desired *Type) []statement {
+// created again. databaseName is the name that the type has before this run.
+func (g *Generator) generateDDLsForEnumValues(current, desired *Type, databaseName QualifiedName) []statement {
 	var ddls []statement
 	values := enumLabels(current.enumValues)
 	desiredValues := enumLabels(desired.enumValues)
@@ -42,10 +43,10 @@ func (g *Generator) generateDDLsForEnumValues(current, desired *Type) []statemen
 	kept := slices.DeleteFunc(slices.Clone(desiredValues), func(value string) bool { return !slices.Contains(values, value) })
 	var recreation *enumRecreation
 	if !slices.Equal(values, kept) {
-		recreation = g.newEnumRecreation(current, desired)
+		recreation = g.newEnumRecreation(current, desired, databaseName)
 		if !g.config.EnableDrop {
 			// Shown as skipped, like every other drop
-		} else if obstacle := recreation.obstacle(); obstacle != "" {
+		} else if obstacle := recreation.prepare(values); obstacle != "" {
 			slog.Warn("An enum type is not created again to remove or reorder its values.",
 				"type", current.name.RawString(), "reason", obstacle)
 		} else {
@@ -81,24 +82,25 @@ func enumLabels(values []EnumValue) []string {
 // expressions are dropped and forgotten, which makes the later steps create them again from the
 // desired schema. Any other object is an obstacle, as creating it again would lose what sqldef does
 // not export, such as the options of a view, the privileges of a function, and whether a trigger is
-// disabled.
+// disabled. Only the database knows all of them, and what else would make the run fail.
 type enumRecreation struct {
 	*Generator
 	current, desired *Type
 	names            []QualifiedName // the names that the current schema has for the type
+	databaseName     QualifiedName   // the name of the type before this run
 	oldName          QualifiedName   // the name of the old type while the new one takes its place
 	columns          map[*Table][]*Column
 	leaving          []string // the columns of the type that this run drops or gives another type
+	dependents       []enumDependent
+	access           database.PostgresTypeAccess // of the old type, to give to the new one
 }
 
-func (g *Generator) newEnumRecreation(current, desired *Type) *enumRecreation {
-	r := &enumRecreation{Generator: g, current: current, desired: desired, columns: map[*Table][]*Column{}}
+func (g *Generator) newEnumRecreation(current, desired *Type, databaseName QualifiedName) *enumRecreation {
+	r := &enumRecreation{Generator: g, current: current, desired: desired, databaseName: databaseName, columns: map[*Table][]*Column{}}
 	r.names = []QualifiedName{current.name}
-	if !desired.renamedFrom.IsEmpty() {
+	if !g.qualifiedNamesEqual(databaseName, current.name) {
 		// The expressions of the current schema still name a type renamed in this run by its old name
-		if name := g.normalizeOldObjectName(desired.renamedFrom, desired.name); g.findType(g.currentTypes, &Type{name: name}) == nil {
-			r.names = append(r.names, name)
-		}
+		r.names = append(r.names, databaseName)
 	}
 	r.oldName = QualifiedName{Schema: current.name.Schema, Name: current.name.Name}
 	for i := 1; i == 1 || g.findType(g.currentTypes, &Type{name: r.oldName}) != nil; i++ {
@@ -121,14 +123,31 @@ func (g *Generator) newEnumRecreation(current, desired *Type) *enumRecreation {
 			}
 		}
 	}
+	r.dependents = r.findDependents()
 	return r
 }
 
-// obstacle returns why the type is not created again, or "". It spares the run from failing for
-// objects sqldef knows of. PostgreSQL refuses to drop the type for others, which rolls the run back.
-func (r *enumRecreation) obstacle() string {
+// enumDependent is a default, a CHECK constraint or an index to create again with the type
+type enumDependent struct {
+	table      *Table
+	kind       enumDependentKind
+	name       Ident // of the column of a default
+	constraint bool  // whether an index is one of a constraint
+}
+
+type enumDependentKind int
+
+const (
+	enumDependentDefault enumDependentKind = iota
+	enumDependentCheck
+	enumDependentIndex
+)
+
+// prepare returns why the type is not created again, or "", which spares the run from failing.
+// values are those of the current type under their names after this run.
+func (r *enumRecreation) prepare(values []string) string {
 	if r.config.DisableDdlTransaction {
-		return "A failure on a row with a removed value would leave constraints and indexes dropped without a DDL transaction."
+		return "A failure would leave constraints and indexes dropped without a DDL transaction."
 	}
 	sameName := slices.DeleteFunc(slices.Clone(r.currentTypes), func(t *Type) bool { return !r.qualifiedNamesEqual(t.name, r.current.name) })
 	if len(sameName) > 1 {
@@ -140,109 +159,54 @@ func (r *enumRecreation) obstacle() string {
 	if len(r.leaving) > 0 {
 		return r.leaving[0] + " still has the type before this run. Run again after it."
 	}
-	for _, ddls := range [][]DDL{
-		toDDLs(r.currentViews), toDDLs(r.currentFunctions), toDDLs(r.currentTriggers), toDDLs(r.currentDomains), r.unmanagedDDLs,
-	} {
-		for _, ddl := range ddls {
-			if name := r.dependent(ddl); name != "" {
-				return name + " depends on the type, and sqldef does not create it again."
-			}
+	for _, dependent := range r.dependents {
+		if dependent.name.IsEmpty() {
+			return "A constraint or an index without a name in " + dependent.table.name.RawString() + " depends on the type."
 		}
 	}
 	for _, table := range r.currentTables {
-		if slices.ContainsFunc(table.policies, func(policy Policy) bool { return r.concernsPolicy(table.name, policy) }) ||
-			slices.ContainsFunc(table.foreignKeys, func(fk ForeignKey) bool { return r.concernsForeignKey(table.name, fk) }) ||
-			slices.ContainsFunc(table.exclusions, func(exclusion Exclusion) bool { return r.concernsExclusion(table.name, exclusion) }) {
-			return "A policy, a foreign key or an exclusion constraint of " + table.name.RawString() + " depends on the type, and sqldef does not create it again."
-		}
-		if r.dependsOnColumns(table) {
-			return "A generated column, a column of a row type or a constraint without a name in " + table.name.RawString() + " depends on the type."
-		}
 		if desired := r.findDesiredTable(table.name); desired != nil {
-			hasPartitions := slices.ContainsFunc(r.currentPartitionOfs, func(partition *CreatePartitionOf) bool {
-				return r.qualifiedNamesEqual(partition.parentTable, table.name)
-			})
-			if hasPartitions && desired.partition == nil && len(r.columns[table]) > 0 {
-				// As in an exported schema file
-				return "The schema file does not tell the partition key of " + table.name.RawString() + ", which may be of the type."
-			}
 			if reason := r.desiredObstacle(desired); reason != "" {
 				return reason
 			}
 		}
 	}
-	return ""
-}
-
-func toDDLs[T DDL](objects []T) []DDL {
-	return util.TransformSlice(objects, func(object T) DDL { return object })
-}
-
-// dependent returns the name of a current object other than a managed table if it depends on the
-// type, or ""
-func (r *enumRecreation) dependent(ddl DDL) string {
-	name, depends := QualifiedName{}, false
-	switch ddl := ddl.(type) {
-	case *View:
-		name, depends = ddl.name, r.concernsView(ddl)
-	case *Function:
-		name, depends = ddl.name, r.concernsFunction(ddl)
-	case *Trigger:
-		name = ddl.name
-		depends = r.concerns(ddl.tableName, ddl.when) || slices.ContainsFunc(ddl.event, func(event TriggerEvent) bool {
-			return slices.ContainsFunc(event.columns, func(column Ident) bool { return r.changes(ddl.tableName, column) })
-		})
-	case *Domain:
-		name = ddl.name
-		depends = r.namesType(ddl.baseType) || ddl.defaultValue != nil && r.namedIn(ddl.defaultValue.expression) ||
-			slices.ContainsFunc(ddl.constraints, func(constraint DomainConstraint) bool { return r.namedIn(constraint.expression) })
-	case *CreateTable:
-		table := &ddl.table
-		name = table.name
-		depends = r.dependsOnColumns(table) ||
-			slices.ContainsFunc(getSortedColumns(table.columns), func(column *Column) bool {
-				return r.columnHasType(column, r.current) ||
-					column.check != nil && r.concerns(name, column.check.definition) ||
-					column.defaultDef != nil && r.concerns(name, column.defaultDef.expression)
-			}) ||
-			slices.ContainsFunc(table.checks, func(check CheckDefinition) bool { return r.concerns(name, check.definition) }) ||
-			slices.ContainsFunc(table.indexes, func(index Index) bool { return r.concernsIndex(name, index) }) ||
-			slices.ContainsFunc(table.foreignKeys, func(fk ForeignKey) bool { return r.concernsForeignKey(name, fk) }) ||
-			slices.ContainsFunc(table.exclusions, func(exclusion Exclusion) bool { return r.concernsExclusion(name, exclusion) })
-	case *CreateIndex:
-		name, depends = ddl.tableName, r.concernsIndex(ddl.tableName, ddl.index)
-	case *AddForeignKey:
-		name, depends = ddl.tableName, r.concernsForeignKey(ddl.tableName, ddl.foreignKey)
-	case *AddExclusion:
-		name, depends = ddl.tableName, r.concernsExclusion(ddl.tableName, ddl.exclusion)
-	case *AddPolicy:
-		name, depends = ddl.tableName, r.concernsPolicy(ddl.tableName, ddl.policy)
-	}
-	if !depends {
+	if r.config.PostgresPrepareTypeRecreation == nil {
 		return ""
 	}
-	return name.RawString()
+
+	recreation := database.PostgresTypeRecreation{Type: r.databaseName}
+	for _, value := range values {
+		if !slices.Contains(enumLabels(r.desired.enumValues), value) {
+			recreation.RemovedValues = append(recreation.RemovedValues, value)
+		}
+	}
+	for _, table := range r.currentTables {
+		for _, column := range r.columns[table] {
+			recreation.Columns = append(recreation.Columns, database.PostgresTablePart{Table: table.name, Name: column.name.Name})
+		}
+	}
+	// Those dropped for another type are still in the database
+	for _, dependent := range append(slices.Clone(r.droppedForEnums), r.dependents...) {
+		part := database.PostgresTablePart{Table: dependent.table.name, Name: dependent.name.Name}
+		switch dependent.kind {
+		case enumDependentDefault:
+			recreation.Defaults = append(recreation.Defaults, part)
+		case enumDependentCheck:
+			recreation.Constraints = append(recreation.Constraints, part)
+		case enumDependentIndex:
+			recreation.Indexes = append(recreation.Indexes, part)
+		}
+	}
+	access, obstacle, err := r.config.PostgresPrepareTypeRecreation(recreation)
+	if err != nil {
+		return "The database does not tell whether it can be: " + err.Error()
+	}
+	r.access = access
+	return obstacle
 }
 
-// dependsOnColumns reports whether a table has a generated column of the type or of a column that
-// changes, a column of the row type of a table that changes, or a constraint or an index that has no
-// name to drop it by, as in a schema file
-func (r *enumRecreation) dependsOnColumns(table *Table) bool {
-	return slices.ContainsFunc(getSortedColumns(table.columns), func(column *Column) bool {
-		return column.generated != nil && (r.columnHasType(column, r.current) || r.concerns(table.name, column.generated.exprAST)) ||
-			column.check != nil && column.check.constraintName.IsEmpty() && r.concerns(table.name, column.check.definition) ||
-			slices.ContainsFunc(r.currentTables, func(t *Table) bool {
-				return len(r.columns[t]) > 0 && r.columnHasType(column, &Type{name: t.name})
-			})
-	}) ||
-		slices.ContainsFunc(table.checks, func(check CheckDefinition) bool {
-			return check.constraintName.IsEmpty() && r.concerns(table.name, check.definition)
-		}) ||
-		slices.ContainsFunc(table.indexes, func(index Index) bool { return index.name.IsEmpty() && r.concernsIndex(table.name, index) })
-}
-
-// desiredObstacle returns why a table cannot be brought to its desired definition again, or "". The
-// current schema does not tell a partition key, nor in some versions a generated column.
+// desiredObstacle returns why a table cannot be brought to its desired definition again, or ""
 func (r *enumRecreation) desiredObstacle(table *Table) string {
 	hasType := func(column *Column) bool { return r.columnHasType(column, r.desired) }
 	concerns := func(expr parser.Expr) bool {
@@ -261,17 +225,11 @@ func (r *enumRecreation) desiredObstacle(table *Table) string {
 	const lost = " depends on the type with an expression that sqldef may not write back unchanged."
 
 	for _, column := range getSortedColumns(table.columns) {
-		if column.generated != nil && (hasType(column) || concerns(column.generated.exprAST)) {
-			return "The generated column " + table.name.RawString() + "." + column.name.Name + " depends on the type."
-		}
 		if column.check != nil && unwritable(column.check.definition) {
 			return "A CHECK constraint of " + table.name.RawString() + lost
 		}
 		if column.defaultDef == nil {
 			continue
-		}
-		if table.partition != nil && hasType(column) {
-			return "The partitions of " + table.name.RawString() + " may have defaults of their own, which sqldef does not export."
 		}
 		if hasType(column) {
 			switch plainDefault(column).expression.(type) {
@@ -282,9 +240,6 @@ func (r *enumRecreation) desiredObstacle(table *Table) string {
 		if hasType(column) && !r.writable(table, column.defaultDef.expression) || unwritable(column.defaultDef.expression) {
 			return "A default of " + table.name.RawString() + lost
 		}
-	}
-	if table.partition != nil && slices.ContainsFunc(table.partition.Expr, concerns) {
-		return "The partition key of " + table.name.RawString() + " depends on the type."
 	}
 	if slices.ContainsFunc(table.checks, func(check CheckDefinition) bool { return unwritable(check.definition) }) {
 		return "A CHECK constraint of " + table.name.RawString() + lost
@@ -397,12 +352,15 @@ func plainDefault(column *Column) *DefaultDefinition {
 }
 
 func (r *enumRecreation) run() []statement {
-	slog.Warn("An enum type is created again to remove or reorder its values. Its owner and privileges are not restored.",
+	slog.Warn("An enum type is created again to remove or reorder its values. Connections with prepared statements on its columns have to be opened again.",
 		"type", r.current.name.RawString())
 	ddls := append(r.dropDependents(), r.replaceType()...)
 	r.forgetComment("OBJECT_TYPE", r.current.name, Ident{})
-	for table, columns := range r.columns {
-		for _, column := range columns {
+	for _, table := range r.currentTables {
+		if len(r.columns[table]) > 0 && !slices.Contains(r.rewrittenTables, table) {
+			r.rewrittenTables = append(r.rewrittenTables, table)
+		}
+		for _, column := range r.columns[table] {
 			// The diff of the table sets the desired default
 			column.defaultDef = nil
 			if desired := r.findDesiredColumn(table.name, column.name); desired.defaultDef != nil {
@@ -423,6 +381,7 @@ func (r *enumRecreation) replaceType() []statement {
 		inputStatement{statement: fmt.Sprintf("CREATE TYPE %s AS ENUM (%s)", r.escapeQualifiedName(r.current.name),
 			strings.Join(util.TransformSlice(enumLabels(r.desired.enumValues), StringConstant), ", "))},
 	}
+	ddls = append(ddls, r.restoreAccess()...)
 	for _, table := range r.currentTables {
 		for _, column := range r.columns[table] {
 			if column.defaultDef != nil {
@@ -445,38 +404,79 @@ func (r *enumRecreation) replaceType() []statement {
 	return append(ddls, dropObjectStatement{d: r.dialect, kind: "TYPE", name: r.oldName})
 }
 
-// dropDependents drops the checks, defaults and indexes that would keep the columns from changing
-// their type or the type from being dropped, and removes them from the current schema
-func (r *enumRecreation) dropDependents() []statement {
+// restoreAccess gives the new type the owner and the privileges of the old one
+func (r *enumRecreation) restoreAccess() []statement {
 	var ddls []statement
-	for _, table := range r.currentTables {
-		dropCheckIf := func(check *CheckDefinition) bool {
-			if !r.concerns(table.name, check.definition) {
-				return false
-			}
-			ddls = append(ddls, r.alterTable(table.name, dropConstraintAction{name: check.constraintName}))
-			r.forgetComment("OBJECT_CONSTRAINT", table.name, check.constraintName)
-			return true
+	name := r.escapeQualifiedName(r.current.name)
+	if r.access.Owner != "" {
+		ddls = append(ddls, inputStatement{statement: fmt.Sprintf("ALTER TYPE %s OWNER TO %s", name, r.escapeGrantee(r.access.Owner))})
+	}
+	for _, grantee := range r.access.Revoked {
+		ddls = append(ddls, inputStatement{statement: fmt.Sprintf("REVOKE ALL ON TYPE %s FROM %s", name, r.escapeGrantee(grantee))})
+	}
+	for _, grant := range r.access.Granted {
+		ddl := fmt.Sprintf("GRANT USAGE ON TYPE %s TO %s", name, r.escapeGrantee(grant.Grantee))
+		if grant.WithGrantOption {
+			ddl += " WITH GRANT OPTION"
 		}
+		ddls = append(ddls, inputStatement{statement: ddl})
+	}
+	return ddls
+}
+
+// findDependents finds the checks, defaults and indexes that would keep the columns from changing
+// their type or the type from being dropped
+func (r *enumRecreation) findDependents() []enumDependent {
+	var dependents []enumDependent
+	for _, table := range r.currentTables {
 		for _, column := range getSortedColumns(table.columns) {
-			if column.check != nil && dropCheckIf(column.check) {
-				column.check = nil
+			if column.check != nil && r.concerns(table.name, column.check.definition) {
+				dependents = append(dependents, enumDependent{table: table, kind: enumDependentCheck, name: column.check.constraintName})
 			}
 			if column.defaultDef != nil && r.concerns(table.name, column.defaultDef.expression) {
-				ddls = append(ddls, r.alterTable(table.name, alterColumnDefaultAction{column: column.name}))
-				column.defaultDef = nil
+				dependents = append(dependents, enumDependent{table: table, kind: enumDependentDefault, name: column.name})
 			}
 		}
-		table.checks = slices.DeleteFunc(table.checks, func(check CheckDefinition) bool { return dropCheckIf(&check) })
-		table.indexes = slices.DeleteFunc(table.indexes, func(index Index) bool {
-			if !r.concernsIndex(table.name, index) {
-				return false
+		for _, check := range table.checks {
+			if r.concerns(table.name, check.definition) {
+				dependents = append(dependents, enumDependent{table: table, kind: enumDependentCheck, name: check.constraintName})
 			}
-			ddls = append(ddls, r.generateDropIndex(table.name, index.name, index.constraint))
-			r.forgetComment("OBJECT_INDEX", QualifiedName{Schema: table.name.Schema, Name: index.name}, Ident{})
-			return true
-		})
+		}
+		for _, index := range table.indexes {
+			if r.concernsIndex(table.name, index) {
+				dependents = append(dependents, enumDependent{table: table, kind: enumDependentIndex, name: index.name, constraint: index.constraint})
+			}
+		}
 	}
+	return dependents
+}
+
+// dropDependents drops the dependents and removes them from the current schema
+func (r *enumRecreation) dropDependents() []statement {
+	var ddls []statement
+	for _, dependent := range r.dependents {
+		table := dependent.table
+		hasName := func(name Ident) bool { return name == dependent.name }
+		switch dependent.kind {
+		case enumDependentDefault:
+			ddls = append(ddls, r.alterTable(table.name, alterColumnDefaultAction{column: dependent.name}))
+			r.findColumnByName(table.columns, dependent.name).defaultDef = nil
+		case enumDependentCheck:
+			ddls = append(ddls, r.alterTable(table.name, dropConstraintAction{name: dependent.name}))
+			r.forgetComment("OBJECT_CONSTRAINT", table.name, dependent.name)
+			for _, column := range table.columns {
+				if column.check != nil && hasName(column.check.constraintName) {
+					column.check = nil
+				}
+			}
+			table.checks = slices.DeleteFunc(table.checks, func(check CheckDefinition) bool { return hasName(check.constraintName) })
+		case enumDependentIndex:
+			ddls = append(ddls, r.generateDropIndex(table.name, dependent.name, dependent.constraint))
+			r.forgetComment("OBJECT_INDEX", QualifiedName{Schema: table.name.Schema, Name: dependent.name}, Ident{})
+			table.indexes = slices.DeleteFunc(table.indexes, func(index Index) bool { return hasName(index.name) })
+		}
+	}
+	r.droppedForEnums = append(r.droppedForEnums, r.dependents...)
 	return ddls
 }
 
@@ -510,20 +510,6 @@ func (r *enumRecreation) concerns(table QualifiedName, expr parser.Expr) bool {
 	})
 }
 
-func (r *enumRecreation) concernsForeignKey(table QualifiedName, fk ForeignKey) bool {
-	return slices.ContainsFunc(fk.indexColumns, func(column Ident) bool { return r.changes(table, column) }) ||
-		slices.ContainsFunc(fk.referenceColumns, func(column Ident) bool { return r.changes(fk.referenceTableName, column) })
-}
-
-func (r *enumRecreation) concernsExclusion(table QualifiedName, exclusion Exclusion) bool {
-	return r.concerns(table, exclusion.where) ||
-		slices.ContainsFunc(exclusion.exclusions, func(pair ExclusionPair) bool { return r.concerns(table, pair.expression) })
-}
-
-func (r *enumRecreation) concernsPolicy(table QualifiedName, policy Policy) bool {
-	return r.concerns(table, policy.using) || r.concerns(table, policy.withCheck)
-}
-
 // concernsIndex reports whether an index has an expression that concerns the type. PostgreSQL
 // rebuilds an index on a column itself.
 func (r *enumRecreation) concernsIndex(table QualifiedName, index Index) bool {
@@ -540,36 +526,6 @@ func indexExpressions(index Index) []parser.Expr {
 		}
 	}
 	return exprs
-}
-
-func (r *enumRecreation) concernsView(view *View) bool {
-	if r.namedIn(view.definition) || slices.ContainsFunc(view.indexes, func(index Index) bool { return r.concernsIndex(view.name, index) }) {
-		return true
-	}
-	deps := extractViewDependencies(view.definition, r.defaultSchema, r.mode, r.legacyIgnoreQuotes, r.config.MysqlLowerCaseTableNames)
-	for table, columns := range r.columns {
-		if slices.Contains(deps, normalizeNameKey(table.name, r.defaultSchema, r.mode, r.legacyIgnoreQuotes, r.config.MysqlLowerCaseTableNames)) &&
-			slices.ContainsFunc(columns, func(c *Column) bool { return r.viewReadsColumn(view, table.name, c.name) }) {
-			return true
-		}
-	}
-	return false
-}
-
-// concernsFunction reports whether the signature of a function names the type
-func (r *enumRecreation) concernsFunction(function *Function) bool {
-	// The parser leaves out the defaults of arguments and the columns of RETURNS TABLE
-	return slices.ContainsFunc(parser.PostgresFunctionReferences(function.statement), func(reference []string) bool {
-		schema := r.defaultSchema
-		if len(reference) > 1 {
-			schema = reference[len(reference)-2]
-		}
-		return slices.ContainsFunc(r.names, func(name QualifiedName) bool {
-			return strings.EqualFold(reference[len(reference)-1], name.Name.Name) && strings.EqualFold(schema, name.Schema.Name)
-		})
-	}) ||
-		r.namesType(strings.TrimPrefix(function.returnType, "SETOF ")) ||
-		slices.ContainsFunc(function.args, func(arg FunctionArg) bool { return r.namesType(arg.typ) })
 }
 
 // namedIn reports whether an AST casts to the type

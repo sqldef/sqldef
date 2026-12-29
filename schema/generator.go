@@ -128,7 +128,8 @@ type Generator struct {
 	currentSequences []*CreateSequence
 	sequenceUsers    []sequenceUser // in the current schema
 
-	unmanagedDDLs []DDL // what the configuration leaves out of the current schema
+	droppedForEnums []enumDependent // to create again with an enum type
+	rewrittenTables []*Table        // which lost statistics for an enum type
 
 	desiredPartitionOfs []*CreatePartitionOf
 	currentPartitionOfs []*CreatePartitionOf
@@ -211,18 +212,12 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 		return nil, err
 	}
 	sequenceUsers := collectSequenceUsers(currentDDLs, mode)
-	unmanagedDDLs := slices.Clone(currentDDLs)
 	currentDDLs = FilterObjects(currentDDLs, config, mode, defaultSchema)
 	currentDDLs = FilterSchemas(currentDDLs, config)
 	currentDDLs = FilterPrivileges(currentDDLs, config)
 	currentDDLs = FilterExtensions(currentDDLs, config)
 	currentDDLs = FilterFunctions(currentDDLs, config, defaultSchema)
 	currentDDLs = FilterSequences(currentDDLs, config, defaultSchema)
-	managed := make(map[DDL]bool, len(currentDDLs))
-	for _, ddl := range currentDDLs {
-		managed[ddl] = true
-	}
-	unmanagedDDLs = slices.DeleteFunc(unmanagedDDLs, func(ddl DDL) bool { return managed[ddl] })
 
 	currentDDLs = SortTablesByDependencies(currentDDLs, defaultSchema, mode, config.LegacyIgnoreQuotes, config.MysqlLowerCaseTableNames)
 
@@ -291,7 +286,6 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	// Build index-to-table mapping before any tables are dropped
 	generator.buildIndexToTableMap()
 	generator.sequenceUsers = sequenceUsers
-	generator.unmanagedDDLs = unmanagedDDLs
 	for _, user := range collectSequenceUsers(desiredDDLs, mode) {
 		if user.serial && generator.findSequenceByName(generator.desiredSequences, user.sequence) != nil {
 			return nil, fmt.Errorf("CREATE SEQUENCE %s declares the sequence that the serial column %s.%s creates", user.sequence.RawString(), user.table.RawString(), user.column.Name)
@@ -1007,6 +1001,10 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 		if heldBack(g.config, ddl) {
 			ddls[i] = skipped{ddl}
 		}
+	}
+	// After every other statement, as the statistics cover the expressions of indexes too
+	for _, table := range g.rewrittenTables {
+		ddls = append(ddls, inputStatement{statement: "ANALYZE " + g.escapeQualifiedName(table.name)})
 	}
 	return renderStatements(ddls, generatorModeToParserMode(g.mode)), nil
 }
@@ -3543,6 +3541,10 @@ func (g *Generator) generateDDLsForCreateType(desired *Type) ([]statement, error
 	var ddls []statement
 
 	currentType := g.findType(g.currentTypes, desired)
+	var databaseName QualifiedName
+	if currentType != nil {
+		databaseName = currentType.name
+	}
 	if currentType == nil && !desired.renamedFrom.IsEmpty() {
 		// Looking the desired name up first is what keeps this idempotent: once the rename
 		// has been applied, the new name is found and this branch is never entered again.
@@ -3555,13 +3557,14 @@ func (g *Generator) generateDDLsForCreateType(desired *Type) ([]statement, error
 			g.renameTypeInCurrentComments(oldName, desired.name)
 			// g.currentTypes holds pointers, and the obsolete-type cleanup only compares
 			// names against desiredTypes. Without this the run drops the type it just renamed.
+			databaseName = oldType.name
 			oldType.name = desired.name
 			currentType = oldType
 		}
 	}
 
 	if currentType != nil {
-		ddls = append(ddls, g.generateDDLsForEnumValues(currentType, desired)...)
+		ddls = append(ddls, g.generateDDLsForEnumValues(currentType, desired, databaseName)...)
 	} else {
 		// Type not found, add type.
 		ddls = append(ddls, inputStatement{statement: desired.statement})

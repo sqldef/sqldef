@@ -235,7 +235,6 @@ type Table struct {
 // TablePartition represents partition information for a table
 type TablePartition struct {
 	Type        string                // RANGE, RANGE COLUMNS, LIST, LIST COLUMNS, HASH, LINEAR HASH, KEY, LINEAR KEY
-	Expr        parser.Exprs          // For RANGE, LIST, HASH
 	Definitions []PartitionDefinition // Individual partition definitions
 }
 

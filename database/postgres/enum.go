@@ -1,0 +1,241 @@
+package postgres
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+
+	"github.com/lib/pq"
+	"github.com/sqldef/sqldef/v3/database"
+)
+
+// prepareTypeRecreation asks the catalog what would make the run fail or lose something when an
+// enum type is created again, before the run takes any lock.
+func (d *PostgresDatabase) prepareTypeRecreation(recreation database.PostgresTypeRecreation) (database.PostgresTypeAccess, string, error) {
+	var access database.PostgresTypeAccess
+	obstacle, err := d.typeRecreationObstacle(recreation)
+	if err != nil || obstacle != "" {
+		return access, obstacle, err
+	}
+	obstacle, err = d.removedValueObstacle(recreation)
+	if err != nil || obstacle != "" {
+		return access, obstacle, err
+	}
+	access, err = d.typeAccess(recreation.Type)
+	return access, "", err
+}
+
+// typeRecreationObstacle finds what depends on the type, on the columns that change their type, or
+// on the row type of their tables, other than what the generator drops and what PostgreSQL
+// maintains itself, namely indexes and statistics on plain columns.
+//
+// An object of a parent table stands for those that its partitions and child tables inherit.
+func (d *PostgresDatabase) typeRecreationObstacle(recreation database.PostgresTypeRecreation) (string, error) {
+	const query = `
+WITH RECURSIVE enum AS (
+	SELECT t.oid, t.typarray, t.typowner, t.typnamespace
+	FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+	WHERE n.nspname = $1 AND t.typname = $2
+), part AS (
+	SELECT p.kind, c.oid AS relid, p.name
+	FROM unnest($3::text[], $4::text[], $5::text[], $6::text[]) AS p(kind, schema, relation, name)
+	JOIN pg_namespace n ON n.nspname = p.schema
+	JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = p.relation
+), col AS (
+	SELECT a.attrelid AS relid, a.attnum, a.attname, a.attinhcount::int, a.attrelid AS root, a.attnum AS rootnum,
+		bool_or(part.kind = 'column') AS changes
+	FROM part JOIN pg_attribute a ON a.attrelid = part.relid AND a.attname = part.name
+	WHERE part.kind IN ('column', 'default')
+	GROUP BY a.attrelid, a.attnum, a.attname, a.attinhcount
+	UNION
+	SELECT a.attrelid, a.attnum, a.attname, 0, col.root, col.rootnum, col.changes
+	FROM col JOIN pg_inherits i ON i.inhparent = col.relid
+	JOIN pg_attribute a ON a.attrelid = i.inhrelid AND a.attname = col.attname
+), con AS (
+	SELECT c.oid, c.conrelid, c.conname, c.convalidated
+	FROM part JOIN pg_constraint c ON c.conrelid = part.relid AND c.conname = part.name
+	WHERE part.kind = 'constraint'
+	UNION
+	SELECT c.oid, c.conrelid, c.conname, c.convalidated
+	FROM con JOIN pg_inherits i ON i.inhparent = con.conrelid
+	JOIN pg_constraint c ON c.conrelid = i.inhrelid AND c.conname = con.conname AND NOT c.conislocal
+), idx AS (
+	SELECT i.indexrelid
+	FROM part JOIN pg_index i ON i.indrelid = part.relid JOIN pg_class c ON c.oid = i.indexrelid AND c.relname = part.name
+	WHERE part.kind = 'index'
+	UNION
+	SELECT i.inhrelid FROM idx JOIN pg_inherits i ON i.inhparent = idx.indexrelid
+), def AS (
+	SELECT col.*, d.oid, pg_get_expr(d.adbin, d.adrelid) AS expr
+	FROM col JOIN pg_attribute a ON a.attrelid = col.relid AND a.attnum = col.attnum AND a.attgenerated = ''
+	LEFT JOIN pg_attrdef d ON d.adrelid = col.relid AND d.adnum = col.attnum
+), dependent AS (
+	SELECT d.classid, d.objid, d.objsubid
+	FROM pg_depend d JOIN enum ON d.refobjid IN (enum.oid, enum.typarray)
+	WHERE d.refclassid = 'pg_type'::regclass AND NOT (d.classid = 'pg_type'::regclass AND d.objid = enum.typarray)
+	UNION
+	SELECT d.classid, d.objid, d.objsubid
+	FROM pg_depend d JOIN col ON col.changes AND d.refobjid = col.relid AND d.refobjsubid = col.attnum
+	WHERE d.refclassid = 'pg_class'::regclass
+		AND d.classid <> 'pg_statistic_ext'::regclass
+		AND NOT (d.classid = 'pg_constraint'::regclass AND d.objid IN (SELECT oid FROM pg_constraint WHERE contype IN ('p', 'u', 'n')))
+		AND NOT (d.classid = 'pg_class'::regclass AND d.objid IN (SELECT indexrelid FROM pg_index WHERE indexprs IS NULL AND indpred IS NULL))
+	UNION
+	SELECT d.classid, d.objid, d.objsubid
+	FROM col JOIN pg_type t ON col.changes AND t.typrelid = col.relid
+	JOIN pg_depend d ON d.refclassid = 'pg_type'::regclass AND d.refobjid IN (t.oid, t.typarray)
+	WHERE d.classid = 'pg_class'::regclass AND d.objsubid > 0
+)
+SELECT reason FROM (
+	SELECT 1, 'The connecting role does not own the type or cannot create one in its schema.'
+	FROM enum WHERE NOT pg_has_role(typowner, 'USAGE') OR NOT has_schema_privilege(typnamespace, 'CREATE')
+	UNION ALL
+	SELECT 1, 'The connecting role cannot give a type to its owner ' || pg_get_userbyid(typowner) || '.'
+	FROM enum JOIN pg_roles r ON r.rolname = current_user
+	WHERE typowner <> r.oid AND pg_has_role(typowner, 'USAGE') AND NOT r.rolsuper AND NOT (has_schema_privilege(typowner, typnamespace, 'CREATE')
+		AND pg_has_role(typowner, CASE WHEN current_setting('server_version_num')::int >= 160000 THEN 'SET' ELSE 'MEMBER' END))
+	UNION ALL
+	SELECT 2, 'The connecting role does not own ' || c.oid::regclass || '.'
+	FROM col JOIN pg_class c ON c.oid = col.relid WHERE NOT pg_has_role(c.relowner, 'USAGE')
+	UNION ALL
+	SELECT 3, pg_describe_object('pg_class'::regclass, relid, attnum) || ' is an inherited one.'
+	FROM col WHERE changes AND attinhcount > 0
+	UNION ALL
+	SELECT 4, pg_describe_object(classid, objid, objsubid) || ' depends on the type, and sqldef does not create it again.'
+	FROM dependent
+	WHERE NOT (classid = 'pg_class'::regclass AND (objid, objsubid) IN (SELECT relid, attnum FROM col WHERE changes))
+		AND NOT (classid = 'pg_attrdef'::regclass AND objid IN (SELECT oid FROM def WHERE oid IS NOT NULL))
+		AND NOT (classid = 'pg_constraint'::regclass AND objid IN (SELECT oid FROM con))
+		AND NOT (classid = 'pg_class'::regclass AND objid IN (SELECT indexrelid FROM idx))
+	UNION ALL
+	SELECT 5, pg_describe_object('pg_class'::regclass, col.relid, col.attnum) || ' is part of a partition key.'
+	FROM col JOIN pg_partitioned_table p ON p.partrelid = col.relid AND col.attnum = ANY (p.partattrs)
+	WHERE col.changes
+	UNION ALL
+	SELECT 6, pg_describe_object('pg_class'::regclass, def.relid, def.attnum) || ' has another default than its parent.'
+	FROM def JOIN def parent ON parent.relid = def.root AND parent.attnum = def.rootnum
+	WHERE def.expr IS DISTINCT FROM parent.expr
+	UNION ALL
+	SELECT 7, pg_describe_object('pg_constraint'::regclass, oid, 0) || ' is not validated, which creating it again would do.'
+	FROM con WHERE NOT convalidated
+	UNION ALL
+	SELECT 8, pg_describe_object('pg_class'::regclass, c.oid, 0) || ' has a tablespace, CLUSTER or a statistics target, which sqldef does not restore.'
+	FROM idx JOIN pg_class c ON c.oid = idx.indexrelid JOIN pg_index i ON i.indexrelid = c.oid
+	WHERE c.reltablespace <> 0 OR i.indisclustered
+		OR EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attstattarget >= 0)
+) AS obstacle(priority, reason)
+ORDER BY priority, reason
+LIMIT 1`
+
+	var kinds, schemas, relations, names []string
+	add := func(kind string, parts []database.PostgresTablePart) {
+		for _, part := range parts {
+			kinds = append(kinds, kind)
+			schemas = append(schemas, part.Table.Schema.Name)
+			relations = append(relations, part.Table.Name.Name)
+			names = append(names, part.Name)
+		}
+	}
+	add("column", recreation.Columns)
+	add("default", recreation.Defaults)
+	add("constraint", recreation.Constraints)
+	add("index", recreation.Indexes)
+
+	var obstacle string
+	err := d.db.QueryRow(query, recreation.Type.Schema.Name, recreation.Type.Name.Name,
+		pq.Array(kinds), pq.Array(schemas), pq.Array(relations), pq.Array(names)).Scan(&obstacle)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return obstacle, err
+}
+
+// removedValueObstacle finds a row with a value that the new type does not have
+func (d *PostgresDatabase) removedValueObstacle(recreation database.PostgresTypeRecreation) (string, error) {
+	if len(recreation.RemovedValues) == 0 {
+		return "", nil
+	}
+	typeName := forceQuoteIdentifier(recreation.Type.Schema.Name) + "." + forceQuoteIdentifier(recreation.Type.Name.Name)
+	for _, column := range recreation.Columns {
+		table := forceQuoteIdentifier(column.Table.Schema.Name) + "." + forceQuoteIdentifier(column.Table.Name.Name)
+		name := forceQuoteIdentifier(column.Name)
+		var isArray bool
+		if err := d.db.QueryRow(`SELECT atttypid <> $1::regtype FROM pg_attribute WHERE attrelid = $2::regclass AND attname = $3`,
+			typeName, table, column.Name).Scan(&isArray); err != nil {
+			return "", err
+		}
+		condition := fmt.Sprintf("%s = ANY ($1::%s[])", name, typeName)
+		if isArray {
+			condition = fmt.Sprintf("%s && $1::%s[]", name, typeName)
+		}
+		var used bool
+		if err := d.db.QueryRow(fmt.Sprintf("SELECT EXISTS (SELECT 1 FROM %s WHERE %s)", table, condition),
+			pq.Array(recreation.RemovedValues)).Scan(&used); err != nil {
+			return "", err
+		}
+		if used {
+			return fmt.Sprintf("Rows of %s.%s have a removed value (%s). Update them first.",
+				column.Table.RawString(), column.Name, strings.Join(recreation.RemovedValues, ", ")), nil
+		}
+	}
+	return "", nil
+}
+
+// typeAccess compares the owner and the privileges of a type with those that a type gets when the
+// connecting role creates it, which ALTER DEFAULT PRIVILEGES can change
+func (d *PostgresDatabase) typeAccess(name database.QualifiedName) (database.PostgresTypeAccess, error) {
+	var access database.PostgresTypeAccess
+	rows, err := d.db.Query(`
+WITH enum AS (
+	SELECT t.typowner, t.typacl, t.typnamespace, r.oid AS creator
+	FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace
+	JOIN pg_roles r ON r.rolname = current_user
+	WHERE n.nspname = $1 AND t.typname = $2
+), old AS (
+	SELECT a.grantee, bool_or(a.is_grantable) AS grantable
+	FROM enum, aclexplode(coalesce(typacl, acldefault('T', typowner))) a
+	WHERE a.grantee <> typowner
+	GROUP BY a.grantee
+), new AS (
+	SELECT a.grantee, bool_or(a.is_grantable) AS grantable
+	FROM enum
+	CROSS JOIN LATERAL (
+		SELECT coalesce((SELECT defaclacl FROM pg_default_acl WHERE defaclrole = creator AND defaclnamespace = 0 AND defaclobjtype = 'T'),
+			acldefault('T', creator)) AS acl
+		UNION ALL
+		SELECT defaclacl FROM pg_default_acl WHERE defaclrole = creator AND defaclnamespace = typnamespace AND defaclobjtype = 'T'
+	) acls
+	CROSS JOIN LATERAL aclexplode(acls.acl) a
+	WHERE a.grantee NOT IN (typowner, creator)
+	GROUP BY a.grantee
+), change AS (
+	SELECT 'owner' AS kind, typowner AS role, false AS grantable FROM enum WHERE typowner <> creator
+	UNION ALL
+	SELECT 'revoke', grantee, false FROM new WHERE (grantee, grantable) NOT IN (SELECT grantee, grantable FROM old)
+	UNION ALL
+	SELECT 'grant', grantee, grantable FROM old WHERE (grantee, grantable) NOT IN (SELECT grantee, grantable FROM new)
+)
+SELECT kind, CASE WHEN role = 0 THEN 'PUBLIC' ELSE pg_get_userbyid(role) END AS role, grantable
+FROM change ORDER BY kind, role`, name.Schema.Name, name.Name.Name)
+	if err != nil {
+		return access, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var kind, role string
+		var grantable bool
+		if err := rows.Scan(&kind, &role, &grantable); err != nil {
+			return access, err
+		}
+		switch kind {
+		case "owner":
+			access.Owner = role
+		case "revoke":
+			access.Revoked = append(access.Revoked, role)
+		case "grant":
+			access.Granted = append(access.Granted, database.PostgresTypeGrant{Grantee: role, WithGrantOption: grantable})
+		}
+	}
+	return access, rows.Err()
+}

@@ -97,6 +97,41 @@ type GeneratorConfig struct {
 	// PostgreSQL's version numbering and semantics.
 	// False in offline mode and when the server version cannot be determined.
 	PostgresDatePartIsExtractAlias bool
+
+	// PostgreSQL-specific: tells why the database cannot create an enum type again, or "", and what
+	// access to give to the new type.
+	// Nil in offline mode.
+	PostgresPrepareTypeRecreation func(PostgresTypeRecreation) (access PostgresTypeAccess, obstacle string, err error)
+}
+
+// PostgresTypeRecreation is what the generator does to create an enum type again. The names are
+// those in the database.
+type PostgresTypeRecreation struct {
+	Type          QualifiedName
+	RemovedValues []string
+	Columns       []PostgresTablePart // which it gives the new type
+	// The other objects that it drops and creates again
+	Defaults    []PostgresTablePart
+	Constraints []PostgresTablePart
+	Indexes     []PostgresTablePart
+}
+
+// PostgresTablePart is a column, a constraint or an index of a table.
+type PostgresTablePart struct {
+	Table QualifiedName
+	Name  string
+}
+
+// PostgresTypeAccess is how the access to a type differs from that to a type created anew.
+type PostgresTypeAccess struct {
+	Owner   string // empty if it is the connecting role
+	Revoked []string
+	Granted []PostgresTypeGrant
+}
+
+type PostgresTypeGrant struct {
+	Grantee         string
+	WithGrantOption bool
 }
 
 type ManageObjectRule struct {
@@ -494,9 +529,9 @@ func (r *ddlRunner) exec(ddl string) error {
 }
 
 // nonTransactionalDDL matches the statements PostgreSQL and Aurora DSQL refuse to run inside a
-// transaction. The keyword is matched where the syntax puts it: looking for it anywhere in the
+// transaction, and ANALYZE, which would keep the locks of the transaction for longer. The keyword is matched where the syntax puts it: looking for it anywhere in the
 // statement would also find it in an identifier, a string literal or a comment.
-var nonTransactionalDDL = regexp.MustCompile(`(?i)^\s*(?:CREATE(?:\s+UNIQUE)?\s+INDEX|DROP\s+INDEX)\s+(?:CONCURRENTLY|ASYNC)\b`)
+var nonTransactionalDDL = regexp.MustCompile(`(?i)^\s*(?:(?:CREATE(?:\s+UNIQUE)?\s+INDEX|DROP\s+INDEX)\s+(?:CONCURRENTLY|ASYNC)|ANALYZE)\b`)
 
 func TransactionSupported(ddl string) bool {
 	return !nonTransactionalDDL.MatchString(ddl)

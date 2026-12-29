@@ -31,6 +31,7 @@ AlterTypeAddValue:
     CREATE TYPE "public"."eventtype" AS ENUM ('example', 'send_message');
     ALTER TABLE "public"."events" ALTER COLUMN "event_type" TYPE "public"."eventtype" USING "event_type"::text::"public"."eventtype";
     DROP TYPE "public"."eventtype_sqldef_old";
+    ANALYZE "public"."events";
   min_version: '12'
 AlterTypeAddValueWithSameTypeNameInDifferentSchema:
   current: |
@@ -795,6 +796,7 @@ RemoveEnumValue:
     DROP TYPE public.mood_sqldef_old;
     ALTER TABLE public.people ALTER COLUMN mood SET DEFAULT 'ok';
     ALTER TABLE public.people ALTER COLUMN moods SET DEFAULT '{ok}';
+    ANALYZE public.people;
   down: |
     ALTER TYPE public.mood ADD VALUE 'sad' BEFORE 'ok';
 
@@ -915,6 +917,7 @@ RemoveEnumValueWithDependentObjects:
     CREATE INDEX people_ok ON public.people (id) WHERE mood = 'ok';
     CREATE UNIQUE INDEX people_is_ok ON public.people ((mood = 'ok'), id);
     COMMENT ON INDEX public.people_ok IS 'OK';
+    ANALYZE public.people;
   down: |
     ALTER TYPE public.mood ADD VALUE 'sad' BEFORE 'ok';
 
@@ -945,6 +948,7 @@ RemoveEnumValueWithRenames:
     ALTER TABLE public.people RENAME TO persons;
     ALTER TABLE public.persons RENAME COLUMN mood TO feeling;
     ALTER TABLE public.persons ALTER COLUMN feeling SET DEFAULT 'glad';
+    ANALYZE public.persons;
   down: |
     CREATE TYPE s.mood AS ENUM ('sad', 'ok', 'happy');
     CREATE TABLE people (
@@ -1121,6 +1125,7 @@ RemoveEnumValueNotUsedByView:
     CREATE TYPE public.mood AS ENUM ('ok');
     ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
     DROP TYPE public.mood_sqldef_old;
+    ANALYZE public.people;
   down: |
     ALTER TYPE public.mood ADD VALUE 'sad' BEFORE 'ok';
 
@@ -1171,6 +1176,7 @@ RemoveEnumValueUsedByInListInCheck:
     ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
     DROP TYPE public.mood_sqldef_old;
     ALTER TABLE public.people ADD CONSTRAINT mood_check CHECK (mood in ('ok') OR id is null);
+    ANALYZE public.people;
   down: |
     ALTER TYPE public.mood ADD VALUE 'sad' BEFORE 'ok';
 
@@ -1212,6 +1218,7 @@ RemoveEnumValueUsedByConcurrentIndex:
     ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
     DROP TYPE public.mood_sqldef_old;
     CREATE INDEX CONCURRENTLY ok_people ON public.people (id) WHERE mood = 'ok';
+    ANALYZE public.people;
   down: |
     ALTER TYPE public.mood ADD VALUE 'sad' BEFORE 'ok';
 
@@ -1249,6 +1256,7 @@ RemoveEnumValueOfTypeWithNameInOtherCase:
     CREATE TYPE s.mood AS ENUM ('ok');
     ALTER TABLE public.people ALTER COLUMN a TYPE s.mood USING a::text::s.mood;
     DROP TYPE s.mood_sqldef_old;
+    ANALYZE public.people;
   down: |
     ALTER TYPE s.mood ADD VALUE 'sad' BEFORE 'ok';
 
@@ -1267,6 +1275,7 @@ RemoveEnumValueWithQuotedTypeInDefault:
     ALTER TABLE public.people ALTER COLUMN mood TYPE public."Mood" USING mood::text::public."Mood";
     DROP TYPE public."Mood_sqldef_old";
     ALTER TABLE public.people ALTER COLUMN mood SET DEFAULT 'ok';
+    ANALYZE public.people;
   down: |
     ALTER TYPE public."Mood" ADD VALUE 'sad' BEFORE 'ok';
 
@@ -1299,6 +1308,7 @@ RemoveEnumValueUsedByCastInComparisons:
     ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
     DROP TYPE public.mood_sqldef_old;
     ALTER TABLE public.people ADD CONSTRAINT mood_check CHECK (mood <> 'ok' OR 'happy' = label::mood OR mood in ('ok', 'happy'));
+    ANALYZE public.people;
   down: |
     ALTER TYPE public.mood ADD VALUE 'sad' BEFORE 'ok';
 
@@ -1342,11 +1352,13 @@ RemoveEnumValueOfPartitionedTableWithoutPartitionKey:
     CREATE TABLE people (id bigint, mood mood);
     CREATE TABLE people_1 PARTITION OF people FOR VALUES FROM (0) TO (10);
   up: |
-    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
-    -- Skipped: CREATE TYPE public.mood AS ENUM ('ok', 'happy');
-    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
-    -- Skipped: DROP TYPE public.mood_sqldef_old;
-  down: ""
+    ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    CREATE TYPE public.mood AS ENUM ('ok', 'happy');
+    ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    DROP TYPE public.mood_sqldef_old;
+    ANALYZE public.people;
+  down: |
+    ALTER TYPE public.mood ADD VALUE 'sad' BEFORE 'ok';
 
 KeepEnumTypesWithNamesInOtherCaseInLegacyMode:
   legacy_ignore_quotes: true
@@ -1391,6 +1403,7 @@ RemoveEnumValueUsedByIndexWithTextLiteral:
     ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
     DROP TYPE public.mood_sqldef_old;
     CREATE INDEX people_ok ON public.people (id) WHERE mood = 'ok' AND (label != 'a' OR NOT id in (1, 2) OR label is null);
+    ANALYZE public.people;
   down: |
     ALTER TYPE public.mood ADD VALUE 'sad' BEFORE 'ok';
 
@@ -1507,6 +1520,7 @@ RemoveEnumValueWithQuotedSchema:
     DROP TYPE "S"."Mood_sqldef_old";
     ALTER TABLE "S".people ALTER COLUMN mood SET DEFAULT 'ok';
     ALTER TABLE "S".people ADD CONSTRAINT mood_check CHECK (mood <> 'ok' OR id > 0);
+    ANALYZE "S".people;
   down: |
     ALTER TYPE "S"."Mood" ADD VALUE 'sad' BEFORE 'ok';
 
@@ -1523,6 +1537,7 @@ RemoveEnumValueWithTypeNameInOtherCaseInLegacyMode:
     CREATE TYPE "public"."Mood" AS ENUM ('ok');
     ALTER TABLE "public"."people" ALTER COLUMN "mood" TYPE "public"."Mood" USING "mood"::text::"public"."Mood";
     DROP TYPE "public"."Mood_sqldef_old";
+    ANALYZE "public"."people";
   down: |
     ALTER TYPE "public"."Mood" ADD VALUE 'sad' BEFORE 'ok';
 
@@ -1581,6 +1596,7 @@ RemoveEnumValueOfTypeWithSameNameInDifferentSchema:
     CREATE TYPE s.mood AS ENUM ('ok');
     ALTER TABLE public.people ALTER COLUMN b TYPE s.mood USING b::text::s.mood;
     DROP TYPE s.mood_sqldef_old;
+    ANALYZE public.people;
   down: |
     ALTER TYPE s.mood ADD VALUE 'sad' BEFORE 'ok';
 
@@ -1617,6 +1633,7 @@ RemoveEnumValueWithSchemaQualifiedMixedCaseType:
     CREATE TYPE s."Mood" AS ENUM ('ok');
     ALTER TABLE public.people ALTER COLUMN mood TYPE s."Mood" USING mood::text::s."Mood";
     DROP TYPE s."Mood_sqldef_old";
+    ANALYZE public.people;
   down: |
     ALTER TYPE s."Mood" ADD VALUE 'sad' BEFORE 'ok';
 
