@@ -43,8 +43,8 @@ func (d *PostgresDatabase) prepareTypeRecreation(recreation database.PostgresTyp
 
 // typeRecreationObstacle finds what depends on the type, on the columns that change their type, or
 // on the row type of their tables, other than what the generator drops and what PostgreSQL
-// maintains itself. It rebuilds an index or a check that reads a single changing column, unless
-// it depends on the type itself, but not one that compares two of them, as they change one by one.
+// maintains itself. It rebuilds an index, a check or statistics that read a single changing column,
+// but not those that compare two of them, as they change one by one.
 //
 // An object of a parent table stands for those that its partitions inherit.
 func typeRecreationObstacle(tx *sql.Tx, recreation database.PostgresTypeRecreation) (string, error) {
@@ -78,15 +78,21 @@ WITH RECURSIVE enum AS (
 	FROM con JOIN pg_inherits i ON i.inhparent = con.conrelid
 	JOIN pg_constraint c ON c.conrelid = i.inhrelid AND c.conname = con.conname AND NOT c.conislocal
 ), idx AS (
-	SELECT i.indexrelid
+	SELECT i.indexrelid, i.indexrelid AS root, part.kind = 'kept index' AS kept
 	FROM part JOIN pg_index i ON i.indrelid = part.relid JOIN pg_class c ON c.oid = i.indexrelid AND c.relname = part.name
-	WHERE part.kind = 'index'
+	WHERE part.kind IN ('index', 'kept index')
 	UNION
-	SELECT i.inhrelid FROM idx JOIN pg_inherits i ON i.inhparent = idx.indexrelid
+	SELECT i.inhrelid, idx.root, idx.kept FROM idx JOIN pg_inherits i ON i.inhparent = idx.indexrelid
 ), def AS (
 	SELECT col.*, d.oid, pg_get_expr(d.adbin, d.adrelid) AS expr
 	FROM col JOIN pg_attribute a ON a.attrelid = col.relid AND a.attnum = col.attnum AND a.attgenerated = ''
 	LEFT JOIN pg_attrdef d ON d.adrelid = col.relid AND d.adnum = col.attnum
+), rebuilt AS (
+	SELECT 'pg_class'::regclass AS classid, indexrelid AS oid FROM pg_index
+	UNION ALL
+	SELECT 'pg_constraint'::regclass, oid FROM pg_constraint WHERE contype = 'c'
+	UNION ALL
+	SELECT 'pg_statistic_ext'::regclass, oid FROM pg_statistic_ext
 ), dependent AS (
 	SELECT d.classid, d.objid, d.objsubid
 	FROM pg_depend d JOIN enum ON d.refobjid IN (enum.oid, enum.typarray)
@@ -95,21 +101,19 @@ WITH RECURSIVE enum AS (
 	SELECT d.classid, d.objid, d.objsubid
 	FROM pg_depend d JOIN col ON col.changes AND d.refobjid = col.relid AND d.refobjsubid = col.attnum
 	WHERE d.refclassid = 'pg_class'::regclass
-		AND d.classid <> 'pg_statistic_ext'::regclass
+		AND NOT (d.classid = 'pg_statistic_ext'::regclass AND d.objid IN (SELECT oid FROM pg_statistic_ext s WHERE to_jsonb(s)->>'stxexprs' IS NULL))
 		AND NOT (d.classid = 'pg_constraint'::regclass AND d.objid IN (SELECT oid FROM pg_constraint WHERE contype IN ('p', 'u', 'n')))
-		AND NOT (d.classid = 'pg_class'::regclass AND EXISTS (
-			SELECT 1 FROM pg_index i WHERE i.indexrelid = d.objid AND (i.indexprs IS NULL AND i.indpred IS NULL OR NOT EXISTS (
-				SELECT 1 FROM pg_depend o JOIN col c ON c.changes AND o.refobjid = c.relid AND o.refobjsubid = c.attnum
-				WHERE o.refclassid = 'pg_class'::regclass AND o.classid = d.classid AND o.objid = d.objid
-					AND c.attnum <> col.attnum AND NOT (c.attnum = ANY (i.indkey) AND col.attnum = ANY (i.indkey))))))
-		AND NOT (d.classid = 'pg_constraint'::regclass AND d.objid IN (SELECT oid FROM pg_constraint WHERE contype = 'c') AND NOT EXISTS (
+		AND NOT (d.classid = 'pg_class'::regclass AND d.objid IN (SELECT indexrelid FROM pg_index WHERE indexprs IS NULL AND indpred IS NULL))
+		AND NOT (d.classid = 'pg_class'::regclass AND d.objid IN (SELECT indexrelid FROM idx WHERE kept))
+		AND NOT ((d.classid, d.objid) IN (SELECT classid, oid FROM rebuilt) AND NOT EXISTS (
 			SELECT 1 FROM pg_depend o JOIN col c ON c.changes AND o.refobjid = c.relid AND o.refobjsubid = c.attnum
 			WHERE o.refclassid = 'pg_class'::regclass AND o.classid = d.classid AND o.objid = d.objid AND c.attnum <> col.attnum))
 	UNION
 	SELECT d.classid, d.objid, d.objsubid
 	FROM col JOIN pg_type t ON col.changes AND t.typrelid = col.relid
 	JOIN pg_depend d ON d.refclassid = 'pg_type'::regclass AND d.refobjid IN (t.oid, t.typarray)
-	WHERE d.classid = 'pg_class'::regclass AND d.objsubid > 0
+	WHERE d.classid = 'pg_class'::regclass AND (d.objsubid > 0 OR d.objid IN (SELECT indexrelid FROM pg_index))
+		OR d.classid = 'pg_type'::regclass AND d.objid IN (SELECT oid FROM pg_type WHERE typtype = 'd')
 )
 SELECT reason FROM (
 	SELECT 1, 'The connecting role does not own the type or cannot create one in its schema.'
@@ -133,7 +137,7 @@ SELECT reason FROM (
 	WHERE NOT (classid = 'pg_class'::regclass AND (objid, objsubid) IN (SELECT relid, attnum FROM col WHERE changes))
 		AND NOT (classid = 'pg_attrdef'::regclass AND objid IN (SELECT oid FROM def WHERE oid IS NOT NULL))
 		AND NOT (classid = 'pg_constraint'::regclass AND objid IN (SELECT oid FROM con))
-		AND NOT (classid = 'pg_class'::regclass AND objid IN (SELECT indexrelid FROM idx))
+		AND NOT (classid = 'pg_class'::regclass AND objid IN (SELECT indexrelid FROM idx WHERE NOT kept))
 	UNION ALL
 	SELECT 5, pg_describe_object('pg_class'::regclass, col.relid, col.attnum) || ' is part of a partition key.'
 	FROM col JOIN pg_partitioned_table p ON p.partrelid = col.relid AND col.attnum = ANY (p.partattrs)
@@ -146,10 +150,16 @@ SELECT reason FROM (
 	SELECT 7, pg_describe_object('pg_constraint'::regclass, oid, 0) || ' is not validated, which creating it again would do.'
 	FROM con WHERE NOT convalidated
 	UNION ALL
-	SELECT 8, pg_describe_object('pg_class'::regclass, c.oid, 0) || ' has a tablespace, CLUSTER or a statistics target, which sqldef does not restore.'
-	FROM idx JOIN pg_class c ON c.oid = idx.indexrelid JOIN pg_index i ON i.indexrelid = c.oid
-	WHERE c.reltablespace <> 0 OR i.indisclustered
+	SELECT 8, pg_describe_object('pg_class'::regclass, c.oid, 0) || ' has a tablespace, CLUSTER, a statistics target, or in a partition options or a comment of its own, which sqldef does not restore.'
+	FROM idx JOIN pg_class c ON c.oid = idx.indexrelid JOIN pg_index i ON i.indexrelid = c.oid JOIN pg_class root ON root.oid = idx.root
+	WHERE NOT idx.kept AND (c.reltablespace <> 0 OR i.indisclustered
 		OR EXISTS (SELECT 1 FROM pg_attribute a WHERE a.attrelid = c.oid AND a.attstattarget >= 0)
+		OR c.oid <> root.oid AND (c.reloptions IS DISTINCT FROM root.reloptions OR obj_description(c.oid, 'pg_class') IS NOT NULL))
+	UNION ALL
+	SELECT 9, pg_describe_object('pg_statistic_ext'::regclass, s.oid, 0) || ' has a statistics target, which PostgreSQL resets.'
+	FROM pg_statistic_ext s JOIN col ON col.changes AND s.stxrelid = col.relid AND s.stxstattarget >= 0
+	WHERE EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_statistic_ext'::regclass AND d.objid = s.oid
+		AND d.refclassid = 'pg_class'::regclass AND d.refobjid = col.relid AND d.refobjsubid = col.attnum)
 ) AS obstacle(priority, reason)
 ORDER BY priority, reason
 LIMIT 1`
@@ -167,6 +177,7 @@ LIMIT 1`
 	add("default", recreation.Defaults)
 	add("constraint", recreation.Constraints)
 	add("index", recreation.Indexes)
+	add("kept index", recreation.KeptIndexes)
 
 	var obstacle string
 	err := tx.QueryRow(query, recreation.Type.Schema.Name, recreation.Type.Name.Name,

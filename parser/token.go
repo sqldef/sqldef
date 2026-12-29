@@ -1824,26 +1824,29 @@ func CreateOrReplace(sql string, mode ParserMode) string {
 	return sql[:end] + " OR REPLACE" + sql[end:]
 }
 
-// PostgresSettings returns the SET statements among SQL statements
+// PostgresSettings returns the SET and RESET statements among SQL statements
 func PostgresSettings(sql string) []string {
 	tkn := NewTokenizer(sql, ParserModePostgres)
 	var settings []string
-	first, start := 0, 0
+	first, start := "", 0
 	for {
-		typ, _ := tkn.scanSkippingComments()
-		if typ != 0 && typ != LEX_ERROR && typ != ';' {
-			if first == 0 {
-				first = typ
+		typ, val := tkn.scanSkippingComments()
+		if typ != 0 && typ != ';' {
+			if first == "" {
+				first = strings.ToLower(val)
+			}
+			if typ == LEX_ERROR && tkn.offset() >= len(sql) {
+				return settings
 			}
 			continue
 		}
-		if first == SET && typ != LEX_ERROR {
+		if first == "set" || first == "reset" {
 			settings = append(settings, strings.Trim(sql[start:tkn.offset()], "; \t\r\n"))
 		}
 		if typ != ';' {
 			return settings
 		}
-		first, start = 0, tkn.offset()
+		first, start = "", tkn.offset()
 	}
 }
 

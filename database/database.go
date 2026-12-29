@@ -98,7 +98,7 @@ type GeneratorConfig struct {
 	// False in offline mode and when the server version cannot be determined.
 	PostgresDatePartIsExtractAlias bool
 
-	// PostgreSQL-specific: the SET statements of --before-apply, among which may be a SET ROLE.
+	// PostgreSQL-specific: the SET and RESET statements of --before-apply, among which may be a SET ROLE.
 	PostgresSettings []string
 
 	// PostgreSQL-specific: tells why the database cannot create an enum type again, or "", and what
@@ -117,6 +117,8 @@ type PostgresTypeRecreation struct {
 	Defaults    []PostgresTablePart
 	Constraints []PostgresTablePart
 	Indexes     []PostgresTablePart
+	// The indexes that it knows not to depend on the type but for plain columns
+	KeptIndexes []PostgresTablePart
 }
 
 // PostgresTablePart is a column, a constraint or an index of a table.
@@ -532,9 +534,9 @@ func (r *ddlRunner) exec(ddl string) error {
 }
 
 // nonTransactionalDDL matches the statements PostgreSQL and Aurora DSQL refuse to run inside a
-// transaction, and ANALYZE, which would keep the locks of the transaction for longer. The keyword is matched where the syntax puts it: looking for it anywhere in the
+// transaction. The keyword is matched where the syntax puts it: looking for it anywhere in the
 // statement would also find it in an identifier, a string literal or a comment.
-var nonTransactionalDDL = regexp.MustCompile(`(?i)^\s*(?:(?:CREATE(?:\s+UNIQUE)?\s+INDEX|DROP\s+INDEX)\s+(?:CONCURRENTLY|ASYNC)|ANALYZE)\b`)
+var nonTransactionalDDL = regexp.MustCompile(`(?i)^\s*(?:CREATE(?:\s+UNIQUE)?\s+INDEX|DROP\s+INDEX)\s+(?:CONCURRENTLY|ASYNC)\b`)
 
 func TransactionSupported(ddl string) bool {
 	return !nonTransactionalDDL.MatchString(ddl)

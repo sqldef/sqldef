@@ -1002,7 +1002,8 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 			ddls[i] = skipped{ddl}
 		}
 	}
-	// After every other statement, as the statistics cover the expressions of indexes too
+	// In the transaction, so that no query is planned without the statistics, and after every other
+	// statement, as they cover the expressions of indexes too
 	for _, table := range g.rewrittenTables {
 		ddls = append(ddls, inputStatement{statement: "ANALYZE " + g.escapeQualifiedName(table.name)})
 	}

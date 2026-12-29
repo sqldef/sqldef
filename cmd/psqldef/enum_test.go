@@ -53,27 +53,35 @@ func TestPsqldefEnumRecreationObstacles(t *testing.T) {
 		current, desired, reason string
 		config                   database.GeneratorConfig
 	}{
-		"CompositeType":      {current: enumTestSchema + "CREATE TYPE pair AS (mood mood);", reason: "column mood of composite type pair"},
-		"Procedure":          {current: enumTestSchema + "CREATE PROCEDURE p(mood) LANGUAGE sql AS '';", reason: "function p(mood)"},
-		"Aggregate":          {current: enumTestSchema + "CREATE AGGREGATE worst(mood) (SFUNC = enum_smaller, STYPE = mood);", reason: "function worst(mood)"},
-		"Cast":               {current: enumTestSchema + "CREATE CAST (mood AS text) WITH INOUT;", reason: "cast from mood to text"},
-		"TableOfRowType":     {current: enumTestSchema + "CREATE TABLE teams (leaders people[]);", desired: enumTestDesired + "CREATE TABLE teams (leaders people[]);", reason: "column leaders of table teams"},
-		"OtherSchema":        {current: enumTestSchema + "CREATE SCHEMA s; CREATE TABLE s.t (mood mood);", config: database.GeneratorConfig{TargetSchema: []string{"public"}}, reason: "column mood of table s.t"},
-		"SkippedTable":       {current: enumTestSchema + "CREATE TABLE t (mood mood);", config: database.GeneratorConfig{SkipTables: []string{`public\.t`}}, reason: "column mood of table t"},
-		"InheritedColumn":    {current: enumTestSchema + "CREATE TABLE child () INHERITS (people);", desired: enumTestDesired + "CREATE TABLE child (id bigint, mood mood DEFAULT 'ok', label text, CONSTRAINT mood_check CHECK (mood = 'ok' OR id > 0));", reason: "is an inherited one"},
-		"UsedValue":          {current: enumTestSchema + "INSERT INTO people VALUES (1, 'sad');", reason: "Rows of public.people.mood have a removed value (sad)"},
-		"UsedValueInArray":   {current: enumTestSchema + "CREATE TABLE t (moods mood[]); INSERT INTO t VALUES ('{ok,sad}');", desired: enumTestDesired + "CREATE TABLE t (moods mood[]);", reason: "Rows of public.t.moods have a removed value (sad)"},
-		"NotValidCheck":      {current: strings.Replace(enumTestSchema, ", CONSTRAINT mood_check CHECK (mood = 'ok' OR id > 0)", "", 1) + "ALTER TABLE people ADD CONSTRAINT mood_check CHECK (mood = 'ok' OR id > 0) NOT VALID;", reason: "constraint mood_check on table people is not validated"},
-		"ClusteredIndex":     {current: enumTestSchema + "DROP INDEX people_ok; CREATE INDEX people_ok ON people ((mood = 'ok')); ALTER TABLE people CLUSTER ON people_ok;", reason: "index people_ok has a tablespace, CLUSTER"},
-		"ExcludedChildTable": {current: enumTestSchema + "CREATE TABLE child () INHERITS (people);", config: database.GeneratorConfig{SkipTables: []string{`public\.child`}}, reason: "column mood of table child"},
-		"ChildDefault":       {current: enumTestSchema + "CREATE TABLE l (label text DEFAULT 'ok'::mood::text); CREATE TABLE child (label text DEFAULT 'x') INHERITS (l);", desired: enumTestDesired + "CREATE TABLE l (label text DEFAULT 'ok'::mood::text);", config: database.GeneratorConfig{SkipTables: []string{`public\.child`}}, reason: "column label of table child has another default than its parent"},
-		"PartitionCheck":     {current: partitionedEnumTestSchema + "ALTER TABLE people_1 ADD CONSTRAINT c CHECK (mood = 'ok');", desired: partitionedEnumTestDesired, reason: "constraint c on table people_1"},
-		"PartitionIndex":     {current: partitionedEnumTestSchema + "CREATE INDEX i ON people_1 (id) WHERE mood = 'ok';", desired: partitionedEnumTestDesired, reason: "index i"},
-		"PartitionDefault":   {current: partitionedEnumTestSchema + "ALTER TABLE people_1 ALTER COLUMN mood SET DEFAULT 'sad';", desired: partitionedEnumTestDesired, reason: "column mood of table people_1 has another default than its parent"},
-		"PartitionUseValue":  {current: partitionedEnumTestSchema + "INSERT INTO people VALUES (1, 'sad');", desired: partitionedEnumTestDesired, reason: "Rows of public.people.mood have a removed value (sad)"},
+		"CompositeType":              {current: enumTestSchema + "CREATE TYPE pair AS (mood mood);", reason: "column mood of composite type pair"},
+		"Procedure":                  {current: enumTestSchema + "CREATE PROCEDURE p(mood) LANGUAGE sql AS '';", reason: "function p(mood)"},
+		"Aggregate":                  {current: enumTestSchema + "CREATE AGGREGATE worst(mood) (SFUNC = enum_smaller, STYPE = mood);", reason: "function worst(mood)"},
+		"Cast":                       {current: enumTestSchema + "CREATE CAST (mood AS text) WITH INOUT;", reason: "cast from mood to text"},
+		"TableOfRowType":             {current: enumTestSchema + "CREATE TABLE teams (leaders people[]);", desired: enumTestDesired + "CREATE TABLE teams (leaders people[]);", reason: "column leaders of table teams"},
+		"OtherSchema":                {current: enumTestSchema + "CREATE SCHEMA s; CREATE TABLE s.t (mood mood);", config: database.GeneratorConfig{TargetSchema: []string{"public"}}, reason: "column mood of table s.t"},
+		"SkippedTable":               {current: enumTestSchema + "CREATE TABLE t (mood mood);", config: database.GeneratorConfig{SkipTables: []string{`public\.t`}}, reason: "column mood of table t"},
+		"InheritedColumn":            {current: enumTestSchema + "CREATE TABLE child () INHERITS (people);", desired: enumTestDesired + "CREATE TABLE child (id bigint, mood mood DEFAULT 'ok', label text, CONSTRAINT mood_check CHECK (mood = 'ok' OR id > 0));", reason: "is an inherited one"},
+		"UsedValue":                  {current: enumTestSchema + "INSERT INTO people VALUES (1, 'sad');", reason: "Rows of public.people.mood have a removed value (sad)"},
+		"UsedValueInArray":           {current: enumTestSchema + "CREATE TABLE t (moods mood[]); INSERT INTO t VALUES ('{ok,sad}');", desired: enumTestDesired + "CREATE TABLE t (moods mood[]);", reason: "Rows of public.t.moods have a removed value (sad)"},
+		"NotValidCheck":              {current: strings.Replace(enumTestSchema, ", CONSTRAINT mood_check CHECK (mood = 'ok' OR id > 0)", "", 1) + "ALTER TABLE people ADD CONSTRAINT mood_check CHECK (mood = 'ok' OR id > 0) NOT VALID;", reason: "constraint mood_check on table people is not validated"},
+		"ClusteredIndex":             {current: enumTestSchema + "DROP INDEX people_ok; CREATE INDEX people_ok ON people ((mood = 'ok')); ALTER TABLE people CLUSTER ON people_ok;", reason: "index people_ok has a tablespace, CLUSTER"},
+		"ExcludedChildTable":         {current: enumTestSchema + "CREATE TABLE child () INHERITS (people);", config: database.GeneratorConfig{SkipTables: []string{`public\.child`}}, reason: "column mood of table child"},
+		"ChildDefault":               {current: enumTestSchema + "CREATE TABLE l (label text DEFAULT 'ok'::mood::text); CREATE TABLE child (label text DEFAULT 'x') INHERITS (l);", desired: enumTestDesired + "CREATE TABLE l (label text DEFAULT 'ok'::mood::text);", config: database.GeneratorConfig{SkipTables: []string{`public\.child`}}, reason: "column label of table child has another default than its parent"},
+		"DomainOverRowType":          {current: enumTestSchema + "CREATE DOMAIN d AS people; CREATE TABLE q (v d);", config: database.GeneratorConfig{SkipTables: []string{`public\.q`}}, desired: enumTestDesired + "CREATE DOMAIN d AS people;", reason: "type d"},
+		"StatisticsOfTwoColumns":     {current: enumTestSchema + "CREATE TABLE t (id int, a mood, b mood); CREATE STATISTICS s ON (a = b), id FROM t;", desired: enumTestDesired + "CREATE TABLE t (id int, a mood, b mood);", reason: "statistics object s"},
+		"StatisticsTarget":           {current: enumTestSchema + "CREATE STATISTICS s ON mood, id FROM people; ALTER STATISTICS s SET STATISTICS 500;", reason: "statistics object s has a statistics target"},
+		"PartitionIndexOfTwoColumns": {current: partitionedEnumTestSchema + "CREATE TABLE t (id int, a mood, b mood) PARTITION BY RANGE (id); CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (0) TO (10); CREATE INDEX i ON t_1 (a, b) WHERE a = b;", desired: partitionedEnumTestDesired + "CREATE TABLE t (id int, a mood, b mood); CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (0) TO (10);", reason: "index i depends"},
+		"PartitionIndexOnRow":        {current: partitionedEnumTestSchema + "CREATE FUNCTION g(people) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1'; CREATE INDEX i ON people_1 (g(people_1));", desired: partitionedEnumTestDesired + "CREATE FUNCTION g(people) RETURNS int LANGUAGE sql IMMUTABLE AS 'SELECT 1';", reason: "index i depends"},
+		"PartitionCheck":             {current: partitionedEnumTestSchema + "ALTER TABLE people_1 ADD CONSTRAINT c CHECK (mood = 'ok');", desired: partitionedEnumTestDesired, reason: "constraint c on table people_1"},
+		"PartitionIndex":             {current: partitionedEnumTestSchema + "CREATE INDEX i ON people_1 (id) WHERE mood = 'ok';", desired: partitionedEnumTestDesired, reason: "index i"},
+		"PartitionDefault":           {current: partitionedEnumTestSchema + "ALTER TABLE people_1 ALTER COLUMN mood SET DEFAULT 'sad';", desired: partitionedEnumTestDesired, reason: "column mood of table people_1 has another default than its parent"},
+		"PartitionUseValue":          {current: partitionedEnumTestSchema + "INSERT INTO people VALUES (1, 'sad');", desired: partitionedEnumTestDesired, reason: "Rows of public.people.mood have a removed value (sad)"},
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
+			if name == "StatisticsOfTwoColumns" && strings.HasPrefix(mustGetServerVersion(), "13") {
+				t.Skip("Statistics on expressions require PostgreSQL 14")
+			}
 			resetTestDatabase()
 			mustPgExec(testDatabaseName, test.current)
 			if test.desired == "" {
@@ -94,7 +102,7 @@ func TestPsqldefEnumRecreationOfPartitionedTable(t *testing.T) {
 
 	out, _ := applyEnumSchema(t, partitionedEnumTestDesired, database.GeneratorConfig{})
 	assert.NotContains(t, out, "Skipped")
-	assert.True(t, strings.HasSuffix(out, "COMMIT;\nANALYZE public.people;\n"), out)
+	assert.True(t, strings.HasSuffix(out, "ANALYZE public.people;\nCOMMIT;\n"), out)
 	out, _ = applyEnumSchema(t, partitionedEnumTestDesired, database.GeneratorConfig{})
 	assert.Equal(t, nothingModified, out)
 }
