@@ -701,8 +701,9 @@ func (tkn *Tokenizer) recordGenerationSource(typ int) {
 	tkn.lastTokens = [3]int{tkn.lastTokens[1], tkn.lastTokens[2], typ}
 }
 
-// ReplaceIdentifiers replaces the identifiers of an expression, but for the names of functions and types,
-// and leaves the rest of it as written. replace returns an empty string to keep one.
+// ReplaceIdentifiers replaces the identifiers of an expression, but for the names of functions, and leaves
+// the rest of it as written. replace returns an empty string to keep one. It can't tell a column from the
+// name of a type or a field, so the caller has to check the result.
 func ReplaceIdentifiers(expr string, mode ParserMode, replace func(Ident) string) string {
 	tkn := NewTokenizer(expr, mode)
 	var replaced strings.Builder
@@ -713,13 +714,17 @@ func ReplaceIdentifiers(expr string, mode ParserMode, replace func(Ident) string
 			replaced.WriteString(expr[copied:])
 			return replaced.String()
 		}
-		if typ == ID && previous != TYPECAST && tkn.peekTokens(1)[0].id != '(' {
+		// A keyword may name a column too
+		_, isKeyword := keywords[name]
+		if (typ == ID || isKeyword && typ != STRING) && previous != TYPECAST && tkn.peekTokens(1)[0].id != '(' {
 			end := tkn.offset()
-			if text := replace(NewIdent(name, tkn.lastIdentifierQuoted)); text != "" {
-				start := end - len(name)
-				if tkn.lastIdentifierQuoted {
-					start -= 2 + strings.Count(name, `"`)
-				}
+			start := end - len(name)
+			ident := NewIdent(expr[start:end], false)
+			if typ == ID && tkn.lastIdentifierQuoted {
+				start -= 2 + strings.Count(name, `"`)
+				ident = NewIdent(name, true)
+			}
+			if text := replace(ident); text != "" {
 				replaced.WriteString(expr[copied:start])
 				replaced.WriteString(text)
 				copied = end

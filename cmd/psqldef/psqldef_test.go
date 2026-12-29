@@ -3385,6 +3385,75 @@ ALTER TABLE "public"."items" ALTER COLUMN "low" SET NOT NULL;
 `))
 }
 
+func TestPsqldefRecreateGeneratedColumnReadByViewOfPartitionWithIndex(t *testing.T) {
+	if strings.HasPrefix(mustGetServerVersion(), "13.") {
+		t.Skip("PostgreSQL 13 has no generated columns in partitions")
+	}
+	resetTestDatabase()
+	schema := `CREATE TABLE items (
+  id integer,
+  price integer,
+  total %s STORED
+) PARTITION BY RANGE (id);
+CREATE VIEW totals AS SELECT total FROM items_1;
+`
+	mustPgExec(testDatabaseName, strings.Replace(fmt.Sprintf(schema, "integer GENERATED ALWAYS AS (price)"), "CREATE VIEW", `CREATE TABLE items_1 PARTITION OF items FOR VALUES FROM (0) TO (10);
+CREATE INDEX items_price ON items (price);
+CREATE VIEW`, 1))
+	// The generic parser cannot read ON ONLY
+	t.Setenv("PSQLDEF_PARSER", "")
+	output := assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "bigint GENERATED ALWAYS AS (price + 1)"),
+		database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true, SkipTables: []string{`(public\.)?items_1`}})
+	assert.Contains(t, output, `DROP VIEW "public"."totals"`)
+	assert.Contains(t, output, `DROP COLUMN "total"`)
+}
+
+func TestPsqldefExpressionsWithNamesInAnotherCase(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, `CREATE TYPE mood AS ENUM ('ok');
+CREATE TABLE items (firstname text, "Status" text, "Mood" text, "Epoch" integer, made timestamp);
+`)
+	schema := `CREATE TYPE mood AS ENUM ('ok');
+CREATE TABLE items (
+  "FirstName" text,
+  Status text,
+  Mood text,
+  Epoch integer,
+  made timestamp,
+  up text GENERATED ALWAYS AS (upper(Status)) STORED,
+  same boolean GENERATED ALWAYS AS (Mood = cast(NULL as mood)::text) STORED,
+  seconds numeric GENERATED ALWAYS AS (Epoch + extract(epoch from made)) STORED,
+  CONSTRAINT items_check CHECK ("FirstName" <> '' AND Status <> '')
+);
+CREATE INDEX items_index ON items (made) WHERE made IS NOT NULL;
+`
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	assert.Contains(t, assertApplyOutputWithConfig(t, schema, config), `GENERATED ALWAYS AS (upper("Status"))`)
+	assertApplyOutputWithEnableDrop(t, schema, nothingModified)
+}
+
+func TestPsqldefAddCheckReadingChangedGeneratedColumn(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, `CREATE TABLE items (price integer, total integer GENERATED ALWAYS AS (price * 100) STORED);
+INSERT INTO items VALUES (1);
+`)
+	schema := `CREATE TABLE items (
+  price integer,
+  total integer GENERATED ALWAYS AS (price) STORED,
+  "limit" integer DEFAULT 10 CHECK ("limit" > total)
+);
+`
+	assertApplyOutputWithConfig(t, schema, database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true})
+	assertApplyOutputWithEnableDrop(t, schema, nothingModified)
+}
+
+func TestPsqldefCheckWithHashAndAdditiveOperators(t *testing.T) {
+	resetTestDatabase()
+	schema := "CREATE TABLE items (x integer, y integer, CONSTRAINT items_check CHECK (x + y # x - 1 > 0));\n"
+	assertApplyOutputWithConfig(t, schema, database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true})
+	assertApplyOutputWithEnableDrop(t, schema, nothingModified)
+}
+
 func TestPsqldefLeavesInheritedGeneratedColumn(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, `

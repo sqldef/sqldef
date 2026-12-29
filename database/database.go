@@ -125,6 +125,8 @@ type PostgresGeneratedColumnLimits struct {
 	NoVirtualSetExpression bool
 	// PartitionExpressions is set where a partition has another expression for the column
 	PartitionExpressions bool
+	// Partitions are the partitions of the table, on every level
+	Partitions []QualifiedName
 	// Relatives are the tables that inherit the column from the table or the other way around,
 	// partitions aside
 	Relatives []QualifiedName

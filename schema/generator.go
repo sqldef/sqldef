@@ -151,6 +151,9 @@ type Generator struct {
 
 	desiredPartitionOfs []*CreatePartitionOf
 	currentPartitionOfs []*CreatePartitionOf
+	// partitionNames has the partitions of the tables whose generated columns change, as pgquery reads a
+	// partition as a table of its own
+	partitionNames map[string][]QualifiedName
 
 	// Track FKs that have been handled during primary key changes
 	handledForeignKeys map[string]bool
@@ -251,6 +254,11 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 		return nil, err
 	}
 
+	if mode == GeneratorModePostgres && config.LegacyIgnoreQuotes {
+		resolver := &Generator{dialect: newDialect(mode, config, defaultSchema), config: config}
+		resolver.resolveColumnNames(desiredDDLs, aggregated.Tables)
+	}
+
 	desiredAggregated, err := aggregateDDLsToSchema(desiredDDLs, mode, defaultSchema, config.LegacyIgnoreQuotes, config.MysqlLowerCaseTableNames)
 	if err != nil {
 		return nil, err
@@ -276,6 +284,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 		currentSequences:          aggregated.Sequences,
 		desiredPartitionOfs:       desiredAggregated.PartitionOfs,
 		currentPartitionOfs:       aggregated.PartitionOfs,
+		partitionNames:            make(map[string][]QualifiedName),
 		desiredComments:           desiredAggregated.Comments,
 		currentComments:           aggregated.Comments,
 		recreatedViews:            make(map[string]recreatedView),
@@ -2846,7 +2855,7 @@ func (g *Generator) appendColumnChange(ddls []statement, table QualifiedName, co
 // withPartitions returns the name of a current table and those of its partitions, which its columns are
 // of too
 func (g *Generator) withPartitions(table QualifiedName) []QualifiedName {
-	tables := []QualifiedName{table}
+	tables := append([]QualifiedName{table}, g.partitionNames[normalizeNameKey(table, g.defaultSchema, g.mode, g.legacyIgnoreQuotes, g.config.MysqlLowerCaseTableNames)]...)
 	for _, partition := range g.currentPartitionOfs {
 		if g.qualifiedNamesEqual(partition.parentTable, table) {
 			tables = append(tables, g.withPartitions(partition.tableName)...)
@@ -6990,6 +6999,10 @@ func (d dialect) formatPostgresExpr(expr parser.Expr) string {
 
 // hasQuotedColumn reports whether an expression names a column that needs quotes
 func hasQuotedColumn(expr parser.Expr) bool {
+	needsQuotes := func(name Ident) bool {
+		folded := parser.FoldASCII(name.Name)
+		return name.Quoted || parser.IsPostgresReservedKeyword(folded) && !parser.IsPostgresValueKeyword(folded)
+	}
 	found := false
 	var visit func(v reflect.Value)
 	visit = func(v reflect.Value) {
@@ -6998,11 +7011,11 @@ func hasQuotedColumn(expr parser.Expr) bool {
 			return
 		}
 		if name, ok := v.Interface().(*parser.ColName); ok {
-			found = name.Name.Quoted
+			found = needsQuotes(name.Name)
 			return
 		}
 		if name, ok := v.Interface().(*parser.NewQualifierColName); ok {
-			found = name.Name.Quoted
+			found = needsQuotes(name.Name)
 			return
 		}
 		visitChildren(v, visit)

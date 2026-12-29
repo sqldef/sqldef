@@ -127,6 +127,23 @@ func (d *PostgresDatabase) generatedColumnLimits(table QualifiedName, column str
 		return limits, err
 	}
 	var err error
+	if limits.Partitions, err = d.queryNames(`
+		WITH RECURSIVE partitions AS (
+			SELECT $1::regclass::oid AS oid
+			UNION
+			SELECT i.inhrelid
+			FROM pg_inherits i
+			JOIN partitions p ON p.oid = i.inhparent
+		)
+		SELECT n.nspname, c.relname
+		FROM partitions p
+		JOIN pg_class c ON c.oid = p.oid AND c.relispartition
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.oid <> $1::regclass AND $2 <> ''
+		ORDER BY 1, 2
+	`, name, column); err != nil {
+		return limits, err
+	}
 	if limits.Relatives, err = d.queryNames(`
 		SELECT n.nspname, c.relname
 		FROM pg_inherits i

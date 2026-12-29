@@ -160,10 +160,14 @@ func (g *Generator) readsReplacedColumn(currentTable, desiredTable *Table, gener
 }
 
 // readsOtherAddedGeneratedColumn reports whether the CHECK of a column to add reads another column that
-// is generated and does not exist yet
+// is generated and does not exist or gets its new expression yet
 func (g *Generator) readsOtherAddedGeneratedColumn(check parser.Expr, currentTable, desiredTable *Table, column Ident) bool {
 	for _, other := range desiredTable.columns {
-		if other.generated != nil && !g.identsEqual(other.name, column) && g.currentColumn(currentTable, other) == nil && g.exprReadsColumn(check, other.name) {
+		if other.generated == nil || g.identsEqual(other.name, column) || !g.exprReadsColumn(check, other.name) {
+			continue
+		}
+		current := g.currentColumn(currentTable, other)
+		if current == nil || g.heldBackColumns[other] == nil && g.postgresGeneratedColumnChange(currentTable, desiredTable, current, other) == generatedColumnSetExpression {
 			return true
 		}
 	}
@@ -255,9 +259,6 @@ func (g *Generator) releasePostgresGeneratedColumns(desiredDDLs []DDL) ([]statem
 		if current == nil || !hasGeneratedColumn(current) && !hasGeneratedColumn(&create.table) && len(g.config.PostgresUnreadableGeneratedColumns) == 0 {
 			continue
 		}
-		if g.legacyIgnoreQuotes {
-			g.resolveColumnNames(current, &create.table)
-		}
 		createsIndexOnOnly := slices.ContainsFunc(desiredDDLs, func(ddl DDL) bool {
 			index, ok := ddl.(*CreateIndex)
 			return ok && g.qualifiedNamesEqual(index.tableName, create.table.name) && isIndexOnOnly(index.statement)
@@ -271,50 +272,153 @@ func (g *Generator) releasePostgresGeneratedColumns(desiredDDLs []DDL) ([]statem
 	return ddls, nil
 }
 
-// resolveColumnNames gives the columns in the generation expressions of the desired table the case they
-// have in the database, as the schema may have them in another one where quotes are ignored
-func (g *Generator) resolveColumnNames(current, desired *Table) {
-	// actualName returns the name of a column that PostgreSQL would not find, or an empty string
-	actualName := func(name Ident) string {
-		read := g.findColumnByName(desired.columns, name)
-		if read == nil {
-			return ""
+// resolveColumnNames gives the columns in the expressions of the desired tables the case they have in the
+// database, as the schema may have them in another one where quotes are ignored
+func (g *Generator) resolveColumnNames(desiredDDLs []DDL, currentTables []*Table) {
+	var desiredTables []*Table
+	for _, ddl := range desiredDDLs {
+		if create, ok := ddl.(*CreateTable); ok {
+			desiredTables = append(desiredTables, &create.table)
 		}
-		actual := read.name.Name
-		if was := g.findColumnByName(current.columns, read.name); was != nil {
-			actual = was.name.Name
-		}
-		if name.Quoted && name.Name == actual || !name.Quoted && parser.FoldASCII(name.Name) == actual {
-			return ""
-		}
-		return actual
 	}
-	for _, column := range getSortedColumns(desired.columns) {
-		if column.generated == nil {
-			continue
+	resolverOf := func(table QualifiedName) *columnNameResolver {
+		desired := g.findTableByName(desiredTables, table)
+		if desired == nil {
+			return nil
 		}
-		var resolve func(expr parser.Expr) parser.Expr
-		resolve = func(expr parser.Expr) parser.Expr {
-			name, ok := expr.(*parser.ColName)
-			if !ok {
-				return mapChildExprs(expr, resolve)
-			}
-			actual := actualName(name.Name)
-			if actual == "" {
-				return expr
-			}
-			return &parser.ColName{Name: parser.NewIdent(actual, true)}
+		current := g.findTableByName(currentTables, desired.name)
+		if current == nil && !desired.renamedFrom.IsEmpty() {
+			current = g.findTableByName(currentTables, g.normalizeOldObjectName(desired.renamedFrom, desired.name))
 		}
-		resolved := *column.generated
-		resolved.exprAST = resolve(resolved.exprAST)
-		resolved.source = parser.ReplaceIdentifiers(resolved.source, parser.ParserModePostgres, func(name Ident) string {
-			if actual := actualName(name); actual != "" {
-				return parser.QuotePostgresIdent(actual)
-			}
-			return ""
-		})
-		column.generated = &resolved
+		if current == nil {
+			// It is created by the statement in the schema
+			return nil
+		}
+		return &columnNameResolver{g: g, current: current, desired: desired}
 	}
+	for _, ddl := range desiredDDLs {
+		switch ddl := ddl.(type) {
+		case *CreateTable:
+			if r := resolverOf(ddl.table.name); r != nil {
+				r.resolveTable(&ddl.table)
+			}
+		case *CreateIndex:
+			if r := resolverOf(ddl.tableName); r != nil {
+				r.resolveIndex(&ddl.index)
+			}
+		case *AddIndex:
+			if r := resolverOf(ddl.tableName); r != nil {
+				r.resolveIndex(&ddl.index)
+			}
+		case *AddExclusion:
+			if r := resolverOf(ddl.tableName); r != nil {
+				r.resolveExclusion(&ddl.exclusion)
+			}
+		case *Trigger:
+			if r := resolverOf(ddl.tableName); r != nil {
+				ddl.when = r.resolve(ddl.when)
+			}
+		}
+	}
+}
+
+type columnNameResolver struct {
+	g                *Generator
+	current, desired *Table
+}
+
+// actualName returns the name of a column that PostgreSQL would not find, or an empty string
+func (r *columnNameResolver) actualName(name Ident) string {
+	read := r.g.findColumnByName(r.desired.columns, name)
+	if read == nil {
+		return ""
+	}
+	actual := read.name.Name
+	if was := r.g.findColumnByName(r.current.columns, read.name); was != nil {
+		actual = was.name.Name
+	}
+	if name.Quoted && name.Name == actual || !name.Quoted && parser.FoldASCII(name.Name) == actual {
+		return ""
+	}
+	return actual
+}
+
+func (r *columnNameResolver) resolve(expr parser.Expr) parser.Expr {
+	switch name := expr.(type) {
+	case nil:
+		return nil
+	case *parser.ColName:
+		if actual := r.actualName(name.Name); actual != "" {
+			return &parser.ColName{Name: parser.NewIdent(actual, true), Qualifier: name.Qualifier}
+		}
+		return expr
+	case *parser.NewQualifierColName:
+		if actual := r.actualName(name.Name); actual != "" {
+			return &parser.NewQualifierColName{Name: parser.NewIdent(actual, true)}
+		}
+		return expr
+	}
+	return mapChildExprs(expr, r.resolve)
+}
+
+func (r *columnNameResolver) resolveTable(table *Table) {
+	for _, column := range table.columns {
+		if column.check != nil {
+			column.check.definition = r.resolve(column.check.definition)
+		}
+		if column.generated != nil {
+			column.generated.exprAST = r.resolve(column.generated.exprAST)
+			column.generated.source = r.resolveSource(column.generated)
+		}
+	}
+	for i := range table.checks {
+		table.checks[i].definition = r.resolve(table.checks[i].definition)
+	}
+	for i := range table.indexes {
+		r.resolveIndex(&table.indexes[i])
+	}
+	for i := range table.exclusions {
+		r.resolveExclusion(&table.exclusions[i])
+	}
+}
+
+func (r *columnNameResolver) resolveIndex(index *Index) {
+	for i, column := range index.columns {
+		if _, ok := column.columnExpr.(*parser.ColName); !ok {
+			index.columns[i].columnExpr = r.resolve(column.columnExpr)
+		}
+	}
+	index.where = r.resolve(index.where)
+}
+
+func (r *columnNameResolver) resolveExclusion(exclusion *Exclusion) {
+	for i := range exclusion.exclusions {
+		exclusion.exclusions[i].expression = r.resolve(exclusion.exclusions[i].expression)
+	}
+	exclusion.where = r.resolve(exclusion.where)
+}
+
+// resolveSource returns the source of a generation expression with the names of the resolved one, or an
+// empty string if it does not read as that one, for it to be written from the AST
+func (r *columnNameResolver) resolveSource(generated *Generated) string {
+	source := parser.ReplaceIdentifiers(generated.source, parser.ParserModePostgres, func(name Ident) string {
+		if actual := r.actualName(name); actual != "" {
+			return parser.QuotePostgresIdent(actual)
+		}
+		return ""
+	})
+	if source == generated.source {
+		return source
+	}
+	stmt, err := parser.ParseDDL("CREATE TABLE t (c text GENERATED ALWAYS AS ("+source+"\n) STORED)", parser.ParserModePostgres)
+	if err != nil {
+		return ""
+	}
+	expr := stmt.(*parser.DDL).TableSpec.Columns[0].Type.Generated.Expr
+	if r.g.formatGenerationExpression(expr) != r.g.formatGenerationExpression(generated.exprAST) {
+		return ""
+	}
+	return source
 }
 
 // isIndexOnOnly reports whether a statement creates an index ON ONLY a partitioned table
@@ -357,6 +461,7 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table, createsIn
 				if err != nil {
 					return nil, err
 				}
+				g.partitionNames[normalizeNameKey(current.name, g.defaultSchema, g.mode, g.legacyIgnoreQuotes, g.config.MysqlLowerCaseTableNames)] = limits.Partitions
 				if change == generatedColumnSetExpression && limits.NoVirtualSetExpression && desiredColumn.generated.generatedType == GeneratedTypeVirtual {
 					change = generatedColumnRecreate
 				}

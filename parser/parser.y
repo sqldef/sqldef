@@ -382,9 +382,8 @@ func canonicalStorageParamInteger(s string) string {
 // so that comparison operators — which are defined in condition rules over
 // value_expression — naturally take || as a sub-expression. Only the PG-mode
 // lexer emits CONCAT; other modes keep lexing || as OR.
-%left <str> CONCAT OVERLAP_OP
+%left <str> CONCAT OVERLAP_OP CUSTOM_OP
 %left <str> '+' '-'
-%left <str> CUSTOM_OP
 %left <str> '*' '/' DIV '%' MOD
 %left <str> '^'
 %left <str> AT
