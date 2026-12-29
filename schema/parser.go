@@ -753,6 +753,7 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 	if stmt.TableSpec.Partition != nil {
 		partition = &TablePartition{
 			Type: stmt.TableSpec.Partition.Type,
+			Expr: stmt.TableSpec.Partition.Expr,
 			Definitions: util.TransformSlice(stmt.TableSpec.Partition.Definitions, func(def *parser.PartitionDefinition) PartitionDefinition {
 				return PartitionDefinition{
 					Name:     def.Name,

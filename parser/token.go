@@ -1824,6 +1824,38 @@ func CreateOrReplace(sql string, mode ParserMode) string {
 	return sql[:end] + " OR REPLACE" + sql[end:]
 }
 
+// PostgresFunctionReferences returns the names that may be of a type in the arguments, the return
+// type and the SQL-standard body of a CREATE FUNCTION statement, split at their dots: those that do
+// not follow a parenthesis or a comma, where an argument or a returned column has its name
+func PostgresFunctionReferences(sql string) [][]string {
+	tkn := NewTokenizer(sql, ParserModePostgres)
+	for {
+		if typ, _ := tkn.scanSkippingComments(); typ == '(' || typ == 0 || typ == LEX_ERROR {
+			break
+		}
+	}
+	var names [][]string
+	for prev := int('('); ; {
+		typ, val := tkn.scanSkippingComments()
+		if typ == 0 || typ == LEX_ERROR {
+			return names
+		}
+		if prev == '(' || prev == ',' {
+			switch strings.ToLower(val) {
+			case "in", "out", "inout", "variadic":
+				continue
+			}
+		} else if val != "" && typ != STRING {
+			if prev == '.' && len(names) > 0 {
+				names[len(names)-1] = append(names[len(names)-1], val)
+			} else {
+				names = append(names, []string{val})
+			}
+		}
+		prev = typ
+	}
+}
+
 // EndsWithLineComment reports whether a statement ends with a comment that runs to the end of the
 // line, such as -- or #, which would take in anything written after it on the same line
 func EndsWithLineComment(sql string, mode ParserMode) bool {

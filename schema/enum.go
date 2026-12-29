@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"fmt"
 	"log/slog"
 	"reflect"
 	"slices"
@@ -44,8 +45,8 @@ func (g *Generator) generateDDLsForEnumValues(current, desired *Type) []statemen
 		if !g.config.EnableDrop {
 			// Shown as skipped, like every other drop
 		} else if obstacle := recreation.obstacle(); obstacle != "" {
-			slog.Warn("An enum type is not created again to remove or reorder its values, as an object that sqldef does not drop depends on it.",
-				"type", current.name.RawString(), "object", obstacle)
+			slog.Warn("An enum type is not created again to remove or reorder its values.",
+				"type", current.name.RawString(), "reason", obstacle)
 		} else {
 			return append(ddls, recreation.run()...)
 		}
@@ -85,11 +86,11 @@ type enumRecreation struct {
 	names            []QualifiedName // the names that the current schema has for the type
 	oldName          QualifiedName   // the name of the old type while the new one takes its place
 	columns          map[*Table][]*Column
-	leavesColumns    bool // whether a column that this run drops or gives another type has the old type
+	leaving          map[*Table][]*Column // the columns of the type that this run drops or gives another type
 }
 
 func (g *Generator) newEnumRecreation(current, desired *Type) *enumRecreation {
-	r := &enumRecreation{Generator: g, current: current, desired: desired, columns: map[*Table][]*Column{}}
+	r := &enumRecreation{Generator: g, current: current, desired: desired, columns: map[*Table][]*Column{}, leaving: map[*Table][]*Column{}}
 	r.names = []QualifiedName{current.name}
 	if !desired.renamedFrom.IsEmpty() {
 		// The expressions of the current schema still name a type renamed in this run by its old name
@@ -114,19 +115,35 @@ func (g *Generator) newEnumRecreation(current, desired *Type) *enumRecreation {
 			if desiredColumn := g.findDesiredColumn(table.name, column.name); desiredColumn != nil && g.columnHasType(desiredColumn, desired) {
 				r.columns[table] = append(r.columns[table], column)
 			} else {
-				r.leavesColumns = true
+				r.leaving[table] = append(r.leaving[table], column)
 			}
 		}
 	}
 	return r
 }
 
-// obstacle returns an object that depends on the type and that is not created again, or "". It
-// spares the run from failing for objects sqldef knows of. PostgreSQL refuses to drop the type for
-// others, which rolls the run back.
+// obstacle returns why the type is not created again, or ""
 func (r *enumRecreation) obstacle() string {
+	if r.config.DisableDdlTransaction {
+		return "A failure on a row with a removed value would leave policies and constraints dropped without a DDL transaction."
+	}
+	if r.config.CreateIndexConcurrently && len(r.leaving) > 0 {
+		return "A column of the type is dropped or changed in the same run, which create_index_concurrently splits into transactions."
+	}
+	if object := r.obstacleObject(); object != "" {
+		return object + " depends on the type, and sqldef does not create it again."
+	}
+	return ""
+}
+
+// obstacleObject returns an object that depends on the type and that is not created again, or "".
+// It spares the run from failing for objects sqldef knows of. PostgreSQL refuses to drop the type
+// for others, which rolls the run back.
+func (r *enumRecreation) obstacleObject() string {
+	views, _ := r.viewsReading(r.concernsView)
+	names := append(util.TransformSlice(views, func(view *View) QualifiedName { return view.name }), r.names...)
 	for _, function := range r.currentFunctions {
-		if r.functionNamesType(function) {
+		if r.functionNames(function, names) {
 			return function.name.RawString()
 		}
 	}
@@ -140,24 +157,35 @@ func (r *enumRecreation) obstacle() string {
 			return domain.name.RawString()
 		}
 	}
-	views, _ := r.viewsReading(r.concernsView)
 	readsView := func(expr parser.Expr) bool {
 		return slices.ContainsFunc(tablesIn(expr), func(name QualifiedName) bool { return r.findViewByName(views, name) != nil })
+	}
+	holdsCheck := func(table *Table, check *CheckDefinition) bool {
+		// Without a name, as in a schema file, it cannot be dropped
+		return r.concerns(table.name, check.definition) && (check.constraintName.IsEmpty() || r.losesQuotes(check.definition))
 	}
 	for _, table := range r.currentTables {
 		// Policies are created before views
 		if slices.ContainsFunc(table.policies, func(policy Policy) bool { return readsView(policy.using) || readsView(policy.withCheck) }) ||
 			slices.ContainsFunc(table.foreignKeys, func(fk ForeignKey) bool { return r.concernsForeignKey(table, fk) }) ||
 			slices.ContainsFunc(table.exclusions, func(exclusion Exclusion) bool { return r.concernsExclusion(table, exclusion) }) ||
-			// Without a name, as in a schema file, it cannot be dropped
-			slices.ContainsFunc(table.checks, func(check CheckDefinition) bool {
-				return check.constraintName.IsEmpty() && r.concerns(table.name, check.definition)
-			}) ||
-			slices.ContainsFunc(table.indexes, func(index Index) bool { return index.name.IsEmpty() && r.concernsIndex(table, index) }) {
+			slices.ContainsFunc(table.checks, func(check CheckDefinition) bool { return holdsCheck(table, &check) }) ||
+			slices.ContainsFunc(table.indexes, func(index Index) bool {
+				return r.concernsIndex(table, index) && (index.name.IsEmpty() || r.losesQuotes(index.where) ||
+					slices.ContainsFunc(index.columns, func(column IndexColumn) bool {
+						_, isColumn := column.columnExpr.(*parser.ColName)
+						return !isColumn && r.losesQuotes(column.columnExpr)
+					}))
+			}) {
+			return table.name.RawString()
+		}
+		// The current schema does not tell the partition key
+		if desired := r.findDesiredTable(table.name); desired != nil && desired.partition != nil &&
+			slices.ContainsFunc(desired.partition.Expr, func(expr parser.Expr) bool { return r.concerns(table.name, expr) }) {
 			return table.name.RawString()
 		}
 		for _, column := range getSortedColumns(table.columns) {
-			if column.check != nil && column.check.constraintName.IsEmpty() && r.concerns(table.name, column.check.definition) {
+			if column.check != nil && holdsCheck(table, column.check) {
 				return table.name.RawString()
 			}
 			// The current schema may not tell a generated column from others
@@ -195,7 +223,7 @@ func (r *enumRecreation) obstacle() string {
 				return ddl.name.RawString()
 			}
 		case *Function:
-			if r.functionNamesType(ddl) {
+			if r.functionNames(ddl, names) {
 				return ddl.name.RawString()
 			}
 		case *Trigger:
@@ -222,7 +250,7 @@ func (r *enumRecreation) run() []statement {
 			column.defaultDef = nil
 		}
 	}
-	if r.leavesColumns {
+	if len(r.leaving) > 0 {
 		// The cleanup of obsolete types drops it
 		r.currentTypes = append(r.currentTypes, &Type{name: r.oldName})
 		return ddls
@@ -241,7 +269,9 @@ func (r *enumRecreation) dropOldType() statement {
 func (r *enumRecreation) replaceType() []statement {
 	ddls := []statement{
 		renameTypeStatement{d: r.dialect, from: r.current.name, to: r.oldName.Name},
-		inputStatement{statement: r.desired.statement},
+		// Not the statement of the schema file, which may write the name in another case in legacy mode
+		inputStatement{statement: fmt.Sprintf("CREATE TYPE %s AS ENUM (%s)", r.escapeQualifiedName(r.current.name),
+			strings.Join(util.TransformSlice(enumLabels(r.desired.enumValues), StringConstant), ", "))},
 	}
 	for _, table := range r.currentTables {
 		for _, column := range r.columns[table] {
@@ -399,27 +429,34 @@ func (r *enumRecreation) concernsView(view *View, deps []string) bool {
 	if r.namedIn(view.definition) {
 		return true
 	}
-	for table, columns := range r.columns {
-		if slices.Contains(deps, normalizeNameKey(table.name, r.defaultSchema, r.mode, r.legacyIgnoreQuotes, r.config.MysqlLowerCaseTableNames)) &&
-			slices.ContainsFunc(columns, func(c *Column) bool { return r.viewReadsColumn(view, table.name, c.name) }) {
-			return true
+	reads := func(columnsOf map[*Table][]*Column) bool {
+		for table, columns := range columnsOf {
+			if slices.Contains(deps, normalizeNameKey(table.name, r.defaultSchema, r.mode, r.legacyIgnoreQuotes, r.config.MysqlLowerCaseTableNames)) &&
+				slices.ContainsFunc(columns, func(c *Column) bool { return r.viewReadsColumn(view, table.name, c.name) }) {
+				return true
+			}
 		}
-	}
-	return false
-}
-
-// functionNamesType reports whether a function takes or returns the type
-func (r *enumRecreation) functionNamesType(function *Function) bool {
-	if r.namesType(strings.TrimPrefix(function.returnType, "SETOF ")) ||
-		slices.ContainsFunc(function.args, func(arg FunctionArg) bool { return r.namesType(arg.typ) }) {
-		return true
-	}
-	if function.returnType != "TABLE" {
 		return false
 	}
-	// The parser leaves out the columns of RETURNS TABLE
-	signature := strings.Replace(function.statement, function.body, "", 1)
-	return slices.ContainsFunc(r.names, func(name QualifiedName) bool { return strings.Contains(signature, name.Name.Name) })
+	// A view cannot be replaced by one whose column changes from the old type to the new one
+	return reads(r.columns) || reads(r.leaving)
+}
+
+// functionNames reports whether a function depends on one of the types or views, whose rows it may
+// take or return
+func (r *enumRecreation) functionNames(function *Function, names []QualifiedName) bool {
+	// The parser leaves out the defaults of arguments, the columns of RETURNS TABLE and the body of
+	// SQL-standard functions
+	return slices.ContainsFunc(parser.PostgresFunctionReferences(function.statement), func(reference []string) bool {
+		schema := r.defaultSchema
+		if len(reference) > 1 {
+			schema = reference[len(reference)-2]
+		}
+		return slices.ContainsFunc(names, func(name QualifiedName) bool {
+			return strings.EqualFold(reference[len(reference)-1], name.Name.Name) && strings.EqualFold(schema, name.Schema.Name)
+		})
+	}) ||
+		slices.ContainsFunc(function.args, func(arg FunctionArg) bool { return r.namesOneOf(names, arg.typ) })
 }
 
 // namedIn reports whether an AST casts to the type
@@ -431,8 +468,12 @@ func (r *enumRecreation) namedIn(root any) bool {
 }
 
 // namesType reports whether a type name in the current schema, such as public.mood[], names the
-// type or an array of it. The parser loses the quotes of some names, which match as they are too.
+// type or an array of it
 func (r *enumRecreation) namesType(written string) bool {
+	return r.namesOneOf(r.names, written)
+}
+
+func (r *enumRecreation) namesOneOf(names []QualifiedName, written string) bool {
 	parts, ok := parser.SplitPostgresName(strings.TrimSuffix(written, "[]"))
 	if !ok || len(parts) == 0 || len(parts) > 2 {
 		return false
@@ -441,22 +482,39 @@ func (r *enumRecreation) namesType(written string) bool {
 	if len(parts) == 2 {
 		name.Schema = parts[0]
 	}
-	quoted := name
-	quoted.Name.Quoted = true
-	return slices.ContainsFunc(r.names, func(typeName QualifiedName) bool {
-		return r.qualifiedNamesEqual(name, typeName) || r.qualifiedNamesEqual(quoted, typeName)
-	})
+	return slices.ContainsFunc(names, func(n QualifiedName) bool { return r.namesEqualUnquoted(name, n) })
 }
 
 // columnHasType reports whether the type of a column is typ or an array of it. The parser loses
 // the quotes of a type name written with its schema, which matches as it is too.
 func (g *Generator) columnHasType(column *Column, typ *Type) bool {
 	name := columnTypeName(*column)
-	if g.qualifiedNamesEqual(name, typ.name) {
+	if !column.typeIdent.IsEmpty() {
+		return g.qualifiedNamesEqual(name, typ.name)
+	}
+	return g.namesEqualUnquoted(name, typ.name)
+}
+
+// namesEqualUnquoted compares a name that may have lost its quotes, which matches as it is too
+func (g *Generator) namesEqualUnquoted(name, other QualifiedName) bool {
+	if g.qualifiedNamesEqual(name, other) {
 		return true
 	}
 	name.Name.Quoted = true
-	return column.typeIdent.IsEmpty() && g.qualifiedNamesEqual(name, typ.name)
+	if g.qualifiedNamesEqual(name, other) {
+		return true
+	}
+	name.Schema.Quoted = true
+	return g.qualifiedNamesEqual(name, other)
+}
+
+// losesQuotes reports whether an expression names a column that legacy mode would write without the
+// quotes it needs
+func (r *enumRecreation) losesQuotes(expr parser.Expr) bool {
+	return r.legacyIgnoreQuotes && anyNode(expr, func(node any) bool {
+		col, ok := node.(*parser.ColName)
+		return ok && parser.PostgresTypeNameNeedsQuotes(col.Name.Name)
+	})
 }
 
 // anyNode reports whether match holds for a node of an AST

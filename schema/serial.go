@@ -359,15 +359,7 @@ func (g *Generator) losesOwner(sequence QualifiedName) bool {
 // findDesiredColumn finds what a current column is in the desired schema, following @renamed on it
 // and on its table
 func (g *Generator) findDesiredColumn(tableName QualifiedName, name Ident) *Column {
-	table := g.findTableByName(g.desiredTables, tableName)
-	if table == nil {
-		for _, desired := range g.desiredTables {
-			if !desired.renamedFrom.IsEmpty() && g.qualifiedNamesEqual(g.normalizeOldObjectName(desired.renamedFrom, desired.name), tableName) {
-				table = desired
-				break
-			}
-		}
-	}
+	table := g.findDesiredTable(tableName)
 	if table == nil {
 		return nil
 	}
@@ -377,6 +369,19 @@ func (g *Generator) findDesiredColumn(tableName QualifiedName, name Ident) *Colu
 	for _, column := range getSortedColumns(table.columns) {
 		if !column.renamedFrom.IsEmpty() && g.identsEqual(column.renamedFrom, name) {
 			return column
+		}
+	}
+	return nil
+}
+
+// findDesiredTable returns the desired table of a current one, which it may rename
+func (g *Generator) findDesiredTable(name QualifiedName) *Table {
+	if table := g.findTableByName(g.desiredTables, name); table != nil {
+		return table
+	}
+	for _, table := range g.desiredTables {
+		if !table.renamedFrom.IsEmpty() && g.qualifiedNamesEqual(g.normalizeOldObjectName(table.renamedFrom, table.name), name) {
+			return table
 		}
 	}
 	return nil
