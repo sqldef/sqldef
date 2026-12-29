@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"cmp"
 	"fmt"
 	"log/slog"
 	"reflect"
@@ -878,7 +879,7 @@ func (r *enumRecreation) namesOneOf(names []QualifiedName, written string) bool 
 func (g *Generator) columnHasType(column *Column, typ *Type) bool {
 	name := columnTypeName(*column)
 	if !column.typeIdent.IsEmpty() {
-		return g.qualifiedNamesEqual(name, typ.name)
+		return g.typeNamesEqual(name, typ.name)
 	}
 	return g.unquotedNamesEqual(name, typ.name)
 }
@@ -889,11 +890,17 @@ func (g *Generator) unquotedNamesEqual(name, typeName QualifiedName) bool {
 	exact := name
 	exact.Name.Quoted = true
 	exact.Schema.Quoted = true
-	if g.qualifiedNamesEqual(exact, typeName) {
+	if g.typeNamesEqual(exact, typeName) {
 		return true
 	}
-	return g.qualifiedNamesEqual(name, typeName) &&
-		!slices.ContainsFunc(g.currentTypes, func(t *Type) bool { return g.qualifiedNamesEqual(exact, t.name) })
+	return g.typeNamesEqual(name, typeName) &&
+		!slices.ContainsFunc(g.currentTypes, func(t *Type) bool { return g.typeNamesEqual(exact, t.name) })
+}
+
+// typeNamesEqual takes a type written without a schema for one of public if two files are compared,
+// which have no default schema, as psqldef exports only the name of the type itself with its schema
+func (g *Generator) typeNamesEqual(a, b QualifiedName) bool {
+	return qualifiedNamesEqual(a, b, cmp.Or(g.defaultSchema, "public"), g.mode, g.legacyIgnoreQuotes, g.config.MysqlLowerCaseTableNames)
 }
 
 // anyNode reports whether match holds for a node of an AST

@@ -334,6 +334,23 @@ func TestPsqldefEnumRecreationNextToCollation(t *testing.T) {
 	}
 }
 
+func TestPsqldefEnumRecreationBetweenFiles(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE TABLE t (m mood DEFAULT 'ok', CONSTRAINT c CHECK (m = 'ok')); CREATE INDEX i ON t (m) WHERE m = 'ok';")
+	exported := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export")...)
+	desired := strings.Replace(exported, "'sad', ", "", 1)
+	require.NotEqual(t, exported, desired)
+
+	tu.WriteFile("schema.sql", desired)
+	fromDatabase := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--dry-run", "--enable-drop", "-f", "schema.sql")...)
+	assert.Contains(t, fromDatabase, "USING")
+	tu.WriteFile("current.sql", exported)
+	fromFile := tu.MustExecute(t, "./psqldef", psqldefArgs("current.sql", "--enable-drop", "-f", "schema.sql")...)
+	_, want, _ := strings.Cut(fromDatabase, "-- dry run --") // after the warnings
+	_, got, _ := strings.Cut(fromFile, "-- dry run --")
+	assert.Equal(t, want, got)
+}
+
 func TestPsqldefEnumRecreationNextToOtherFailure(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, "CREATE TYPE kind AS ENUM ('a', 'b'); CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE TABLE t (k kind, m mood, n int); INSERT INTO t VALUES ('b', 'ok', NULL);")
@@ -359,7 +376,7 @@ func TestPsqldefEnumRecreationRunsBeforeApplyOnce(t *testing.T) {
 				kindDefault = "DEFAULT 'new'"
 			}
 			tu.WriteFile("schema.sql", fmt.Sprintf("CREATE TYPE kind AS ENUM (%s); CREATE TYPE mood AS ENUM (%s); CREATE TABLE c (n int); CREATE TABLE t (k kind %s, m mood DEFAULT 'sad');", test.kinds, test.moods, kindDefault))
-			tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--enable-drop", "--before-apply", "SET lock_timeout = '9s' -- a\n; UPDATE c SET n = n + 1")...)
+			tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--enable-drop", "--before-apply", "SET lock_timeout = '9s' -- a\n; SET statement_timeout = '9s'; UPDATE c SET n = n + 1")...)
 			got, err := pgQuery(testDatabaseName, "SELECT concat(enum_range(NULL::kind), enum_range(NULL::mood), n) FROM c")
 			require.NoError(t, err)
 			assert.Equal(t, test.want, strings.TrimSpace(got))

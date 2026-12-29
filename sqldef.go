@@ -184,8 +184,8 @@ func RunDDLs(generatorMode schema.GeneratorMode, db database.Database, sqlParser
 	run := func(ddls []string) error {
 		err := database.RunDDLs(db, ddls, beforeApply, ddlSuffix, logger)
 		if err == nil {
-			// Its other statements are committed now
-			beforeApply = strings.Join(options.Config.PostgresSettings, ";\n")
+			// Its other statements are committed now. A setting may end with a line comment.
+			beforeApply = strings.Join(options.Config.PostgresSettings, "\n;\n")
 		}
 		return err
 	}
