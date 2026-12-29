@@ -153,8 +153,9 @@ func Run(generatorMode schema.GeneratorMode, db database.Database, sqlParser dat
 }
 
 // RunDDLs runs the DDLs generated for the options and the current schema. If PostgreSQL rejects them
-// while they create enum types again, it tries each of the types alone, and then the other changes
-// only. A try that is a single transaction leaves the database as before if it fails.
+// while they create enum types again, it goes on as if run again for each of the types alone, and
+// then for the other changes only. A run that is a single transaction leaves the database as before
+// if it fails.
 func RunDDLs(generatorMode schema.GeneratorMode, db database.Database, sqlParser database.Parser, options *Options, currentDDLs string, ddls []string, recreatedEnums []string, logger database.Logger) error {
 	ddlSuffix := ddlSuffixOf(generatorMode)
 	err := database.RunDDLs(db, ddls, options.BeforeApply, ddlSuffix, logger)
@@ -165,29 +166,35 @@ func RunDDLs(generatorMode schema.GeneratorMode, db database.Database, sqlParser
 	const reason = "PostgreSQL rejected the migration that creates it again: "
 	kept := map[string]string{}
 	for _, name := range recreatedEnums {
-		kept[name] = reason + err.Error()
+		kept[name] = "PostgreSQL rejected the migration that creates several types again. Each of them is tried alone."
 	}
-	// Whether to go on, and the error of the last try
-	try := func(kept map[string]string) (bool, error) {
+	// Whether a failure rules out no more than what the run creates again, and the failure
+	runKeeping := func(kept map[string]string) (bool, error) {
 		ddls, _, err := schema.GenerateIdempotentDDLsKeepingEnumTypes(generatorMode, sqlParser, options.DesiredDDLs, currentDDLs, options.Config, db.GetDefaultSchema(), kept)
-		if err != nil {
+		if err != nil || len(ddls) == 0 {
 			return false, err
 		}
-		err = database.RunDDLs(db, ddls, options.BeforeApply, ddlSuffix, logger)
-		return err != nil && database.IsRejection(err) && !slices.ContainsFunc(ddls, func(ddl string) bool { return !database.TransactionSupported(ddl) }), err
+		if err := database.RunDDLs(db, ddls, options.BeforeApply, ddlSuffix, logger); err != nil {
+			partial := slices.ContainsFunc(ddls, func(ddl string) bool { return !database.TransactionSupported(ddl) })
+			return !partial && database.IsRejection(err), err
+		}
+		currentDDLs, err = db.ExportDDLs()
+		return false, err
 	}
-	if len(recreatedEnums) > 1 {
+	if len(recreatedEnums) == 1 {
+		kept[recreatedEnums[0]] = reason + err.Error()
+	} else {
 		for _, name := range recreatedEnums {
 			others := maps.Clone(kept)
 			delete(others, name)
-			goesOn, err := try(others)
-			if !goesOn {
+			if rejected, err := runKeeping(others); rejected {
+				kept[name] = reason + err.Error()
+			} else if err != nil {
 				return err
 			}
-			kept[name] = reason + err.Error()
 		}
 	}
-	_, err = try(kept)
+	_, err = runKeeping(kept)
 	return err
 }
 

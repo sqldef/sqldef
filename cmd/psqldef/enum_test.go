@@ -256,15 +256,16 @@ func TestPsqldefEnumRecreationWithLockedTable(t *testing.T) {
 
 func TestPsqldefEnumRecreationNextToOneThatPostgresRejects(t *testing.T) {
 	resetTestDatabase()
-	mustPgExec(testDatabaseName, "CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE TYPE kind AS ENUM ('a', 'b'); CREATE TABLE t (m mood DEFAULT 'sad', k kind);")
+	const table = "CREATE TABLE t (k kind, m mood DEFAULT 'sad', s size);"
+	mustPgExec(testDatabaseName, "CREATE TYPE kind AS ENUM ('a', 'b'); CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE TYPE size AS ENUM ('l', 'm');"+table)
 
-	desired := "CREATE TYPE mood AS ENUM ('ok'); CREATE TYPE kind AS ENUM ('b'); CREATE TABLE t (m mood DEFAULT 'sad', k kind);"
-	out, warnings := applyEnumSchema(t, desired, database.GeneratorConfig{})
-	assert.Contains(t, out, "-- Skipped: CREATE TYPE public.mood")
-	assert.True(t, strings.HasSuffix(out, "COMMIT;\n"), out)
+	desired := "CREATE TYPE kind AS ENUM ('b'); CREATE TYPE mood AS ENUM ('ok'); CREATE TYPE size AS ENUM ('m');" + table
+	_, warnings := applyEnumSchema(t, desired, database.GeneratorConfig{})
 	assert.Contains(t, warnings, "rejected the migration that creates it again")
-	out, _ = applyEnumSchema(t, desired, database.GeneratorConfig{})
-	assert.NotContains(t, out, "kind")
+	out, _ := applyEnumSchema(t, desired, database.GeneratorConfig{})
+	assert.Contains(t, out, "-- Skipped: CREATE TYPE public.mood")
+	assert.NotContains(t, out, "CREATE TYPE public.kind")
+	assert.NotContains(t, out, "CREATE TYPE public.size")
 }
 
 func TestPsqldefEnumRecreationOfTypesInOneCheck(t *testing.T) {
