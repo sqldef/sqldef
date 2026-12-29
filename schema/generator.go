@@ -1630,7 +1630,10 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 				// Also drop the index if it exists (MySQL creates implicit indexes for FKs)
 				// PostgreSQL and SQL Server don't create implicit indexes for FKs
 				if g.mode == GeneratorModeMysql {
-					dropFKDDLs = append(dropFKDDLs, g.alterTable(refFK.tableName, dropIndexAction{name: refFK.foreignKey.constraintName}))
+					referencingTable := g.findTableByName(g.currentTables, refFK.tableName)
+					if g.findIndexByName(referencingTable.indexes, refFK.foreignKey.constraintName) != nil {
+						dropFKDDLs = append(dropFKDDLs, g.alterTable(refFK.tableName, dropIndexAction{name: refFK.foreignKey.constraintName}))
+					}
 				}
 
 				// Look for the corresponding desired foreign key to get updated columns
@@ -5830,6 +5833,22 @@ func (g *Generator) findMatchingDesiredForeignKey(desiredTable *Table, current F
 	return nil
 }
 
+// isForeignKeyRetargeted reports whether the desired foreign key of the same name references another table.
+// The current one has been dropped and added again by then.
+func (g *Generator) isForeignKeyRetargeted(tableName QualifiedName, current ForeignKey) bool {
+	desiredTable := g.findTableByName(g.desiredTables, tableName)
+	if desiredTable == nil || g.mode == GeneratorModeSQLite3 {
+		return false
+	}
+	return slices.ContainsFunc(desiredTable.foreignKeys, func(desired ForeignKey) bool {
+		name := desired.constraintName
+		if name.IsEmpty() {
+			name = g.unnamedForeignKeyName(desiredTable.name, desired)
+		}
+		return g.identsEqual(name, current.constraintName) && !g.qualifiedNamesEqual(desired.referenceTableName, current.referenceTableName)
+	})
+}
+
 // foreignKeysMatchByColumns checks if two foreign keys match by their columns and reference table/columns.
 func (g *Generator) foreignKeysMatchByColumns(fk1, fk2 ForeignKey) bool {
 	// Match by index columns
@@ -5933,6 +5952,15 @@ func (g *Generator) renameInCurrentForeignKeys() {
 					for i := range table.foreignKeys {
 						if g.qualifiedNamesEqual(table.foreignKeys[i].referenceTableName, oldName) {
 							table.foreignKeys[i].referenceTableName = desiredTable.name
+						}
+					}
+				}
+				if g.mode == GeneratorModeMysql {
+					// MySQL renames the constraints called <table>_ibfk_<suffix> along with their table
+					for i := range currentTable.foreignKeys {
+						name := &currentTable.foreignKeys[i].constraintName
+						if suffix, ok := strings.CutPrefix(name.Name, oldName.Name.Name+"_ibfk_"); ok {
+							name.Name = desiredTable.name.Name.Name + "_ibfk_" + suffix
 						}
 					}
 				}
@@ -8862,7 +8890,7 @@ func (g *Generator) generateDropTableDDLsWithDependencies(tablesToDrop []*Table)
 
 			refTableName := fk.referenceTableName.RawString()
 			// If the referenced table is being dropped, we need to drop this FK first
-			if tablesToDropSet[refTableName] {
+			if tablesToDropSet[refTableName] && !g.isForeignKeyRetargeted(currentTable.name, fk) {
 				ddls = append(ddls, g.alterTable(currentTable.name, dropConstraintAction{name: fk.constraintName}))
 			}
 		}

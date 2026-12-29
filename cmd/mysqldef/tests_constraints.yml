@@ -561,3 +561,75 @@ RenameTableAlongWithDroppingForeignKeyToIt:
     );
     ALTER TABLE users ADD CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES accounts (id);
     DROP TABLE `members`;
+
+RenameTableAndChangeItsReferencedPrimaryKey:
+  legacy_ignore_quotes: false
+  flavor: "!tidb" # TiDB generates another name
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY,
+      code int NOT NULL
+    );
+    CREATE TABLE users (
+      ref_id int,
+      FOREIGN KEY (ref_id) REFERENCES accounts (id)
+    );
+  desired: |
+    CREATE TABLE members ( -- @renamed from=accounts
+      id int NOT NULL,
+      code int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      ref_id int,
+      FOREIGN KEY (ref_id) REFERENCES members (code)
+    );
+  up: |
+    ALTER TABLE accounts RENAME TO members;
+    ALTER TABLE `users` DROP FOREIGN KEY `users_ibfk_1`;
+    ALTER TABLE members DROP PRIMARY KEY;
+    ALTER TABLE members ADD PRIMARY KEY (code);
+    ALTER TABLE users ADD CONSTRAINT users_ref_id_fk FOREIGN KEY (ref_id) REFERENCES members (code);
+  down: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY,
+      code int NOT NULL
+    );
+    ALTER TABLE users DROP FOREIGN KEY `users_ref_id_fk`;
+    ALTER TABLE users ADD CONSTRAINT users_ref_id_fk FOREIGN KEY (ref_id) REFERENCES accounts (id);
+    DROP TABLE `members`;
+
+RenameTableAndRetargetItsUnnamedForeignKey:
+  legacy_ignore_quotes: false
+  flavor: "!tidb" # TiDB does not rename the constraint
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE members (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      ref_id int,
+      FOREIGN KEY (ref_id) REFERENCES accounts (id)
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE members (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE people ( -- @renamed from=users
+      ref_id int,
+      FOREIGN KEY (ref_id) REFERENCES members (id)
+    );
+  up: |
+    ALTER TABLE users RENAME TO people;
+    ALTER TABLE people ADD CONSTRAINT people_ref_id_fk FOREIGN KEY (ref_id) REFERENCES members (id);
+    ALTER TABLE people DROP FOREIGN KEY `people_ibfk_1`;
+  down: |
+    CREATE TABLE users (
+      ref_id int,
+      FOREIGN KEY (ref_id) REFERENCES accounts (id)
+    );
+    DROP TABLE `people`;

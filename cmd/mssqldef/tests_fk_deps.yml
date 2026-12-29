@@ -542,3 +542,36 @@ AddColumnWithReferenceWithoutColumns:
   down: |
     ALTER TABLE dbo.users DROP CONSTRAINT [FK_users_ref_id];
     ALTER TABLE dbo.users DROP COLUMN [ref_id];
+
+RetargetNamedForeignKeyFromDroppedTable:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      ref_id int,
+      CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES accounts
+    );
+  desired: |
+    CREATE TABLE members (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      ref_id int,
+      CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES members
+    );
+  up: |
+    CREATE TABLE members (
+      id int NOT NULL PRIMARY KEY
+    );
+    ALTER TABLE dbo.users DROP CONSTRAINT [users_ref];
+    ALTER TABLE dbo.users ADD CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES dbo.members (id);
+    DROP TABLE dbo.accounts;
+  down: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    ALTER TABLE dbo.users DROP CONSTRAINT [users_ref];
+    ALTER TABLE dbo.users ADD CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES dbo.accounts (id);
+    DROP TABLE dbo.members;

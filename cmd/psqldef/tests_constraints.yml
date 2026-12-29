@@ -1821,6 +1821,39 @@ RetargetReferenceWithoutColumnsFromDroppedTable:
     ALTER TABLE public.users DROP CONSTRAINT users_ref_id_fkey1;
     DROP TABLE public.members;
 
+RetargetNamedForeignKeyFromDroppedTable:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      ref_id int,
+      CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES accounts
+    );
+  desired: |
+    CREATE TABLE members (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      ref_id int,
+      CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES members
+    );
+  up: |
+    CREATE TABLE members (
+      id int NOT NULL PRIMARY KEY
+    );
+    ALTER TABLE public.users DROP CONSTRAINT users_ref;
+    ALTER TABLE public.users ADD CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES public.members (id);
+    DROP TABLE public.accounts;
+  down: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    ALTER TABLE public.users DROP CONSTRAINT users_ref;
+    ALTER TABLE public.users ADD CONSTRAINT users_ref FOREIGN KEY (ref_id) REFERENCES public.accounts (id);
+    DROP TABLE public.members;
+
 AddColumnWithReferenceWithoutColumns:
   legacy_ignore_quotes: false
   current: |
