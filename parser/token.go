@@ -958,8 +958,7 @@ func (tkn *Tokenizer) scan() (int, string) {
 				return int(ch), ""
 			}
 		case '#':
-			// PostgreSQL has no such comments, but psqldef takes them where no operator can be
-			if tkn.mode == ParserModePostgres && !slices.Contains([]int{0, ';', ',', '('}, tkn.previousToken) {
+			if tkn.mode == ParserModePostgres && tkn.isHashOperator() {
 				return tkn.scanCustomOp('#')
 			}
 			tkn.forgetGenerationStart()
@@ -1604,6 +1603,36 @@ func (tkn *Tokenizer) scanDollarQuotedString() (int, string) {
 			tkn.next()
 		}
 	}
+}
+
+// isHashOperator reports whether the # just read is an operator. PostgreSQL has no such comments, but
+// psqldef takes them: where no operator can be, and where the rest of the line can do without.
+func (tkn *Tokenizer) isHashOperator() bool {
+	if slices.Contains([]int{0, ';', ',', '('}, tkn.previousToken) {
+		return false
+	}
+	if tkn.generationDepth > 0 {
+		// A comment read as an operator fails, while an operator read as a comment gives wrong values
+		return true
+	}
+	line, _, _ := strings.Cut(tkn.buf[tkn.offset():], "\n")
+	if strings.HasPrefix(line, ">") || strings.HasPrefix(line, "-") && !strings.HasPrefix(line, "--") {
+		return true
+	}
+	depth := 0
+	for _, char := range line {
+		switch char {
+		case '(':
+			depth++
+		case ')':
+			depth--
+		}
+		if depth < 0 {
+			// A comment would hide the end of the expression
+			return true
+		}
+	}
+	return false
 }
 
 func (tkn *Tokenizer) scanCommentType1(prefix string) (int, string) {

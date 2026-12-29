@@ -3734,7 +3734,7 @@ func TestPsqldefCommentsWithHash(t *testing.T) {
 CREATE TABLE items ( # the table
   a integer, # the first
   # the second
-  b integer
+  b integer # the last (of all)
 );
 `, nothingModified)
 }
@@ -3840,8 +3840,12 @@ CREATE INDEX twice_index ON items ((total * 2));
 ALTER INDEX twice_index ALTER COLUMN 1 SET STATISTICS 5;
 CREATE VIEW totals WITH (security_barrier = true) AS SELECT total FROM items;
 ALTER VIEW totals ALTER COLUMN total SET DEFAULT 1;
+COMMENT ON COLUMN totals.total IS 'column of the view';
 CREATE MATERIALIZED VIEW stored_totals WITH (fillfactor = 60) AS SELECT total FROM items;
 CREATE INDEX stored_index ON stored_totals (total) WITH (fillfactor = 50);
+COMMENT ON MATERIALIZED VIEW stored_totals IS 'stored';
+COMMENT ON COLUMN stored_totals.total IS 'stored column';
+COMMENT ON INDEX stored_index IS 'stored index';
 `)
 	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
 	schema := `CREATE TABLE items (price integer, total numeric GENERATED ALWAYS AS (price + 1) STORED);
@@ -3859,6 +3863,10 @@ CREATE INDEX stored_index ON stored_totals (total);
 		`ALTER VIEW public.totals ALTER COLUMN total SET DEFAULT 1;`,
 		`ALTER MATERIALIZED VIEW public.stored_totals SET (fillfactor = '60');`,
 		`ALTER INDEX public.stored_index SET (fillfactor = '50');`,
+		`COMMENT ON COLUMN public.totals.total IS 'column of the view';`,
+		`COMMENT ON MATERIALIZED VIEW public.stored_totals IS 'stored';`,
+		`COMMENT ON COLUMN public.stored_totals.total IS 'stored column';`,
+		`COMMENT ON INDEX public.stored_index IS 'stored index';`,
 	} {
 		assert.Contains(t, output, statement)
 	}
@@ -3874,6 +3882,15 @@ func TestPsqldefKeepsMatchFullUnlessWrittenOtherwise(t *testing.T) {
 		output := assertApplyOutputWithConfig(t, fmt.Sprintf(schema, match+" ON DELETE CASCADE"), config)
 		assert.Equal(t, keeps, strings.Contains(output, "MATCH FULL"), output)
 	}
+}
+
+func TestPsqldefReferencesToTableThatNoSchemaHas(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TABLE items (id integer PRIMARY KEY);\nCREATE TABLE refs (item integer REFERENCES items);\n")
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	schema := "CREATE TABLE refs (item integer REFERENCES items);\n"
+	assertApplyOutputWithConfig(t, schema, config)
+	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, schema, config))
 }
 
 func TestPsqldefLeavesInheritedGeneratedColumn(t *testing.T) {

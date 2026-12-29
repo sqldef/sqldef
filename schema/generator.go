@@ -248,7 +248,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	if mode == GeneratorModePostgres {
 		folder := &Generator{dialect: newDialect(mode, config, defaultSchema), config: config}
 		desiredDDLs, currentDDLs = folder.foldPrimaryKeys(desiredDDLs), folder.foldPrimaryKeys(currentDDLs)
-		folder.leaveUnknownReferences(desiredDDLs, currentDDLs)
+		folder.leaveUnknownReferences(desiredDDLs)
 		folder.alignPartitions(desiredDDLs, currentDDLs)
 		folder.foldPostgresCreateTableIndexes(desiredDDLs)
 		folder.foldPostgresCreateTableIndexes(currentDDLs)
@@ -6194,11 +6194,11 @@ func (g *Generator) keepMatchFull(desiredDDLs []DDL, currentTables []*Table, for
 	}
 }
 
-// leaveUnknownReferences takes REFERENCES without columns to a table that only the database has out of the
-// foreign keys to compare, as psqldef drops the foreign keys to it
-func (g *Generator) leaveUnknownReferences(desiredDDLs, currentDDLs []DDL) {
-	hasTable := func(ddls []DDL, name QualifiedName) bool {
-		return slices.ContainsFunc(ddls, func(ddl DDL) bool {
+// leaveUnknownReferences takes REFERENCES without columns to a table that the schema lacks out of the foreign
+// keys to compare, as psqldef drops such a table along with the foreign keys to it
+func (g *Generator) leaveUnknownReferences(desiredDDLs []DDL) {
+	hasTable := func(name QualifiedName) bool {
+		return slices.ContainsFunc(desiredDDLs, func(ddl DDL) bool {
 			switch ddl := ddl.(type) {
 			case *CreateTable:
 				return g.qualifiedNamesEqual(ddl.table.name, name)
@@ -6208,6 +6208,9 @@ func (g *Generator) leaveUnknownReferences(desiredDDLs, currentDDLs []DDL) {
 			return false
 		})
 	}
+	isUnmanaged := func(name QualifiedName) bool {
+		return skipTables([]string{name.RawString()}, g.config) || len(g.config.TargetSchema) > 0 && !slices.Contains(g.config.TargetSchema, name.Schema.Name)
+	}
 	for _, ddl := range desiredDDLs {
 		create, ok := ddl.(*CreateTable)
 		if !ok {
@@ -6216,7 +6219,7 @@ func (g *Generator) leaveUnknownReferences(desiredDDLs, currentDDLs []DDL) {
 		create.table.foreignKeys = slices.DeleteFunc(create.table.foreignKeys, func(foreignKey ForeignKey) bool {
 			name := foreignKey.referenceTableName
 			if !foreignKey.inline || len(foreignKey.referenceColumns) > 0 ||
-				hasTable(desiredDDLs, name) || !hasTable(currentDDLs, name) {
+				hasTable(name) || isUnmanaged(name) {
 				return false
 			}
 			slog.Warn("psqldef does not add the foreign key of a column, as the schema lacks the table that it references",

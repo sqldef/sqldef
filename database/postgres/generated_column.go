@@ -429,12 +429,29 @@ func (d *PostgresDatabase) columnDependents(table QualifiedName, column string) 
 				HAVING count(*) > 0
 				UNION ALL
 				SELECT format('SET TABLESPACE %I', spcname) FROM pg_tablespace WHERE oid = c.reltablespace
-				UNION ALL
-				SELECT format('ALTER COLUMN %I SET DEFAULT %s', a.attname, pg_get_expr(def.adbin, def.adrelid))
-				FROM pg_attrdef def
-				JOIN pg_attribute a ON a.attrelid = def.adrelid AND a.attnum = def.adnum
-				WHERE def.adrelid = c.oid
 			) setting (action)
+			UNION ALL
+			SELECT 9, 0, 0, format('COMMENT ON MATERIALIZED VIEW %I.%s IS %L', c.relnamespace::regnamespace, chr(1), obj_description(c.oid, 'pg_class')), '', false, 'view', c.oid, c.relname::text
+			FROM views v
+			JOIN pg_class c ON c.oid = v.oid AND c.relkind = 'm'
+			WHERE obj_description(c.oid, 'pg_class') IS NOT NULL
+			UNION ALL
+			SELECT 9, 0, 0, setting.statement, '', false, 'view column', c.oid, a.attname::text
+			FROM views v
+			JOIN pg_class c ON c.oid = v.oid
+			JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
+			CROSS JOIN LATERAL (
+				SELECT format('ALTER VIEW %I.%s ALTER COLUMN %I SET DEFAULT %s', c.relnamespace::regnamespace, chr(1), a.attname, pg_get_expr(def.adbin, def.adrelid))
+				FROM pg_attrdef def
+				WHERE def.adrelid = c.oid AND def.adnum = a.attnum
+				UNION ALL
+				SELECT format('COMMENT ON COLUMN %I.%s.%I IS %L', c.relnamespace::regnamespace, chr(1), a.attname, col_description(c.oid, a.attnum))
+				WHERE col_description(c.oid, a.attnum) IS NOT NULL
+			) setting (statement)
+			UNION ALL
+			SELECT 9, 'pg_class'::regclass, i.indexrelid, format('COMMENT ON INDEX %I.%s IS %L', i.relnamespace::regnamespace, chr(1), obj_description(i.indexrelid, 'pg_class')), '', false, 'index', i.indrelid, i.relname::text
+			FROM indexes i
+			WHERE i.indrelid IN (SELECT oid FROM views) AND obj_description(i.indexrelid, 'pg_class') IS NOT NULL
 			UNION ALL
 			SELECT 9, 'pg_class'::regclass, i.indexrelid, format('ALTER INDEX %I.%s %s', i.relnamespace::regnamespace, chr(1), setting.action), '', false, 'index setting', i.indrelid, i.relname::text
 			FROM indexes i

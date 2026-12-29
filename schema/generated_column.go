@@ -722,6 +722,10 @@ func (g *Generator) releaseUnreadDependents(currentTable, desiredTable *Table, c
 	return nil
 }
 
+func (g *Generator) hasDesiredComment(objectType string, object ...Ident) bool {
+	return g.findCommentByObject(g.desiredComments, &parser.Comment{ObjectType: objectType, Object: object}) != nil
+}
+
 // createdDependent returns the name with which the object that a statement changes is created again, if
 // any, and whether the desired schema has it
 func (g *Generator) createdDependent(currentTable *Table, dependent database.PostgresColumnDependent) (string, bool) {
@@ -750,13 +754,21 @@ func (g *Generator) createdDependent(currentTable *Table, dependent database.Pos
 			}
 		}
 		return "", false
-	case "view":
-		for _, view := range g.desiredViews {
-			if g.qualifiedNamesEqual(view.name, dependent.ObjectTable) {
-				return createdName(view.name.Name, true), !hasViewOptions(view.statement)
+	case "view", "view column":
+		view := g.findViewByName(g.desiredViews, dependent.ObjectTable)
+		if view == nil || strings.Contains(dependent.Statement, " SET (") && hasViewOptions(view.statement) {
+			return "", false
+		}
+		if dependent.ObjectType == "view column" {
+			if g.hasDesiredComment("OBJECT_COLUMN", dependent.ObjectTable.Schema, dependent.ObjectTable.Name, NewIdentWithQuoteDetected(dependent.ObjectName)) {
+				return "", false
+			}
+			if !slices.ContainsFunc(g.viewColumnTypes[view.definition], func(column relationColumn) bool { return isObject(column.name) }) {
+				slog.Warn("A view is dropped and created again without a column that psqldef knows, which loses what this statement created", "statement", strings.Replace(dependent.Statement, database.PostgresObjectNamePlaceholder, view.name.Name.Name, 1))
+				return "", false
 			}
 		}
-		return "", false
+		return createdName(view.name.Name, true), true
 	case "index", "index setting":
 		var indexes, currentIndexes []Index
 		if view := g.findViewByName(g.desiredViews, dependent.ObjectTable); view != nil {
@@ -767,6 +779,9 @@ func (g *Generator) createdDependent(currentTable *Table, dependent database.Pos
 		} else if g.sameTable(currentTable.name, dependent.ObjectTable) {
 			indexes, currentIndexes = g.desiredTableOf(currentTable).indexes, currentTable.indexes
 		} else {
+			return "", false
+		}
+		if strings.HasPrefix(dependent.Statement, "COMMENT ") && g.hasDesiredComment("OBJECT_INDEX", dependent.ObjectTable.Schema, NewIdentWithQuoteDetected(dependent.ObjectName)) {
 			return "", false
 		}
 		for _, index := range indexes {
