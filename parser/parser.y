@@ -5314,6 +5314,10 @@ character_cast_opt:
     if $2.Timezone {
       t.TimeZone = " with time zone"
     }
+    if $2.Collate != "" {
+      // column_type also takes the collation of the cast
+      t.Dropped = &ConvertType{Type: "collate " + $2.Collate}
+    }
     $$ = LastCast(t, $4)
   }
 

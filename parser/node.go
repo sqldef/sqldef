@@ -3430,7 +3430,8 @@ type ConvertType struct {
 	// ImplicitLength is set where Length is the 1 that character and bit written as keywords
 	// have without one
 	ImplicitLength bool
-	// Dropped is a cast next to this one that the parser dropped, as in 'x'::varchar(2)::text
+	// Dropped is a cast next to this one that the parser dropped, as in 'x'::varchar(2)::text, or a
+	// collation, as in 'x'::text COLLATE "C"
 	Dropped *ConvertType
 }
 

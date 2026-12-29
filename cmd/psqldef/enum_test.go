@@ -309,6 +309,22 @@ func TestPsqldefEnumRecreationNextToRejectedOneRenamedInMixedCase(t *testing.T) 
 	assert.Equal(t, "{sad,ok}{b}", strings.TrimSpace(values))
 }
 
+func TestPsqldefEnumRecreationNextToCollation(t *testing.T) {
+	for name, table := range map[string]string{
+		"Check":        `CREATE TABLE t (m mood, n text, CONSTRAINT c CHECK (m = 'ok' OR n > 'a'::text COLLATE "C"));`,
+		"PartialIndex": `CREATE TABLE t (m mood, n text); CREATE INDEX i ON t (n) WHERE m = 'ok' AND n > 'a'::text COLLATE "C";`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetTestDatabase()
+			mustPgExec(testDatabaseName, "CREATE TYPE mood AS ENUM ('sad', 'ok');"+table)
+			out, warnings := applyEnumSchema(t, "CREATE TYPE mood AS ENUM ('ok');"+table, database.GeneratorConfig{})
+			assert.Contains(t, out, "-- Skipped: CREATE TYPE")
+			assert.NotContains(t, out, "\nDROP")
+			assert.Contains(t, warnings, "may not be able to create again unchanged")
+		})
+	}
+}
+
 func TestPsqldefEnumRecreationNextToOtherFailure(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, "CREATE TYPE kind AS ENUM ('a', 'b'); CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE TABLE t (k kind, m mood, n int); INSERT INTO t VALUES ('b', 'ok', NULL);")
