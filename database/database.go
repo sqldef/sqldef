@@ -147,8 +147,9 @@ type PostgresGeneratedColumnLimits struct {
 	// InRowType is set where a table has a column of the row type of the table, which PostgreSQL does not
 	// write the stored values of a column again with
 	InRowType bool
-	// Unvalidated is set where a constraint that is NOT VALID reads the column, which psqldef can't write
-	Unvalidated bool
+	// UnwritableConstraint is set where a constraint on the column has what psqldef can't write: NOT VALID,
+	// the columns of ON DELETE SET NULL, the operator class of an exclusion or the name of a NOT NULL
+	UnwritableConstraint bool
 	// OwnsSequence is set where a sequence is OWNED BY the column, which PostgreSQL drops with it
 	OwnsSequence bool
 	// PartitionDependents is set where a partition has an index, a constraint or a setting for the

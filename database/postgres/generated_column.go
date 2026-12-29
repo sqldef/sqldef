@@ -316,9 +316,27 @@ func (d *PostgresDatabase) generatedColumnLimits(table QualifiedName, column str
 			FROM columns c
 			JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = $2 AND NOT a.attisdropped
 			JOIN pg_depend d ON d.classid = 'pg_constraint'::regclass AND d.refclassid = 'pg_class'::regclass AND d.refobjid = a.attrelid AND d.refobjsubid = a.attnum
-			JOIN pg_constraint con ON con.oid = d.objid AND NOT con.convalidated
+			JOIN pg_constraint con ON con.oid = d.objid
+			WHERE NOT con.convalidated
+				OR to_jsonb(con)->>'confdelsetcols' IS NOT NULL
+				OR con.contype = 'n' AND con.coninhcount = 0 AND (
+					con.conname <> (SELECT relname FROM pg_class WHERE oid = c.oid) || '_' || $2 || '_not_null'
+					OR con.connoinherit OR obj_description(con.oid, 'pg_constraint') IS NOT NULL
+				)
+				OR con.contype = 'x' AND EXISTS (
+					SELECT 1
+					FROM pg_index i
+					JOIN pg_attribute key ON key.attrelid = i.indexrelid
+					JOIN pg_type t ON t.oid = key.atttypid
+					LEFT JOIN pg_opclass o ON o.oid = i.indclass[key.attnum - 1]
+					LEFT JOIN pg_attribute read ON read.attrelid = i.indrelid AND read.attnum = i.indkey[key.attnum - 1] AND read.attnum <> 0
+					WHERE i.indexrelid = con.conindid AND (
+						i.indnkeyatts < i.indnatts OR NOT o.opcdefault OR i.indoption[key.attnum - 1] <> 0
+						OR key.attcollation <> COALESCE(read.attcollation, t.typcollation)
+					)
+				)
 		)
-	`, name, column).Scan(&limits.OtherReaders, &limits.PartitionDependents, &limits.PartitionIndexes, &limits.OwnsSequence, &limits.InRowType, &limits.Unvalidated)
+	`, name, column).Scan(&limits.OtherReaders, &limits.PartitionDependents, &limits.PartitionIndexes, &limits.OwnsSequence, &limits.InRowType, &limits.UnwritableConstraint)
 }
 
 func (d *PostgresDatabase) columnsReadByGeneratedColumn(schema, table, column string) ([]string, error) {

@@ -526,8 +526,8 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table, desiredDD
 						reason = "a partition has an expression of its own for it"
 					} else if change == generatedColumnRecreate && (hasOtherReaders || slices.ContainsFunc(limits.Referencing, isUnmanaged)) {
 						reason = "something that psqldef doesn't create again reads it"
-					} else if change == generatedColumnRecreate && limits.Unvalidated {
-						reason = "a constraint that is NOT VALID reads it, which PostgreSQL would check"
+					} else if change == generatedColumnRecreate && limits.UnwritableConstraint {
+						reason = "a constraint on it has a clause, a name or a comment that psqldef can't write"
 					} else if change == generatedColumnRecreate && g.isReadInOtherCase(current, desired, desiredColumn, desiredDDLs) {
 						reason = "the schema has a statement to create again that reads a column in another case without quotes"
 					} else if change == generatedColumnRecreate && limits.OwnsSequence {

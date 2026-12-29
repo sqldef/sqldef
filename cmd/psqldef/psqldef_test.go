@@ -3791,6 +3791,12 @@ CREATE TABLE items (price integer, total integer GENERATED ALWAYS AS (price) STO
 INSERT INTO items VALUES (-1);
 ALTER TABLE items ADD CONSTRAINT positive CHECK (total > 0) NOT VALID;
 `, "CREATE TABLE items (price integer, total numeric GENERATED ALWAYS AS (price) STORED, CONSTRAINT positive CHECK (total > 0));\n"},
+		"exclusion with an operator class": {`
+CREATE TABLE items (price integer, total text GENERATED ALWAYS AS ('a') STORED, CONSTRAINT items_ex EXCLUDE USING btree (total text_pattern_ops WITH =));
+`, "CREATE TABLE items (price integer, total varchar(30) GENERATED ALWAYS AS ('a') STORED, CONSTRAINT items_ex EXCLUDE USING btree (total text_pattern_ops WITH =));\n"},
+		"exclusion with INCLUDE": {`
+CREATE TABLE items (price integer, total integer GENERATED ALWAYS AS (price) STORED, CONSTRAINT items_ex EXCLUDE USING btree (total WITH =) INCLUDE (price));
+`, "CREATE TABLE items (price integer, total numeric GENERATED ALWAYS AS (price) STORED, CONSTRAINT items_ex EXCLUDE USING btree (total WITH =) INCLUDE (price));\n"},
 		"row type": {`
 CREATE TABLE items (price integer, total integer GENERATED ALWAYS AS (price) STORED);
 CREATE SCHEMA other;
@@ -3808,10 +3814,43 @@ CREATE SEQUENCE totals OWNED BY items.total;
 `, "CREATE TABLE items (price integer, total numeric(10, 2) GENERATED ALWAYS AS (price * 1.15) STORED);\nCREATE SEQUENCE totals;\n"},
 	} {
 		t.Run(name, func(t *testing.T) {
+			if strings.HasPrefix(name, "exclusion") {
+				// The generic parser cannot read it
+				t.Setenv("PSQLDEF_PARSER", "")
+			}
 			resetTestDatabase()
 			mustPgExec(testDatabaseName, tt.current)
 			assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, tt.desired, config))
 		})
+	}
+}
+
+func TestPsqldefLeavesGeneratedColumnReferencedWithColumnsToSetNull(t *testing.T) {
+	if version, _, _ := strings.Cut(mustGetServerVersion(), "."); version < "15" {
+		t.Skip("PostgreSQL has ON DELETE SET NULL with columns since 15")
+	}
+	resetTestDatabase()
+	schema := `CREATE TABLE items (id integer, total %s GENERATED ALWAYS AS (id) STORED, UNIQUE (id, total));
+CREATE TABLE refs (a integer, b integer, CONSTRAINT ref FOREIGN KEY (a, b) REFERENCES items (id, total) ON DELETE SET NULL (a));
+`
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "integer"))
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	// The generic parser cannot read the columns
+	t.Setenv("PSQLDEF_PARSER", "")
+	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "numeric"), config))
+}
+
+func TestPsqldefLeavesGeneratedColumnWithNamedNotNull(t *testing.T) {
+	if version, _, _ := strings.Cut(mustGetServerVersion(), "."); version < "18" {
+		t.Skip("PostgreSQL has constraints for NOT NULL since 18")
+	}
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	schema := "CREATE TABLE items (id integer, total %s GENERATED ALWAYS AS (id) STORED%s NOT NULL);\n"
+	for _, name := range []string{" CONSTRAINT present", ""} {
+		resetTestDatabase()
+		mustPgExec(testDatabaseName, fmt.Sprintf(schema, "integer", name))
+		output := assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "numeric", ""), config)
+		assert.Equal(t, name == "", strings.Contains(output, "DROP COLUMN"), output)
 	}
 }
 
