@@ -1192,11 +1192,15 @@ RemoveEnumValueUsedByConcurrentUniqueIndex:
     CREATE TABLE people (id bigint, mood mood);
     CREATE UNIQUE INDEX ok_people ON people (id) WHERE mood = 'ok';
   up: |
-    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
-    -- Skipped: CREATE TYPE public.mood AS ENUM ('ok');
-    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
-    -- Skipped: DROP TYPE public.mood_sqldef_old;
-  down: ""
+    DROP INDEX public.ok_people;
+    ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    CREATE TYPE public.mood AS ENUM ('ok');
+    ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    DROP TYPE public.mood_sqldef_old;
+    CREATE UNIQUE INDEX ok_people ON public.people (id) WHERE mood = 'ok';
+    ANALYZE public.people;
+  down: |
+    ALTER TYPE public.mood ADD VALUE 'sad' BEFORE 'ok';
 
 RemoveEnumValueUsedByConcurrentIndex:
   legacy_ignore_quotes: false
@@ -1900,24 +1904,57 @@ RemoveEnumValueWithUnstatedNameOfIndex:
     -- Skipped: DROP TYPE public.mood_sqldef_old;
   down: ""
 
-RemoveEnumValueUsedByUniqueIndexWithOtherConcurrentIndex:
+RemoveEnumValueWithObsoleteColumnRenameAnnotation:
   legacy_ignore_quotes: false
   current: |
     CREATE TYPE mood AS ENUM ('sad', 'ok');
-    CREATE TABLE q (id bigint);
-    CREATE TABLE people (id bigint, mood mood);
-    CREATE UNIQUE INDEX people_ok ON people (id) WHERE mood = 'ok';
+    CREATE TABLE people (a mood DEFAULT 'ok', b mood DEFAULT 'ok');
   desired: |
     CREATE TYPE mood AS ENUM ('ok');
-    CREATE TABLE q (id bigint);
-    CREATE INDEX CONCURRENTLY q_id ON q (id);
-    CREATE TABLE people (id bigint, mood mood);
-    CREATE UNIQUE INDEX people_ok ON people (id) WHERE mood = 'ok';
+    CREATE TABLE people (b mood DEFAULT 'ok' /* @renamed from=a */);
   up: |
     -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
     -- Skipped: CREATE TYPE public.mood AS ENUM ('ok');
-    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN b DROP DEFAULT;
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN b TYPE public.mood USING b::text::public.mood;
     -- Skipped: DROP TYPE public.mood_sqldef_old;
-    CREATE INDEX CONCURRENTLY q_id ON public.q (id);
+  down: ""
+
+RemoveEnumValueWithRenamedIndexAndUnnamedOne:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE people (id bigint, mood mood);
+    CREATE INDEX ON people (id);
+    CREATE INDEX q /* @renamed from=q2 */ ON people (id) WHERE mood = 'ok';
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE people (id bigint, mood mood);
+    CREATE INDEX ON people (id);
+    CREATE INDEX q2 /* @renamed from=q */ ON people (id) WHERE mood = 'ok';
+  up: |
+    DROP INDEX public.q;
+    ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    CREATE TYPE public.mood AS ENUM ('ok');
+    ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    DROP TYPE public.mood_sqldef_old;
+    CREATE INDEX q2 ON public.people (id) WHERE mood = 'ok';
+    ANALYZE public.people;
   down: |
-    DROP INDEX public.q_id;
+    ALTER TYPE public.mood ADD VALUE 'sad' BEFORE 'ok';
+    ALTER INDEX public.q2 RENAME TO q;
+
+RemoveEnumValueOfTypeNamedLikeKeyword:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE "position" AS ENUM ('sad', 'ok');
+    CREATE TABLE people (mood "position", label text DEFAULT ('ok'::"position")::text);
+  desired: |
+    CREATE TYPE "position" AS ENUM ('ok');
+    CREATE TABLE people (mood "position", label text DEFAULT ('ok'::"position")::text);
+  up: |
+    -- Skipped: ALTER TYPE public.position RENAME TO position_sqldef_old;
+    -- Skipped: CREATE TYPE public.position AS ENUM ('ok');
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.position USING mood::text::public.position;
+    -- Skipped: DROP TYPE public.position_sqldef_old;
+  down: ""

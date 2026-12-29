@@ -553,7 +553,7 @@ psqldef asks the database beforehand, with `--dry-run` too, whether the type can
 - The connecting role, or the one that a `SET ROLE` in `--before-apply` gives, does not own the type or a table that depends on it.
 - The type has the name of a built-in type such as `time`, or with `legacy_ignore_quotes: true` differs from another type only in the case of its name.
 - The same run drops a column of the type or gives it another type. Run psqldef again after that.
-- A unique index has an expression or a condition that depends on the type, and the schema file or `create_index_concurrently` creates an index concurrently. Creating one of another table concurrently would commit while nothing enforces the unique one.
+- The same run creates an index concurrently, which would commit while the indexes and constraints that depend on the type are dropped. Run psqldef again after that.
 - The expression of a dependent CHECK constraint, default or index is one that psqldef may not write back unchanged. It can only compare columns and literals with `=`, `<>`, `<`, `>`, `<=`, `>=` or `IN`, cast literals to the type and anything to `text`, and combine them with `AND`, `OR`, `NOT` and `IS`. For example, write `status IN ('active')` instead of `status = ANY (ARRAY['active'::status])`, and `('active'::status)::text` instead of `'active'::status::text`.
 - The values change their order, and a dependent CHECK constraint, default or index compares values of the type with `<`, `>`, `<=` or `>=`. The rows may not satisfy it in the new order.
 

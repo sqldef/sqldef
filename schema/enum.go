@@ -134,7 +134,7 @@ func (g *Generator) newEnumRecreation(current, desired *Type, databaseName Quali
 			if !g.columnHasType(column, current) {
 				continue
 			}
-			if desiredColumn := g.findDesiredColumn(table.name, column.name); desiredColumn != nil && g.columnHasType(desiredColumn, desired) {
+			if desiredColumn := r.findDesiredColumn(table.name, column.name); desiredColumn != nil && g.columnHasType(desiredColumn, desired) {
 				r.columns[table] = append(r.columns[table], column)
 			} else {
 				r.leaving = append(r.leaving, table.name.RawString()+"."+column.name.Name)
@@ -143,6 +143,27 @@ func (g *Generator) newEnumRecreation(current, desired *Type, databaseName Quali
 	}
 	r.dependents = r.findDependents()
 	return r
+}
+
+// findDesiredTable follows @renamed only if this run renames the table, not if it drops it
+func (r *enumRecreation) findDesiredTable(name QualifiedName) *Table {
+	table := r.Generator.findDesiredTable(name)
+	if table != nil && !r.qualifiedNamesEqual(table.name, name) && r.findTableByName(r.currentTables, table.name) != nil {
+		return nil
+	}
+	return table
+}
+
+// findDesiredColumn follows @renamed only if this run renames the column, not if it drops it
+func (r *enumRecreation) findDesiredColumn(tableName QualifiedName, name Ident) *Column {
+	if r.findDesiredTable(tableName) == nil {
+		return nil
+	}
+	column := r.Generator.findDesiredColumn(tableName, name)
+	if column != nil && !r.identsEqual(column.name, name) && r.findColumnByName(r.findTableByName(r.currentTables, tableName).columns, column.name) != nil {
+		return nil
+	}
+	return column
 }
 
 func (r *enumRecreation) chooseOldName() {
@@ -176,6 +197,9 @@ const (
 // prepare returns why the type is not created again, or "", which spares the run from failing.
 // values are those of the current type under their names after this run.
 func (r *enumRecreation) prepare(values []string) string {
+	if r.keepsEnumTypes {
+		return concurrentIndexObstacle
+	}
 	if r.config.DisableDdlTransaction {
 		return "A failure would leave constraints and indexes dropped without a DDL transaction."
 	}
@@ -193,11 +217,8 @@ func (r *enumRecreation) prepare(values []string) string {
 		if dependent.name.IsEmpty() {
 			return "A constraint or an index without a name in " + dependent.table.name.RawString() + " depends on the type."
 		}
-		if r.losesName(dependent) {
-			return "The schema file does not state the name of " + dependent.name.Name + " in " + dependent.table.name.RawString() + "."
-		}
-		if difference := r.undeclaredIndexDifference(dependent); difference != "" {
-			return "The index " + dependent.name.Name + " has the " + difference + ", which the schema file does not state."
+		if difference := r.undeclaredDifference(dependent); difference != "" {
+			return "The schema file does not state the " + difference + " of " + dependent.name.Name + " in " + dependent.table.name.RawString() + "."
 		}
 	}
 	stay := func(all, other []string) []string {
@@ -246,66 +267,79 @@ func (r *enumRecreation) prepare(values []string) string {
 	return obstacle
 }
 
-// losesName reports whether a constraint or an index has another name than PostgreSQL gives to one
-// that the schema file does not name
-func (r *enumRecreation) losesName(dependent enumDependent) bool {
+// undeclaredDifference returns what a constraint or an index would lose, as the diff ignores it, or ""
+func (r *enumRecreation) undeclaredDifference(dependent enumDependent) string {
 	desiredTable := r.findDesiredTable(dependent.table.name)
-	if dependent.kind == enumDependentDefault || desiredTable == nil {
-		return false
-	}
-	var names []Ident
-	suffixes := []string{"_check"}
-	if dependent.kind == enumDependentIndex {
-		suffixes = []string{"_idx", "_key", "_excl"}
-		names = util.TransformSlice(desiredTable.indexes, func(index Index) Ident { return index.name })
-	} else {
-		names = util.TransformSlice(desiredTable.checks, func(check CheckDefinition) Ident { return check.constraintName })
-		for _, column := range desiredTable.columns {
-			if column.check != nil {
-				names = append(names, column.check.constraintName)
-			}
-		}
-	}
-	if !slices.ContainsFunc(names, Ident.IsEmpty) || slices.ContainsFunc(names, func(name Ident) bool { return r.identsEqual(name, dependent.name) }) {
-		return false
-	}
-	const minLen = 28 // PostgreSQL shortens the name of the table to it at most
-	prefix := clipIdentifier(dependent.table.name.Name.Name, minLen)
-	name := strings.TrimRight(dependent.name.Name, "0123456789")
-	return !strings.HasPrefix(name, prefix) || !slices.ContainsFunc(suffixes, func(suffix string) bool { return strings.HasSuffix(name, suffix) })
-}
-
-// undeclaredIndexDifference returns what an index would lose, as the diff ignores it, or ""
-func (r *enumRecreation) undeclaredIndexDifference(dependent enumDependent) string {
-	desiredTable := r.findDesiredTable(dependent.table.name)
-	if dependent.kind != enumDependentIndex || desiredTable == nil {
+	if desiredTable == nil {
 		return ""
 	}
-	current := r.findIndexByName(dependent.table.indexes, dependent.name)
-	for _, matches := range []func(desired Index) bool{
-		func(desired Index) bool { return r.identsEqual(desired.name, dependent.name) },
-		func(desired Index) bool { return r.identsEqual(desired.renamedFrom, dependent.name) },
-		func(desired Index) bool {
-			return desired.name.IsEmpty() && r.areSameIndexes(desiredTable.columns, *current, desired)
-		},
-	} {
-		i := slices.IndexFunc(desiredTable.indexes, matches)
-		if i < 0 {
-			continue
-		}
-		desired := desiredTable.indexes[i]
-		if current.AccessMethod() != desired.AccessMethod() {
-			return "access method " + current.AccessMethod()
-		}
-		for _, option := range current.options {
-			if findIndexOptionByName(desired.options, option.optionName) == nil {
-				return "option " + option.optionName
+	switch dependent.kind {
+	case enumDependentCheck:
+		checks := func(table *Table) []*CheckDefinition {
+			var checks []*CheckDefinition
+			for _, column := range getSortedColumns(table.columns) {
+				if column.check != nil {
+					checks = append(checks, column.check)
+				}
 			}
+			for i := range table.checks {
+				checks = append(checks, &table.checks[i])
+			}
+			return checks
 		}
-		return ""
+		current := checks(dependent.table)
+		current = slices.DeleteFunc(current, func(check *CheckDefinition) bool { return check.constraintName != dependent.name })
+		desired := checks(desiredTable)
+		named := func(check *CheckDefinition) bool { return r.identsEqual(check.constraintName, dependent.name) }
+		unnamed := func(check *CheckDefinition) bool {
+			return check.constraintName.IsEmpty() && r.areSameCheckDefinition(current[0], check)
+		}
+		if !slices.ContainsFunc(desired, named) && slices.ContainsFunc(desired, unnamed) && !isGeneratedName(dependent, "_check") {
+			return "name"
+		}
+	case enumDependentIndex:
+		current := r.findIndexByName(dependent.table.indexes, dependent.name)
+		for _, matches := range []func(desired Index) bool{
+			func(desired Index) bool { return r.identsEqual(desired.name, dependent.name) },
+			func(desired Index) bool { return r.identsEqual(desired.renamedFrom, dependent.name) },
+			func(desired Index) bool {
+				return desired.name.IsEmpty() && r.areSameIndexes(desiredTable.columns, *current, desired)
+			},
+		} {
+			i := slices.IndexFunc(desiredTable.indexes, matches)
+			if i < 0 {
+				continue
+			}
+			desired := desiredTable.indexes[i]
+			if desired.name.IsEmpty() && !isGeneratedName(dependent, "_idx", "_key", "_excl") {
+				return "name"
+			}
+			if current.AccessMethod() != desired.AccessMethod() {
+				return "access method " + current.AccessMethod()
+			}
+			for _, option := range current.options {
+				if findIndexOptionByName(desired.options, option.optionName) == nil {
+					return "option " + option.optionName
+				}
+			}
+			break
+		}
 	}
 	return ""
 }
+
+// isGeneratedName reports whether PostgreSQL gives such a name to a constraint or an index of the
+// table that has none
+func isGeneratedName(dependent enumDependent, suffixes ...string) bool {
+	const minLen = 28 // PostgreSQL shortens the name of the table to it at most
+	name := strings.TrimRight(dependent.name.Name, "0123456789")
+	return strings.HasPrefix(name, clipIdentifier(dependent.table.name.Name.Name, minLen)) &&
+		slices.ContainsFunc(suffixes, func(suffix string) bool { return strings.HasSuffix(name, suffix) })
+}
+
+// The transaction of an enum type has to stay whole. Otherwise a failure leaves the indexes and
+// checks dropped, and the tables without statistics.
+const concurrentIndexObstacle = "This run creates an index concurrently, which ends the transaction. Run again after it."
 
 // recreatesIndexForEnum reports whether this run drops an index of a table to create an enum type
 // again. It creates the index in the same transaction, as the next run would take one that
@@ -363,19 +397,8 @@ func (r *enumRecreation) desiredObstacle(table *Table) string {
 		if slices.ContainsFunc(exprs, func(expr parser.Expr) bool { return !r.writable(table, expr) }) {
 			return "The index " + index.name.Name + lost
 		}
-		// It is not created concurrently itself, but an index of another table may end the transaction
-		if index.unique && r.createsConcurrently() {
-			return "Nothing would enforce the unique index " + index.name.Name + " while another one is created concurrently."
-		}
 	}
 	return ""
-}
-
-func (r *enumRecreation) createsConcurrently() bool {
-	concurrently := func(index Index) bool { return index.concurrently }
-	return r.config.CreateIndexConcurrently ||
-		slices.ContainsFunc(r.desiredTables, func(table *Table) bool { return slices.ContainsFunc(table.indexes, concurrently) }) ||
-		slices.ContainsFunc(r.desiredViews, func(view *View) bool { return slices.ContainsFunc(view.indexes, concurrently) })
 }
 
 // writable reports whether an expression of a table is one that DDL is known to state unchanged.
@@ -513,8 +536,7 @@ func plainDefault(column *Column) *DefaultDefinition {
 }
 
 func (r *enumRecreation) run() []statement {
-	slog.Warn("An enum type is created again to remove or reorder its values. Connections with prepared statements on its columns have to be opened again.",
-		"type", r.current.name.RawString())
+	r.recreatedEnums = append(r.recreatedEnums, r.current.name)
 	ddls := append(r.dropDependents(), r.replaceType()...)
 	r.forgetComment("OBJECT_TYPE", r.current.name, Ident{})
 	for _, table := range r.currentTables {

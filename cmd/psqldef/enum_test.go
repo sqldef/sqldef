@@ -130,6 +130,31 @@ func TestPsqldefEnumRecreationWithObjectsThatPostgresRebuilds(t *testing.T) {
 	assert.Equal(t, nothingModified, out)
 }
 
+// What the first run does lets the second one create the type again.
+func TestPsqldefEnumRecreationInSecondRun(t *testing.T) {
+	const before = "CREATE TYPE mood AS ENUM ('sad', 'ok');"
+	const after = "CREATE TYPE mood AS ENUM ('ok');"
+	const table = "CREATE TABLE q (id bigint); CREATE TABLE people (id bigint, mood mood); CREATE UNIQUE INDEX people_ok ON people (id) WHERE mood = 'ok';"
+	tests := map[string]struct{ current, desired, first string }{
+		"ConcurrentIndexOfOtherTable": {before + table, after + table + "CREATE INDEX CONCURRENTLY q_id ON q (id);", "CREATE INDEX CONCURRENTLY q_id"},
+		"ObsoleteTableRename":         {before + "CREATE TABLE old (mood mood); CREATE TABLE people (mood mood);", after + "CREATE TABLE people /* @renamed from=old */ (mood mood);", "DROP TABLE public.old;"},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			resetTestDatabase()
+			mustPgExec(testDatabaseName, test.current)
+			out, _ := applyEnumSchema(t, test.desired, database.GeneratorConfig{})
+			assert.Contains(t, out, "-- Skipped: CREATE TYPE")
+			assert.Contains(t, out, test.first)
+			out, _ = applyEnumSchema(t, test.desired, database.GeneratorConfig{})
+			assert.Contains(t, out, "\nCREATE TYPE")
+			assert.NotContains(t, out, "CONCURRENTLY")
+			out, _ = applyEnumSchema(t, test.desired, database.GeneratorConfig{})
+			assert.Equal(t, nothingModified, out)
+		})
+	}
+}
+
 func TestPsqldefEnumRecreationOfTypesInOneCheck(t *testing.T) {
 	resetTestDatabase()
 	const table = "CREATE TABLE t (a a, b b, CONSTRAINT c CHECK (a = 'x' OR b = 'x'));"

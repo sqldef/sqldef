@@ -2698,6 +2698,14 @@ func PostgresTypeNameNeedsQuotes(name string) bool {
 	switch name {
 	case "bit", "char", "character", "current_schema":
 		return true
+	// The keywords that PostgreSQL takes for the name of a column, but not of a type or a function
+	case "between", "coalesce", "dec", "exists", "extract", "float", "greatest", "grouping", "inout", "int", "interval",
+		"json_array", "json_arrayagg", "json_exists", "json_object", "json_objectagg", "json_query", "json_scalar",
+		"json_serialize", "json_table", "json_value", "least", "merge_action", "national", "nchar", "none", "normalize",
+		"nullif", "out", "overlay", "position", "precision", "row", "setof", "substring", "treat", "trim", "values",
+		"xmlattributes", "xmlconcat", "xmlelement", "xmlexists", "xmlforest", "xmlnamespaces", "xmlparse", "xmlpi",
+		"xmlroot", "xmlserialize", "xmltable":
+		return true
 	}
 	return !needsNoQuotes(name) || IsPostgresReservedKeyword(name) || IsPostgresValueKeyword(name)
 }

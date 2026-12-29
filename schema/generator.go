@@ -130,6 +130,8 @@ type Generator struct {
 
 	droppedForEnums []enumDependent // to create again with an enum type
 	rewrittenTables []*Table        // which lost statistics for an enum type
+	recreatedEnums  []QualifiedName
+	keepsEnumTypes  bool // whether not to create any enum type again
 
 	desiredPartitionOfs []*CreatePartitionOf
 	currentPartitionOfs []*CreatePartitionOf
@@ -192,10 +194,28 @@ type Generator struct {
 
 // Parse argument DDLs and call `generateDDLs()`
 func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desiredSQL string, currentSQL string, config database.GeneratorConfig, defaultSchema string) ([]string, error) {
+	ddls, recreatedEnums, err := generateIdempotentDDLs(mode, sqlParser, desiredSQL, currentSQL, config, defaultSchema, false)
+	if err != nil {
+		return nil, err
+	}
+	if len(recreatedEnums) > 0 && slices.ContainsFunc(ddls, func(ddl string) bool { return !database.TransactionSupported(ddl) }) {
+		ddls, _, err = generateIdempotentDDLs(mode, sqlParser, desiredSQL, currentSQL, config, defaultSchema, true)
+		return ddls, err
+	}
+	for _, name := range recreatedEnums {
+		slog.Warn("An enum type is created again to remove or reorder its values. Connections with prepared statements on its columns have to be opened again.",
+			"type", name.RawString())
+	}
+	return ddls, nil
+}
+
+// generateIdempotentDDLs also returns the enum types that the DDLs create again, which it does not
+// do if keepsEnumTypes
+func generateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desiredSQL string, currentSQL string, config database.GeneratorConfig, defaultSchema string, keepsEnumTypes bool) ([]string, []QualifiedName, error) {
 	// TODO: invalidate duplicated tables, columns
 	desiredDDLs, err := ParseDDLs(mode, sqlParser, desiredSQL, defaultSchema)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	desiredDDLs = FilterObjects(desiredDDLs, config, mode, defaultSchema)
 	desiredDDLs = FilterSchemas(desiredDDLs, config)
@@ -209,7 +229,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 
 	currentDDLs, err := ParseDDLs(mode, sqlParser, currentSQL, defaultSchema)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	sequenceUsers := collectSequenceUsers(currentDDLs, mode)
 	currentDDLs = FilterObjects(currentDDLs, config, mode, defaultSchema)
@@ -229,12 +249,12 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 
 	aggregated, err := aggregateDDLsToSchema(currentDDLs, mode, defaultSchema, config.LegacyIgnoreQuotes, config.MysqlLowerCaseTableNames)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	desiredAggregated, err := aggregateDDLsToSchema(desiredDDLs, mode, defaultSchema, config.LegacyIgnoreQuotes, config.MysqlLowerCaseTableNames)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	generator := Generator{
@@ -269,6 +289,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 		algorithm:           config.Algorithm,
 		lock:                config.Lock,
 		config:              config,
+		keepsEnumTypes:      keepsEnumTypes,
 		handledForeignKeys:  make(map[string]bool),
 		droppedTables:       make(map[string]bool),
 		droppedColumns:      make(map[string]bool),
@@ -288,10 +309,11 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	generator.sequenceUsers = sequenceUsers
 	for _, user := range collectSequenceUsers(desiredDDLs, mode) {
 		if user.serial && generator.findSequenceByName(generator.desiredSequences, user.sequence) != nil {
-			return nil, fmt.Errorf("CREATE SEQUENCE %s declares the sequence that the serial column %s.%s creates", user.sequence.RawString(), user.table.RawString(), user.column.Name)
+			return nil, nil, fmt.Errorf("CREATE SEQUENCE %s declares the sequence that the serial column %s.%s creates", user.sequence.RawString(), user.table.RawString(), user.column.Name)
 		}
 	}
-	return generator.generateDDLs(desiredDDLs)
+	ddls, err := generator.generateDDLs(desiredDDLs)
+	return ddls, generator.recreatedEnums, err
 }
 
 // sortIndexesByName returns indexes sorted by name.
