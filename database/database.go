@@ -347,12 +347,12 @@ func isDryRun(d Database) bool {
 	return isDryRun
 }
 
-// isCommentedOut reports whether a DDL consists only of "--" comment lines
+// IsCommentedOut reports whether a DDL consists only of "--" comment lines
 // (e.g. a statement commented out as "-- Skipped: ..."), and therefore must
 // not be executed. A multi-line statement counts only if every non-empty line
 // is a comment, so partially commented text is still executed (and fails)
 // rather than being silently ignored.
-func isCommentedOut(s string) bool {
+func IsCommentedOut(s string) bool {
 	if !strings.HasPrefix(s, "-- ") {
 		return false
 	}
@@ -410,7 +410,7 @@ func RunDDLs(d Database, ddls []string, beforeApply string, ddlSuffix string, lo
 		ddl := ddls[i]
 		// A statement the generator commented out is only printed, so it must not decide
 		// whether the transaction around it stays open.
-		if isCommentedOut(ddl) {
+		if IsCommentedOut(ddl) {
 			logger.Printf("%s;\n", ddl)
 			continue
 		}
@@ -421,7 +421,7 @@ func RunDDLs(d Database, ddls []string, beforeApply string, ddlSuffix string, lo
 			}
 			if batcher != nil && i >= sequentialUntil {
 				end := i + 1
-				for end < len(ddls) && (isCommentedOut(ddls[end]) || TransactionSupported(ddls[end])) {
+				for end < len(ddls) && (IsCommentedOut(ddls[end]) || TransactionSupported(ddls[end])) {
 					end++
 				}
 				err := runner.execBatch(batcher, ddls[i:end])
@@ -495,7 +495,7 @@ func (r *ddlRunner) rollback() {
 func (r *ddlRunner) execBatch(batcher DDLBatcher, ddls []string) error {
 	var statements []string
 	for _, ddl := range ddls {
-		if !isCommentedOut(ddl) {
+		if !IsCommentedOut(ddl) {
 			statements = append(statements, ddl)
 		}
 	}
@@ -510,7 +510,7 @@ func (r *ddlRunner) execBatch(batcher DDLBatcher, ddls []string) error {
 			break
 		}
 		r.logger.Printf("%s;\n", ddl)
-		if !isCommentedOut(ddl) {
+		if !IsCommentedOut(ddl) {
 			r.logger.Print(r.ddlSuffix)
 			printed++
 		}
@@ -556,8 +556,8 @@ func IsRejection(err error) bool {
 	}
 	code := state.SQLState()
 	switch code {
-	case "57014": // query_canceled, by a statement_timeout that every run would exceed
-		return true
+	case "57014": // query_canceled, by a user or by a statement_timeout, which every run would exceed
+		return strings.Contains(err.Error(), "statement timeout")
 	case "55P03", "25P03", "25P04": // the timeouts of a lock, an idle transaction and a transaction
 		return false
 	}

@@ -493,9 +493,12 @@ func (r *enumRecreation) desiredObstacle(table *Table) string {
 	if slices.ContainsFunc(table.checks, func(check CheckDefinition) bool { return unwritable(check.definition) }) {
 		return "A CHECK constraint of " + table.name.RawString() + lost
 	}
-	for _, index := range table.indexes {
+	for i, index := range table.indexes {
 		exprs := append(indexExpressions(index), index.where)
-		if !slices.ContainsFunc(exprs, concerns) {
+		isRestored := func(dependent enumDependent) bool {
+			return dependent.kind == enumDependentIndex && r.desiredIndex(dependent) == &table.indexes[i]
+		}
+		if !slices.ContainsFunc(exprs, concerns) && !slices.ContainsFunc(r.dependents, isRestored) {
 			continue
 		}
 		// All of the index is written again, not only the part that depends on the type

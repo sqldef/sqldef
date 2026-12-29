@@ -279,6 +279,27 @@ func TestPsqldefEnumRecreationNextToOneThatPostgresRejects(t *testing.T) {
 	assert.NotContains(t, out, "CREATE TYPE public.size")
 }
 
+func TestPsqldefEnumRecreationNextToIndexThatWouldLoseCast(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE TABLE t (id bigint, m mood, s text); CREATE INDEX i ON t (id) WHERE m = 'ok';")
+
+	index := "CREATE INDEX i ON t (id) WHERE s = 'abc'::varchar(1);"
+	out, _ := applyEnumSchema(t, "CREATE TYPE mood AS ENUM ('ok'); CREATE TABLE t (id bigint, m mood, s text); "+index, database.GeneratorConfig{LegacyIgnoreQuotes: true})
+	assert.Contains(t, out, "-- Skipped: CREATE TYPE")
+	assert.Contains(t, out, index)
+}
+
+func TestPsqldefEnumRecreationNextToOtherFailure(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TYPE kind AS ENUM ('a', 'b'); CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE TABLE t (k kind, m mood, n int); INSERT INTO t VALUES ('b', 'ok', NULL);")
+
+	tu.WriteFile("schema.sql", "CREATE TYPE kind AS ENUM ('b'); CREATE TYPE mood AS ENUM ('ok'); CREATE TABLE t (k kind, m mood, n int NOT NULL);")
+	out, err := tu.Execute("./psqldef", psqldefArgs(testDatabaseName, "-f", "schema.sql", "--enable-drop")...)
+	assert.Error(t, err)
+	assert.Contains(t, out, "23502")
+	assert.Equal(t, 2, strings.Count(out, "ROLLBACK;"))
+}
+
 func TestPsqldefEnumRecreationRunsBeforeApplyOnce(t *testing.T) {
 	resetTestDatabase()
 	const tables = "CREATE TABLE c (n int); CREATE TABLE t (k kind, m mood DEFAULT 'sad');"

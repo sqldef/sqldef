@@ -153,9 +153,9 @@ func Run(generatorMode schema.GeneratorMode, db database.Database, sqlParser dat
 }
 
 // RunDDLs runs the DDLs generated for the options and the current schema. If PostgreSQL rejects them
-// while they create enum types again, it goes on as if run again for each of the types alone, and
-// then for the other changes only. A run that is a single transaction leaves the database as before
-// if it fails.
+// while they create enum types again, it goes on as if run again for the other changes only, and
+// then for each of several types alone. A run that is a single transaction leaves the database as
+// before if it fails.
 func RunDDLs(generatorMode schema.GeneratorMode, db database.Database, sqlParser database.Parser, options *Options, currentDDLs string, ddls []string, recreatedEnums []string, logger database.Logger) error {
 	ddlSuffix := ddlSuffixOf(generatorMode)
 	err := database.RunDDLs(db, ddls, options.BeforeApply, ddlSuffix, logger)
@@ -168,41 +168,63 @@ func RunDDLs(generatorMode schema.GeneratorMode, db database.Database, sqlParser
 
 	const reason = "PostgreSQL rejected the migration that creates it again: "
 	kept := map[string]string{}
-	untried := "PostgreSQL rejected the migration that creates several types again. Each of them is tried alone."
-	if options.Config.PostgresUpdatesBefore {
-		untried = "PostgreSQL rejected the migration that creates several types again. Run again to go on with the others."
-	}
 	for _, name := range recreatedEnums {
-		kept[name] = untried
+		if len(recreatedEnums) == 1 {
+			kept[name] = reason + err.Error()
+		} else if options.Config.PostgresUpdatesBefore {
+			kept[name] = "PostgreSQL rejected the migration that creates several types again. Run again to try each of them alone: " + err.Error()
+		} else {
+			kept[name] = "PostgreSQL rejected the migration that creates several types again. Each of them is tried alone: " + err.Error()
+		}
 	}
-	// Whether a failure rules out no more than what the run creates again, and the failure
-	runKeeping := func(kept map[string]string) (bool, error) {
-		ddls, _, err := schema.GenerateIdempotentDDLsKeepingEnumTypes(generatorMode, sqlParser, options.DesiredDDLs, currentDDLs, options.Config, db.GetDefaultSchema(), kept)
-		if err != nil || len(ddls) == 0 {
-			return false, err
+	generate := func(kept map[string]string) ([]string, []string, error) {
+		return schema.GenerateIdempotentDDLsKeepingEnumTypes(generatorMode, sqlParser, options.DesiredDDLs, currentDDLs, options.Config, db.GetDefaultSchema(), kept)
+	}
+	run := func(ddls []string) error {
+		err := database.RunDDLs(db, ddls, options.BeforeApply, ddlSuffix, logger)
+		if err == nil {
+			currentDDLs, err = db.ExportDDLs()
 		}
-		if err := database.RunDDLs(db, ddls, options.BeforeApply, ddlSuffix, logger); err != nil {
-			partial := slices.ContainsFunc(ddls, func(ddl string) bool { return !database.TransactionSupported(ddl) })
-			return !partial && database.IsRejection(err), err
-		}
-		currentDDLs, err = db.ExportDDLs()
-		return false, err
+		return err
+	}
+
+	others, _, err := generate(kept)
+	if err != nil {
+		return err
 	}
 	if len(recreatedEnums) == 1 {
-		kept[recreatedEnums[0]] = reason + err.Error()
-	} else {
-		for _, name := range recreatedEnums {
-			others := maps.Clone(kept)
-			delete(others, name)
-			if rejected, err := runKeeping(others); rejected {
-				kept[name] = reason + err.Error()
-			} else if err != nil || options.Config.PostgresUpdatesBefore { // which a run commits once
-				return err
-			}
+		return run(others)
+	}
+	if slices.ContainsFunc(others, func(ddl string) bool { return !database.IsCommentedOut(ddl) }) {
+		// Also tells whether the types are to blame, before their tables are written again
+		if err := run(others); err != nil || options.Config.PostgresUpdatesBefore { // which a run commits once
+			return err
 		}
 	}
-	_, err = runKeeping(kept)
-	return err
+	for _, name := range recreatedEnums {
+		allButOne := maps.Clone(kept)
+		delete(allButOne, name)
+		ddls, recreated, err := generate(allButOne)
+		if err != nil {
+			return err
+		}
+		if len(recreated) == 0 {
+			continue
+		}
+		if err := run(ddls); err == nil {
+			if options.Config.PostgresUpdatesBefore {
+				return nil
+			}
+		} else if database.IsRejection(err) {
+			kept[name] = reason + err.Error()
+		} else {
+			return err
+		}
+	}
+	if ddls, _, err = generate(kept); err != nil || len(ddls) == 0 {
+		return err
+	}
+	return run(ddls)
 }
 
 func ddlSuffixOf(generatorMode schema.GeneratorMode) string {
