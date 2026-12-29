@@ -289,14 +289,23 @@ func TestPsqldefEnumRecreationNextToIndexThatWouldLoseCast(t *testing.T) {
 	assert.Contains(t, out, index)
 }
 
-func TestPsqldefEnumRecreationWithNewValueNextToRejectedOne(t *testing.T) {
-	resetTestDatabase()
-	mustPgExec(testDatabaseName, "CREATE TYPE a AS ENUM ('x', 'y'); CREATE TYPE b AS ENUM ('p', 'q'); CREATE TABLE t (a a DEFAULT 'y', b b DEFAULT 'p');")
+func TestPsqldefEnumRecreationWithNewValuesNextToRejectedOne(t *testing.T) {
+	const query = "SELECT concat(enum_range(NULL::a), enum_range(NULL::b), enum_range(NULL::c), string_agg(column_name, ',')) FROM information_schema.columns WHERE table_name = 't' AND column_name = 'note'"
+	for name, test := range map[string]struct{ a, b, c, want string }{
+		"TwoOthers":  {"'y', 'new'", "'q'", "'y', 'new'", `{y,new}{p,q}{y,new}note`},
+		"Unchanged":  {"'x', 'y', 'new'", "'q'", "'x', 'y', 'new'", `{x,y,new}{p,q}{x,y,new}note`},
+		"InRejected": {"'y', 'new'", "'q', 'more'", "'y', 'new'", `{y,new}{p,q,more}{y,new}note`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetTestDatabase()
+			mustPgExec(testDatabaseName, "CREATE TYPE a AS ENUM ('x', 'y'); CREATE TYPE b AS ENUM ('p', 'q'); CREATE TYPE c AS ENUM ('x', 'y'); CREATE TABLE t (a a DEFAULT 'y', b b DEFAULT 'p', c c DEFAULT 'y');")
 
-	applyEnumSchema(t, "CREATE TYPE a AS ENUM ('y', 'new'); CREATE TYPE b AS ENUM ('q'); CREATE TABLE t (a a DEFAULT 'new', b b DEFAULT 'p');", database.GeneratorConfig{})
-	values, err := pgQuery(testDatabaseName, "SELECT enum_range(NULL::a)::text || enum_range(NULL::b)::text")
-	assert.NoError(t, err)
-	assert.Equal(t, "{y,new}{p,q}", strings.TrimSpace(values))
+			applyEnumSchema(t, fmt.Sprintf("CREATE TYPE a AS ENUM (%s); CREATE TYPE b AS ENUM (%s); CREATE TYPE c AS ENUM (%s); CREATE TABLE t (a a DEFAULT 'new', b b DEFAULT 'p', c c DEFAULT 'new', note text);", test.a, test.b, test.c), database.GeneratorConfig{})
+			got, err := pgQuery(testDatabaseName, query)
+			assert.NoError(t, err)
+			assert.Equal(t, test.want, strings.TrimSpace(got))
+		})
+	}
 }
 
 func TestPsqldefEnumRecreationNextToRejectedOneRenamedInMixedCase(t *testing.T) {

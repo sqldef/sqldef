@@ -188,23 +188,31 @@ func RunDDLs(generatorMode schema.GeneratorMode, db database.Database, sqlParser
 	if err != nil {
 		return err
 	}
-	if len(recreatedEnums) == 1 {
-		return run(others)
-	}
-	if slices.ContainsFunc(others, func(ddl string) bool { return !database.IsCommentedOut(ddl) }) {
+	hasOthers := slices.ContainsFunc(others, func(ddl string) bool { return !database.IsCommentedOut(ddl) })
+	if len(recreatedEnums) == 1 || hasOthers {
 		// Also tells whether the types are to blame, before their tables are written again
 		err := run(others)
-		if err == nil && options.Config.PostgresUpdatesBefore { // which a run commits once
-			return nil
-		}
-		// A type that is created again can have its new values used at once, unlike one that is kept
-		if err != nil && !database.IsUseOfNewEnumValue(err) {
-			return err
-		}
-		if err == nil {
+		if database.IsUseOfNewEnumValue(err) {
+			// The new values of a type that is not created again have to be committed before their use
+			if err := run(throughAddedEnumValues(others)); err != nil {
+				return err
+			}
+			if options.Config.PostgresUpdatesBefore { // which a run commits once
+				return err
+			}
 			if currentDDLs, err = db.ExportDDLs(); err != nil {
 				return err
 			}
+			if others, _, err = generate(kept); err != nil {
+				return err
+			}
+			err = run(others)
+		}
+		if err != nil || len(recreatedEnums) == 1 || options.Config.PostgresUpdatesBefore {
+			return err
+		}
+		if currentDDLs, err = db.ExportDDLs(); err != nil {
+			return err
 		}
 	}
 	for _, name := range recreatedEnums {
@@ -234,6 +242,17 @@ func RunDDLs(generatorMode schema.GeneratorMode, db database.Database, sqlParser
 		return err
 	}
 	return run(ddls)
+}
+
+// throughAddedEnumValues returns the DDLs up to the last one that adds a value to an enum type,
+// which come before those that use the value
+func throughAddedEnumValues(ddls []string) []string {
+	for i, ddl := range slices.Backward(ddls) {
+		if strings.HasPrefix(ddl, "ALTER TYPE ") && strings.Contains(ddl, " ADD VALUE ") {
+			return ddls[:i+1]
+		}
+	}
+	return nil
 }
 
 func ddlSuffixOf(generatorMode schema.GeneratorMode) string {
