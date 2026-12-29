@@ -188,13 +188,6 @@ func (r *enumRecreation) prepare(values []string) string {
 			recreation.Columns = append(recreation.Columns, database.PostgresTablePart{Table: table.name, Name: column.name.Name})
 		}
 	}
-	for _, table := range r.currentTables {
-		for _, index := range table.indexes {
-			if len(r.columns[table]) > 0 && !r.concernsIndex(table.name, index) {
-				recreation.KeptIndexes = append(recreation.KeptIndexes, database.PostgresTablePart{Table: table.name, Name: index.name.Name})
-			}
-		}
-	}
 	// Those dropped for another type are still in the database
 	for _, dependent := range append(slices.Clone(r.droppedForEnums), r.dependents...) {
 		part := database.PostgresTablePart{Table: dependent.table.name, Name: dependent.name.Name}
@@ -392,6 +385,8 @@ func (r *enumRecreation) replaceType() []statement {
 	}
 	ddls = append(ddls, r.restoreAccess()...)
 	for _, table := range r.currentTables {
+		// In one statement, as an index or a check may compare the columns
+		var actions []alterTableAction
 		for _, column := range r.columns[table] {
 			if column.defaultDef != nil {
 				ddls = append(ddls, r.alterTable(table.name, alterColumnDefaultAction{column: column.name}))
@@ -404,10 +399,13 @@ func (r *enumRecreation) replaceType() []statement {
 			if column.array {
 				text += "[]"
 			}
-			ddls = append(ddls, r.alterTable(table.name, alterColumnTypeAction{
+			actions = append(actions, alterColumnTypeAction{
 				column: typed,
 				using:  r.escapeColumnName(column) + text + "::" + r.generateDataType(typed),
-			}))
+			})
+		}
+		if len(actions) > 0 {
+			ddls = append(ddls, r.alterTable(table.name, actions...))
 		}
 	}
 	return append(ddls, dropObjectStatement{d: r.dialect, kind: "TYPE", name: r.oldName})

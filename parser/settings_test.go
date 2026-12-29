@@ -12,6 +12,9 @@ func TestPostgresSettings(t *testing.T) {
 		"set lock_timeout = '5s'; SELECT 'a;SET b'; /* c; */ SET LOCAL ROLE \"a;b\";": {"set lock_timeout = '5s'", "/* c; */ SET LOCAL ROLE \"a;b\""},
 		"SELECT f(a := 1); SET ROLE a; RESET ROLE":                                    {"SET ROLE a", "RESET ROLE"},
 		"SET ROLE a; SELECT 'b":                                                       {"SET ROLE a"},
+		"UPDATE c SET j = j #- '{a}'; SET ROLE a":                                     {"SET ROLE a"},
+		"SELECT 1 // 2; SET ROLE a":                                                   {"SET ROLE a"},
+		"/* a /* b; */ c; */ SET ROLE a; /*! */":                                      {"/* a /* b; */ c; */ SET ROLE a"},
 		"UPDATE t SET a = 1; DO $$ BEGIN SET ROLE x; END $$":                          nil,
 	} {
 		if got, _ := PostgresSettings(sql); !slices.Equal(got, want) {

@@ -842,6 +842,14 @@ func (tkn *Tokenizer) Scan() (int, string) {
 			}
 			return int(ch), ""
 		case '/':
+			if tkn.mode == ParserModePostgres {
+				switch tkn.lastChar {
+				case '/':
+					return tkn.scanCustomOp(ch)
+				case '*':
+					return tkn.scanNestedComment()
+				}
+			}
 			switch tkn.lastChar {
 			case '/':
 				tkn.next()
@@ -858,6 +866,9 @@ func (tkn *Tokenizer) Scan() (int, string) {
 				return int(ch), ""
 			}
 		case '#':
+			if tkn.mode == ParserModePostgres {
+				return tkn.scanCustomOp(ch)
+			}
 			return tkn.scanCommentType1("#")
 		case '-':
 			switch tkn.lastChar {
@@ -1512,6 +1523,33 @@ func (tkn *Tokenizer) scanCommentType1(prefix string) (int, string) {
 		tkn.consumeNext(&buffer)
 	}
 	return COMMENT, buffer.String()
+}
+
+// scanNestedComment scans a block comment after its slash
+func (tkn *Tokenizer) scanNestedComment() (int, string) {
+	var buffer strings.Builder
+	buffer.WriteByte('/')
+	prev := '/'
+	for depth := 0; ; {
+		ch := tkn.lastChar
+		if ch == eofChar {
+			return LEX_ERROR, buffer.String()
+		}
+		tkn.consumeNext(&buffer)
+		switch {
+		case prev == '/' && ch == '*':
+			depth++
+			prev = 0 // the characters of a delimiter are not part of the next one
+		case prev == '*' && ch == '/':
+			depth--
+			prev = 0
+			if depth == 0 {
+				return COMMENT, buffer.String()
+			}
+		default:
+			prev = ch
+		}
+	}
 }
 
 func (tkn *Tokenizer) scanCommentType2() (int, string) {

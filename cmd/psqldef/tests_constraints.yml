@@ -3458,3 +3458,14 @@ PrimaryKeyColumnNameWithDoubleQuote:
       d integer,
       CONSTRAINT t_pkey PRIMARY KEY ("a""b") INCLUDE (c)
     );
+
+CheckConstraintWithBitwiseXorOperator:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (a int);
+  desired: |
+    CREATE TABLE t (a int, CONSTRAINT c CHECK ((a # 1) > 0));
+  up: |
+    ALTER TABLE public.t ADD CONSTRAINT c CHECK ((a # 1) > 0);
+  down: |
+    ALTER TABLE public.t DROP CONSTRAINT c;

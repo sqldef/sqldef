@@ -119,8 +119,6 @@ type PostgresTypeRecreation struct {
 	Defaults    []PostgresTablePart
 	Constraints []PostgresTablePart
 	Indexes     []PostgresTablePart
-	// The indexes that it knows not to depend on the type but for plain columns
-	KeptIndexes []PostgresTablePart
 }
 
 // PostgresTablePart is a column, a constraint or an index of a table.

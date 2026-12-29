@@ -791,8 +791,7 @@ RemoveEnumValue:
     ALTER TABLE public.people ALTER COLUMN moods DROP DEFAULT;
     ALTER TYPE public.mood RENAME TO mood_sqldef_old;
     CREATE TYPE public.mood AS ENUM ('ok', 'happy');
-    ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
-    ALTER TABLE public.people ALTER COLUMN moods TYPE public.mood[] USING moods::text[]::public.mood[];
+    ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood, ALTER COLUMN moods TYPE public.mood[] USING moods::text[]::public.mood[];
     DROP TYPE public.mood_sqldef_old;
     ALTER TABLE public.people ALTER COLUMN mood SET DEFAULT 'ok';
     ALTER TABLE public.people ALTER COLUMN moods SET DEFAULT '{ok}';
@@ -1418,8 +1417,7 @@ RemoveEnumValueOfTypeWithBuiltinName:
   up: |
     -- Skipped: ALTER TYPE public."time" RENAME TO "time_sqldef_old";
     -- Skipped: CREATE TYPE public."time" AS ENUM ('ok');
-    -- Skipped: ALTER TABLE public.people ALTER COLUMN a TYPE public."time" USING a::text::public."time";
-    -- Skipped: ALTER TABLE public.people ALTER COLUMN b TYPE public."time" USING b::text::public."time";
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN a TYPE public."time" USING a::text::public."time", ALTER COLUMN b TYPE public."time" USING b::text::public."time";
     -- Skipped: DROP TYPE public."time_sqldef_old";
   down: ""
 
