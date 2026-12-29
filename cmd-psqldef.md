@@ -554,7 +554,7 @@ The statements that create the type again are only shown as `-- Skipped:` in the
 - The expression of a dependent CHECK constraint, default or index is one that psqldef may not write back unchanged. It can only compare columns and literals with `=`, `<>`, `<`, `>`, `<=`, `>=` or `IN`, cast them to the type or to `text`, and combine them with `AND`, `OR`, `NOT` and `IS`. For example, write `status IN ('active')` instead of `status = ANY (ARRAY['active'::status])`.
 - An object that the configuration excludes, such as a table in `skip_tables`, depends on the type.
 
-The migration fails and is rolled back, rather than skipped, when psqldef does not see that an object depends on the type:
+The whole migration, with its other changes, fails and is rolled back when psqldef does not see that an object depends on the type. Drop the object first, or keep the values in the schema file as they are in the database:
 
 - A composite type, a procedure, an aggregate, a CHECK constraint or an index that only a partition has, a table outside `target_schema`, a child table made with `INHERITS`, or a function whose body is not a string.
 - A view with `--skip-view`, or a partitioned table with `--skip-partition`.

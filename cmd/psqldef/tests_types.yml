@@ -1442,6 +1442,20 @@ RemoveEnumValueUsedByIndexWithOtherExpression:
     -- Skipped: DROP TYPE public.mood_sqldef_old;
   down: ""
 
+RemoveEnumValueWithCastToTypeInOtherCaseInLegacyMode:
+  legacy_ignore_quotes: true
+  current: |
+    CREATE TYPE "Mood" AS ENUM ('sad', 'ok');
+    CREATE TABLE people (label text, CONSTRAINT label_check CHECK (label::"Mood" = 'ok'));
+  desired: |
+    CREATE TYPE Mood AS ENUM ('ok');
+    CREATE TABLE people (label text, CONSTRAINT label_check CHECK (label::Mood = 'ok'));
+  up: |
+    -- Skipped: ALTER TYPE "public"."Mood" RENAME TO "Mood_sqldef_old";
+    -- Skipped: CREATE TYPE "public"."Mood" AS ENUM ('ok');
+    -- Skipped: DROP TYPE "public"."Mood_sqldef_old";
+  down: ""
+
 RemoveEnumValueUsedByPartitionKey:
   legacy_ignore_quotes: false
   current: |

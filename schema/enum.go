@@ -332,7 +332,9 @@ func (r *enumRecreation) writable(table *Table, expr parser.Expr) bool {
 		if expr.Type.Type == "text" {
 			return all(expr.Expr)
 		}
-		return r.castsToDesired(expr.Type) && !r.desired.name.Name.Quoted && !r.desired.name.Schema.Quoted && all(expr.Expr)
+		// The cast is written without the quotes of the type
+		return r.castsToDesired(expr.Type) && all(expr.Expr) &&
+			!parser.PostgresTypeNameNeedsQuotes(r.current.name.Name.Name) && !parser.PostgresTypeNameNeedsQuotes(r.current.name.Schema.Name)
 	case *parser.SQLVal:
 		return expr.DroppedCast == nil
 	case *parser.ComparisonExpr:
