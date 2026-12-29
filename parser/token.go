@@ -1810,24 +1810,31 @@ func (tkn *Tokenizer) scanSkippingComments() (int, string) {
 	return typ, val
 }
 
-// peekToken peeks ahead to determine the next token
-// without consuming any characters. This is used for context-aware tokenization.
-func (tkn *Tokenizer) peekToken() (int, string) {
-	// Save current state and restore on exit
+// startPeeking returns the function that undoes what the tokens scanned until then have consumed
+func (tkn *Tokenizer) startPeeking() func() {
 	savedLastChar, savedLastSize := tkn.lastChar, tkn.lastSize
 	savedPosition := tkn.Position
 	savedBufPos := tkn.bufPos
 	savedPeeking := tkn.peeking
-
-	defer func() {
-		tkn.peeking = savedPeeking
-		tkn.lastChar, tkn.lastSize = savedLastChar, savedLastSize
-		tkn.Position = savedPosition
-		tkn.bufPos = savedBufPos
-	}()
+	savedQuoted := tkn.lastIdentifierQuoted
+	savedContext := tkn.hashContext
 
 	// Set peeking flag to prevent infinite recursion
 	tkn.peeking = true
+	return func() {
+		tkn.peeking = savedPeeking
+		tkn.hashContext = savedContext
+		tkn.lastChar, tkn.lastSize = savedLastChar, savedLastSize
+		tkn.Position = savedPosition
+		tkn.bufPos = savedBufPos
+		tkn.lastIdentifierQuoted = savedQuoted
+	}
+}
+
+// peekToken peeks ahead to determine the next token
+// without consuming any characters. This is used for context-aware tokenization.
+func (tkn *Tokenizer) peekToken() (int, string) {
+	defer tkn.startPeeking()()
 	return tkn.scanSkippingComments()
 }
 
@@ -1838,23 +1845,7 @@ type peekedToken struct {
 
 // peekTokens returns the next n tokens without consuming input.
 func (tkn *Tokenizer) peekTokens(n int) []peekedToken {
-	savedLastChar, savedLastSize := tkn.lastChar, tkn.lastSize
-	savedPosition := tkn.Position
-	savedBufPos := tkn.bufPos
-	savedPeeking := tkn.peeking
-	savedQuoted := tkn.lastIdentifierQuoted
-	savedContext := tkn.hashContext
-
-	defer func() {
-		tkn.peeking = savedPeeking
-		tkn.hashContext = savedContext
-		tkn.lastChar, tkn.lastSize = savedLastChar, savedLastSize
-		tkn.Position = savedPosition
-		tkn.bufPos = savedBufPos
-		tkn.lastIdentifierQuoted = savedQuoted
-	}()
-
-	tkn.peeking = true
+	defer tkn.startPeeking()()
 	tokens := make([]peekedToken, n)
 	for i := range tokens {
 		tokens[i].id, _ = tkn.scanSkippingComments()

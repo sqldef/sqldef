@@ -3895,6 +3895,20 @@ func TestPsqldefReferencesToTableThatNoSchemaHas(t *testing.T) {
 	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, schema, config))
 }
 
+func TestPsqldefHashAfterPeekedParentheses(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TABLE items (a integer, comment integer);\nCREATE VIEW notes AS SELECT (comment) AS c, (a # 3) AS d FROM items;\n")
+	schema := `CREATE TABLE items (
+  a integer,
+  comment integer,
+  CONSTRAINT items_key UNIQUE (a) WITH (fillfactor = 70) # one per a :)
+);
+CREATE VIEW notes AS SELECT (comment) AS c, (a # 3) AS d FROM items;
+`
+	expected := wrapWithTransaction(`ALTER TABLE "public"."items" ADD CONSTRAINT "items_key" UNIQUE ("a") WITH (fillfactor = 70);` + "\n")
+	assert.Equal(t, expected, assertApplyOutputWithConfig(t, schema, database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}))
+}
+
 func TestPsqldefViewOfOverlappingRanges(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, "CREATE TABLE items (r int4range, s int4range, f integer);\nCREATE VIEW crossings AS SELECT f, r && s AS x FROM items;\n")
