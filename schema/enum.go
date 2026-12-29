@@ -115,7 +115,6 @@ type enumRecreation struct {
 	databaseName     QualifiedName   // the name of the type before this run
 	oldName          QualifiedName   // the name of the old type while the new one takes its place
 	columns          map[*Table][]*Column
-	removed          []string // the values that the new type does not have
 	reordered        bool     // whether values that stay change their order
 	leaving          []string // the columns of the type that this run drops or gives another type
 	dependents       []enumDependent
@@ -194,6 +193,9 @@ func (r *enumRecreation) prepare(values []string) string {
 		if dependent.name.IsEmpty() {
 			return "A constraint or an index without a name in " + dependent.table.name.RawString() + " depends on the type."
 		}
+		if r.losesName(dependent) {
+			return "The schema file does not state the name of " + dependent.name.Name + " in " + dependent.table.name.RawString() + "."
+		}
 		if difference := r.undeclaredIndexDifference(dependent); difference != "" {
 			return "The index " + dependent.name.Name + " has the " + difference + ", which the schema file does not state."
 		}
@@ -202,7 +204,6 @@ func (r *enumRecreation) prepare(values []string) string {
 		return slices.DeleteFunc(slices.Clone(all), func(value string) bool { return !slices.Contains(other, value) })
 	}
 	desiredValues := enumLabels(r.desired.enumValues)
-	r.removed = slices.DeleteFunc(slices.Clone(values), func(value string) bool { return slices.Contains(desiredValues, value) })
 	r.reordered = !slices.Equal(stay(values, desiredValues), stay(desiredValues, values))
 	for _, table := range r.currentTables {
 		if desired := r.findDesiredTable(table.name); desired != nil {
@@ -217,7 +218,8 @@ func (r *enumRecreation) prepare(values []string) string {
 		return ""
 	}
 
-	recreation := database.PostgresTypeRecreation{Type: r.databaseName, RemovedValues: r.removed, Reordered: r.reordered}
+	recreation := database.PostgresTypeRecreation{Type: r.databaseName, Reordered: r.reordered}
+	recreation.RemovedValues = slices.DeleteFunc(slices.Clone(values), func(value string) bool { return slices.Contains(desiredValues, value) })
 	for _, table := range r.currentTables {
 		for _, column := range r.columns[table] {
 			recreation.Columns = append(recreation.Columns, database.PostgresTablePart{Table: table.name, Name: column.name.Name})
@@ -242,6 +244,35 @@ func (r *enumRecreation) prepare(values []string) string {
 	r.access = access
 	r.chooseOldName()
 	return obstacle
+}
+
+// losesName reports whether a constraint or an index has another name than PostgreSQL gives to one
+// that the schema file does not name
+func (r *enumRecreation) losesName(dependent enumDependent) bool {
+	desiredTable := r.findDesiredTable(dependent.table.name)
+	if dependent.kind == enumDependentDefault || desiredTable == nil {
+		return false
+	}
+	var names []Ident
+	suffixes := []string{"_check"}
+	if dependent.kind == enumDependentIndex {
+		suffixes = []string{"_idx", "_key", "_excl"}
+		names = util.TransformSlice(desiredTable.indexes, func(index Index) Ident { return index.name })
+	} else {
+		names = util.TransformSlice(desiredTable.checks, func(check CheckDefinition) Ident { return check.constraintName })
+		for _, column := range desiredTable.columns {
+			if column.check != nil {
+				names = append(names, column.check.constraintName)
+			}
+		}
+	}
+	if !slices.ContainsFunc(names, Ident.IsEmpty) || slices.ContainsFunc(names, func(name Ident) bool { return r.identsEqual(name, dependent.name) }) {
+		return false
+	}
+	const minLen = 28 // PostgreSQL shortens the name of the table to it at most
+	prefix := clipIdentifier(dependent.table.name.Name.Name, minLen)
+	name := strings.TrimRight(dependent.name.Name, "0123456789")
+	return !strings.HasPrefix(name, prefix) || !slices.ContainsFunc(suffixes, func(suffix string) bool { return strings.HasSuffix(name, suffix) })
 }
 
 // undeclaredIndexDifference returns what an index would lose, as the diff ignores it, or ""
@@ -301,46 +332,27 @@ func (r *enumRecreation) desiredObstacle(table *Table) string {
 		})
 	}
 	unwritable := func(expr parser.Expr) bool { return concerns(expr) && !r.writable(table, expr) }
-	usesRemoved := func(expr parser.Expr) bool { return r.usesRemovedValue(table, expr) }
-	const removed = " compares with a removed value in the schema file."
 	const lost = " depends on the type with an expression that sqldef may not be able to create again unchanged."
 
 	for _, column := range getSortedColumns(table.columns) {
 		if column.check != nil && unwritable(column.check.definition) {
 			return "A CHECK constraint of " + table.name.RawString() + lost
 		}
-		if column.check != nil && usesRemoved(column.check.definition) {
-			return "A CHECK constraint of " + table.name.RawString() + removed
-		}
 		if column.defaultDef == nil {
 			continue
 		}
 		if hasType(column) {
-			switch value := plainDefault(column).expression.(type) {
-			case *parser.SQLVal:
-				// The value may be in an array
-				for _, value := range append(strings.FieldsFunc(value.Val, func(c rune) bool { return strings.ContainsRune(`{},"`, c) }), value.Val) {
-					if slices.Contains(r.removed, value) {
-						return "A default of " + table.name.RawString() + " has the removed value " + value + "."
-					}
-				}
-				continue
-			case *parser.NullVal:
+			switch plainDefault(column).expression.(type) {
+			case *parser.SQLVal, *parser.NullVal:
 				continue
 			}
 		}
 		if hasType(column) && !r.writable(table, column.defaultDef.expression) || unwritable(column.defaultDef.expression) {
 			return "A default of " + table.name.RawString() + lost
 		}
-		if usesRemoved(column.defaultDef.expression) {
-			return "A default of " + table.name.RawString() + removed
-		}
 	}
 	if slices.ContainsFunc(table.checks, func(check CheckDefinition) bool { return unwritable(check.definition) }) {
 		return "A CHECK constraint of " + table.name.RawString() + lost
-	}
-	if slices.ContainsFunc(table.checks, func(check CheckDefinition) bool { return usesRemoved(check.definition) }) {
-		return "A CHECK constraint of " + table.name.RawString() + removed
 	}
 	for _, index := range table.indexes {
 		exprs := append(indexExpressions(index), index.where)
@@ -351,15 +363,19 @@ func (r *enumRecreation) desiredObstacle(table *Table) string {
 		if slices.ContainsFunc(exprs, func(expr parser.Expr) bool { return !r.writable(table, expr) }) {
 			return "The index " + index.name.Name + lost
 		}
-		if slices.ContainsFunc(exprs, usesRemoved) {
-			return "The index " + index.name.Name + removed
-		}
-		// The others are not created concurrently, but an index of another table may end the transaction
-		if index.unique && (r.config.CreateIndexConcurrently || index.concurrently) {
-			return "Nothing would enforce the unique index " + index.name.Name + " while it is created again concurrently."
+		// It is not created concurrently itself, but an index of another table may end the transaction
+		if index.unique && r.createsConcurrently() {
+			return "Nothing would enforce the unique index " + index.name.Name + " while another one is created concurrently."
 		}
 	}
 	return ""
+}
+
+func (r *enumRecreation) createsConcurrently() bool {
+	concurrently := func(index Index) bool { return index.concurrently }
+	return r.config.CreateIndexConcurrently ||
+		slices.ContainsFunc(r.desiredTables, func(table *Table) bool { return slices.ContainsFunc(table.indexes, concurrently) }) ||
+		slices.ContainsFunc(r.desiredViews, func(view *View) bool { return slices.ContainsFunc(view.indexes, concurrently) })
 }
 
 // writable reports whether an expression of a table is one that DDL is known to state unchanged.
@@ -375,15 +391,23 @@ func (r *enumRecreation) writable(table *Table, expr parser.Expr) bool {
 	case *parser.ParenExpr:
 		return all(expr.Expr)
 	case *parser.NotExpr:
+		switch expr.Expr.(type) {
+		case *parser.AndExpr, *parser.OrExpr:
+			return false // without the parentheses, which pgquery does not keep
+		}
 		return all(expr.Expr)
 	case *parser.AndExpr:
+		if slices.ContainsFunc([]parser.Expr{expr.Left, expr.Right}, func(operand parser.Expr) bool { _, isOr := operand.(*parser.OrExpr); return isOr }) {
+			return false
+		}
 		return all(expr.Left, expr.Right)
 	case *parser.OrExpr:
 		return all(expr.Left, expr.Right)
 	case *parser.IsExpr:
-		return all(expr.Expr)
+		return !isBoolOperation(expr.Expr) && all(expr.Expr)
 	case *parser.ColName:
 		return r.findColumnByName(table.columns, expr.Name) != nil &&
+			!parser.IsPostgresValueKeyword(expr.Name.Name) &&
 			!(r.legacyIgnoreQuotes && parser.PostgresTypeNameNeedsQuotes(expr.Name.Name))
 	case *parser.CastExpr:
 		if expr.Type.Dropped != nil {
@@ -400,7 +424,7 @@ func (r *enumRecreation) writable(table *Table, expr parser.Expr) bool {
 	case *parser.SQLVal:
 		return expr.DroppedCast == nil
 	case *parser.ComparisonExpr:
-		if expr.All || expr.Any || expr.Escape != nil {
+		if expr.All || expr.Any || expr.Escape != nil || isBoolOperation(expr.Left) || isBoolOperation(expr.Right) {
 			return false
 		}
 		switch expr.Operator {
@@ -422,26 +446,14 @@ func (r *enumRecreation) writable(table *Table, expr parser.Expr) bool {
 	return false
 }
 
-// usesRemovedValue reports whether a desired expression has a literal that is no value of the new type
-func (r *enumRecreation) usesRemovedValue(table *Table, expr parser.Expr) bool {
-	isRemoved := func(expr parser.Expr) bool {
-		literal, ok := unwrapParenExpr(expr).(*parser.SQLVal)
-		return ok && literal.Type == parser.StrVal && slices.Contains(r.removed, literal.Val) &&
-			(literal.DroppedCast == nil || r.castsToDesired(literal.DroppedCast))
+// isBoolOperation reports whether an operand of a comparison or of IS needs parentheses, which
+// pgquery does not keep
+func isBoolOperation(expr parser.Expr) bool {
+	switch expr.(type) {
+	case *parser.AndExpr, *parser.OrExpr, *parser.NotExpr, *parser.ComparisonExpr, *parser.IsExpr:
+		return true
 	}
-	return anyNode(expr, func(node any) bool {
-		switch node := node.(type) {
-		case *parser.CastExpr:
-			return r.castsToDesired(node.Type) && isRemoved(node.Expr)
-		case *parser.ComparisonExpr:
-			operands := []parser.Expr{node.Left, node.Right}
-			if tuple, ok := node.Right.(parser.ValTuple); ok {
-				operands = append([]parser.Expr{node.Left}, tuple...)
-			}
-			return slices.ContainsFunc(operands, func(operand parser.Expr) bool { return r.isOfType(table, operand) }) && slices.ContainsFunc(operands, isRemoved)
-		}
-		return false
-	})
+	return false
 }
 
 // isOfType reports whether an operand of a desired expression has the type

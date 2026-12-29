@@ -1792,37 +1792,6 @@ SwapEnumValueNames:
     CREATE TYPE mood AS ENUM ('b' /* @renamed from=a */, 'a' /* @renamed from=b */);
   error: "the values of enum type public.mood cannot swap their names by @renamed: 'b'"
 
-RemoveEnumValueUsedByDesiredCheck:
-  legacy_ignore_quotes: false
-  current: |
-    CREATE TYPE mood AS ENUM ('sad', 'ok');
-    CREATE TABLE people (mood mood, CONSTRAINT mood_check CHECK (mood <> 'sad'));
-  desired: |
-    CREATE TYPE mood AS ENUM ('ok');
-    CREATE TABLE people (mood mood, CONSTRAINT mood_check CHECK (mood <> 'sad'));
-  up: |
-    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
-    -- Skipped: CREATE TYPE public.mood AS ENUM ('ok');
-    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
-    -- Skipped: DROP TYPE public.mood_sqldef_old;
-  down: ""
-
-RemoveEnumValueUsedByDesiredDefault:
-  legacy_ignore_quotes: false
-  current: |
-    CREATE TYPE mood AS ENUM ('sad', 'ok');
-    CREATE TABLE people (mood mood DEFAULT 'sad');
-  desired: |
-    CREATE TYPE mood AS ENUM ('ok');
-    CREATE TABLE people (mood mood DEFAULT 'sad');
-  up: |
-    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
-    -- Skipped: CREATE TYPE public.mood AS ENUM ('ok');
-    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood DROP DEFAULT;
-    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
-    -- Skipped: DROP TYPE public.mood_sqldef_old;
-  down: ""
-
 RemoveEnumValueWithUndeclaredAccessMethod:
   legacy_ignore_quotes: false
   current: |
@@ -1883,3 +1852,72 @@ RemoveEnumValueUsedByIndexDeclaredConcurrently:
     ANALYZE "public"."people";
   down: |
     ALTER TYPE "public"."mood" ADD VALUE 'sad' BEFORE 'ok';
+
+RemoveEnumValueWithColumnNamedLikeValueKeyword:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE people (mood mood, "user" text, CONSTRAINT mood_check CHECK (mood = 'ok' OR "user" = 'a'));
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE people (mood mood, "user" text, CONSTRAINT mood_check CHECK (mood = 'ok' OR "user" = 'a'));
+  up: |
+    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    -- Skipped: CREATE TYPE public.mood AS ENUM ('ok');
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    -- Skipped: DROP TYPE public.mood_sqldef_old;
+  down: ""
+
+RemoveEnumValueWithUnstatedNameOfCheck:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE people (mood mood, CONSTRAINT old_mood_check CHECK (mood = 'ok'));
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE people (mood mood CHECK (mood = 'ok'));
+  up: |
+    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    -- Skipped: CREATE TYPE public.mood AS ENUM ('ok');
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    -- Skipped: DROP TYPE public.mood_sqldef_old;
+  down: ""
+
+RemoveEnumValueWithUnstatedNameOfIndex:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE people (id bigint, mood mood);
+    CREATE INDEX q ON people (id) WHERE mood = 'ok';
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE people (id bigint, mood mood);
+    CREATE INDEX ON people (id) WHERE mood = 'ok';
+  up: |
+    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    -- Skipped: CREATE TYPE public.mood AS ENUM ('ok');
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    -- Skipped: DROP TYPE public.mood_sqldef_old;
+  down: ""
+
+RemoveEnumValueUsedByUniqueIndexWithOtherConcurrentIndex:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE q (id bigint);
+    CREATE TABLE people (id bigint, mood mood);
+    CREATE UNIQUE INDEX people_ok ON people (id) WHERE mood = 'ok';
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok');
+    CREATE TABLE q (id bigint);
+    CREATE INDEX CONCURRENTLY q_id ON q (id);
+    CREATE TABLE people (id bigint, mood mood);
+    CREATE UNIQUE INDEX people_ok ON people (id) WHERE mood = 'ok';
+  up: |
+    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    -- Skipped: CREATE TYPE public.mood AS ENUM ('ok');
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    -- Skipped: DROP TYPE public.mood_sqldef_old;
+    CREATE INDEX CONCURRENTLY q_id ON public.q (id);
+  down: |
+    DROP INDEX public.q_id;
