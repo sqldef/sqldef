@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -3217,6 +3218,7 @@ func TestMain(m *testing.M) {
 	tu.BuildForTest()
 	status := m.Run()
 
+	resetTestDatabase() // What depends on the roles goes with it
 	cleanupTestRoles()
 	_ = os.Remove("psqldef")
 	_ = os.Remove("schema.sql")
@@ -3319,6 +3321,19 @@ func createAllTestRoles() {
 	}
 }
 
+// viewTestRoles are created by the tests that restore the owners and the privileges of views
+var viewTestRoles = []string{
+	"test_defaults",
+	"test_view_default",
+	"test_view_deploy",
+	"test_View.deploy",
+	"test_view_kept",
+	"test_view_other",
+	"test_view_owner",
+	"test_view_reader",
+	"test_View_reader",
+}
+
 func cleanupTestRoles() {
 	db, err := connectDatabase(defaultDbConfig)
 	if err != nil {
@@ -3327,7 +3342,7 @@ func cleanupTestRoles() {
 	}
 	defer db.Close()
 
-	for _, role := range testRoles {
+	for _, role := range slices.Concat(testRoles, viewTestRoles) {
 		// Escape single quotes in role name for SQL string literal
 		escapedRole := strings.ReplaceAll(role, "'", "''")
 		// Quote identifier for REVOKE and DROP statements

@@ -406,6 +406,10 @@ func BuildForTest() {
 
 func Execute(command string, args ...string) (string, error) {
 	cmd := exec.Command(command, args...)
+	// go test sets GOCOVERDIR to a directory that it removes
+	if dir := os.Getenv("SQLDEF_COVERDIR"); dir != "" {
+		cmd.Env = append(os.Environ(), "GOCOVERDIR="+dir)
+	}
 	out, err := cmd.CombinedOutput()
 	return strings.ReplaceAll(string(out), "\r\n", "\n"), err
 }
