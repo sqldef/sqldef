@@ -734,6 +734,10 @@ type lateDependent struct {
 	index Ident
 }
 
+func (g *Generator) isLateDependentOf(late lateDependent, table QualifiedName, index Index) bool {
+	return !index.name.IsEmpty() && g.identsEqual(late.index, index.name) && g.qualifiedNamesEqual(late.table, table)
+}
+
 // takeLateDependents returns the statements of the late dependents that match, which are not returned again
 func (g *Generator) takeLateDependents(matches func(lateDependent) bool) []statement {
 	var statements []statement
@@ -1221,6 +1225,15 @@ func (g *Generator) forgetComments(objectType string, table QualifiedName, name 
 			return false
 		}
 		parts := normalizeCommentObject(&comment.comment, g.mode, g.defaultSchema)
+		if g.defaultSchema == "" {
+			// Without a database, a name has no schema unless it is written
+			switch {
+			case objectType == "OBJECT_COLUMN" && len(parts) == 2, objectType == "OBJECT_INDEX" && len(parts) == 1:
+				parts = slices.Insert(slices.Clone(parts), 0, Ident{})
+			case len(parts) == 2 && objectType != "OBJECT_INDEX":
+				parts = slices.Insert(slices.Clone(parts), 1, Ident{})
+			}
+		}
 		switch objectType {
 		case "OBJECT_COLUMN":
 			return g.qualifiedNamesEqual(QualifiedName{Schema: parts[0], Name: parts[1]}, table) && g.identsEqual(parts[2], name)

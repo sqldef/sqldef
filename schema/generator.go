@@ -360,6 +360,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	createSchemaDDLs := []statement{}
 	interDDLs := []statement{}
 	indexDDLs := []statement{}
+	settledIndexDDLs := []statement{}      // Indexes to give settings that the schema does not have
 	indexCommentDDLs := []statement{}      // Comments on indexes must come after CREATE INDEX
 	constraintCommentDDLs := []statement{} // Nor may comments on constraints come before any constraint
 	foreignKeyDDLs := []statement{}
@@ -468,21 +469,21 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
-			indexDDLs = append(indexDDLs, idxDDLs...)
-			// Right after it, as another index that is created CONCURRENTLY may fail
-			indexDDLs = append(indexDDLs, g.takeLateDependents(func(late lateDependent) bool {
-				return g.identsEqual(late.index, desired.index.name) && g.qualifiedNamesEqual(late.table, desired.tableName)
-			})...)
+			if settings := g.takeLateDependents(func(late lateDependent) bool { return g.isLateDependentOf(late, desired.tableName, desired.index) }); len(settings) > 0 {
+				settledIndexDDLs = append(append(settledIndexDDLs, idxDDLs...), settings...)
+			} else {
+				indexDDLs = append(indexDDLs, idxDDLs...)
+			}
 		case *AddIndex:
 			idxDDLs, err := g.generateDDLsForCreateIndex(desired.tableName, desired.index, desired)
 			if err != nil {
 				return nil, err
 			}
-			indexDDLs = append(indexDDLs, idxDDLs...)
-			// Right after it, as another index that is created CONCURRENTLY may fail
-			indexDDLs = append(indexDDLs, g.takeLateDependents(func(late lateDependent) bool {
-				return g.identsEqual(late.index, desired.index.name) && g.qualifiedNamesEqual(late.table, desired.tableName)
-			})...)
+			if settings := g.takeLateDependents(func(late lateDependent) bool { return g.isLateDependentOf(late, desired.tableName, desired.index) }); len(settings) > 0 {
+				settledIndexDDLs = append(append(settledIndexDDLs, idxDDLs...), settings...)
+			} else {
+				indexDDLs = append(indexDDLs, idxDDLs...)
+			}
 		case *AddPrimaryKey:
 			// aggregateDDLsToSchema has already folded this into the desired table, and the
 			// primary key of a table is diffed there.
@@ -653,6 +654,8 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	// After viewDDLs: a recreated view is owned by the connecting role until this runs.
 	ddls = append(ddls, ownerDDLs...)
 	ddls = append(ddls, sequenceOwnerDDLs...)
+	// In the transaction that dropped the indexes, as their settings are lost if a later one fails
+	ddls = append(ddls, settledIndexDDLs...)
 	ddls = append(ddls, indexDDLs...)
 	ddls = append(ddls, indexCommentDDLs...) // Index comments must come after CREATE INDEX
 	ddls = append(ddls, foreignKeyDDLs...)
@@ -2161,18 +2164,21 @@ func (d dialect) formatExprs(exprs parser.Exprs) string {
 // This manages `g.currentTables` unlike `generateDDLsForCreateTable`...
 func (g *Generator) generateDDLsForCreateIndex(tableName QualifiedName, desiredIndex Index, input DDL) ([]statement, error) {
 	var indexDDL statement
+	hasSettings := slices.ContainsFunc(g.releasedLateDependents, func(late lateDependent) bool { return g.isLateDependentOf(late, tableName, desiredIndex) })
+	concurrently := g.config.CreateIndexConcurrently && !hasSettings
 	switch input := input.(type) {
 	case *CreateIndex:
 		// For CREATE INDEX, handle statement regeneration based on mode
 		if g.mode == GeneratorModePostgres && !g.legacyIgnoreQuotes {
 			// Quote-aware mode: always regenerate to ensure proper schema qualification and quoting
-			if g.config.CreateIndexConcurrently {
-				desiredIndex.concurrently = true
-			}
+			desiredIndex.concurrently = concurrently || desiredIndex.concurrently && !hasSettings
 			indexDDL = createIndexStatement{d: g.dialect, table: tableName, index: desiredIndex}
 		} else {
 			createIndex := input.statement
-			if g.mode == GeneratorModePostgres && g.config.CreateIndexConcurrently && !desiredIndex.concurrently {
+			if hasSettings && desiredIndex.concurrently {
+				createIndex = removeConcurrentlyFromCreateIndex(createIndex)
+				desiredIndex.concurrently = false
+			} else if g.mode == GeneratorModePostgres && concurrently && !desiredIndex.concurrently {
 				// Legacy mode with CONCURRENTLY config: insert CONCURRENTLY into original statement
 				// This preserves the original formatting while adding the keyword
 				createIndex = insertConcurrentlyIntoCreateIndex(createIndex)
@@ -4481,6 +4487,13 @@ func (d dialect) generateCreateIndexStatement(table QualifiedName, index Index) 
 	return ddl
 }
 
+// removeConcurrentlyFromCreateIndex removes the keyword from a statement that has it, before any name
+func removeConcurrentlyFromCreateIndex(statement string) string {
+	const keyword = "CONCURRENTLY"
+	pos := strings.Index(strings.ToUpper(statement), keyword)
+	return statement[:pos] + strings.TrimLeft(statement[pos+len(keyword):], " ")
+}
+
 // insertConcurrentlyIntoCreateIndex inserts the CONCURRENTLY keyword into a CREATE INDEX statement.
 // It handles both "CREATE INDEX" and "CREATE UNIQUE INDEX" statements.
 func insertConcurrentlyIntoCreateIndex(statement string) string {
@@ -6199,7 +6212,7 @@ func (g *Generator) isPartitionTrigger(trigger *Trigger) bool {
 		return false
 	}
 	return slices.ContainsFunc(g.desiredTriggers, func(other *Trigger) bool {
-		return g.identsEqual(other.name.Name, trigger.name.Name) && g.qualifiedNamesEqual(other.tableName, parent)
+		return g.identsEqual(other.name.Name, trigger.name.Name) && g.qualifiedNamesEqual(other.tableName, parent) && hasCopies(other)
 	}) || g.isPartitionTrigger(&Trigger{name: trigger.name, tableName: parent})
 }
 
@@ -6341,7 +6354,16 @@ func (g *Generator) isTriggerCopy(trigger *Trigger) bool {
 		return true
 	}
 	partition := g.findPartitionOfByName(g.currentPartitionOfs, trigger.tableName)
-	return partition != nil && g.findTrigger(g.currentTriggers, &Trigger{name: trigger.name, tableName: partition.parentTable}) != nil
+	if partition == nil {
+		return false
+	}
+	source := g.findTrigger(g.currentTriggers, &Trigger{name: trigger.name, tableName: partition.parentTable})
+	return source != nil && hasCopies(source)
+}
+
+// hasCopies reports whether PostgreSQL gives the partitions a trigger of their table too
+func hasCopies(trigger *Trigger) bool {
+	return normalizeTriggerForEach(trigger.forEach) == "ROW"
 }
 
 // sameTable reports whether two names are those of one table, which this run may rename

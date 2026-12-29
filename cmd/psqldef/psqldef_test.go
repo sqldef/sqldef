@@ -3895,6 +3895,39 @@ func TestPsqldefReferencesToTableThatNoSchemaHas(t *testing.T) {
 	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, schema, config))
 }
 
+func TestPsqldefStatementTriggersOfPartitions(t *testing.T) {
+	resetTestDatabase()
+	schema := `CREATE TABLE items (id integer) PARTITION BY RANGE (id);
+CREATE TABLE items_1 PARTITION OF items FOR VALUES FROM (0) TO (10);
+CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+`
+	mustPgExec(testDatabaseName, schema)
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	triggers := `CREATE TRIGGER touched AFTER INSERT ON items FOR EACH STATEMENT EXECUTE FUNCTION touch();
+CREATE TRIGGER touched AFTER %s ON items_1 FOR EACH STATEMENT EXECUTE FUNCTION touch();
+`
+	for _, event := range []string{"INSERT", "UPDATE"} {
+		assert.Contains(t, assertApplyOutputWithConfig(t, schema+fmt.Sprintf(triggers, event), config), "after "+strings.ToLower(event)+` ON "public"."items_1"`)
+		assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, schema+fmt.Sprintf(triggers, event), config))
+	}
+	assert.Equal(t, 2, strings.Count(assertApplyOutputWithConfig(t, schema, config), "DROP TRIGGER"))
+}
+
+func TestPsqldefRecreateGeneratedColumnOffline(t *testing.T) {
+	schema := `CREATE TABLE items (a integer, g %s GENERATED ALWAYS AS (a) STORED, CONSTRAINT items_key UNIQUE (g));
+CREATE INDEX items_g ON items (g);
+COMMENT ON COLUMN items.g IS 'column';
+COMMENT ON INDEX items_g IS 'index';
+COMMENT ON CONSTRAINT items_key ON items IS 'constraint';
+`
+	tu.WriteFile("current.sql", fmt.Sprintf(schema, "integer"))
+	tu.WriteFile("schema.sql", fmt.Sprintf(schema, "bigint"))
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs("current.sql", "--enable-drop", "--file", "schema.sql")...)
+	for _, comment := range []string{"'column'", "'index'", "'constraint'"} {
+		assert.Contains(t, output, comment)
+	}
+}
+
 func TestPsqldefHashAfterPeekedParentheses(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, "CREATE TABLE items (a integer, comment integer);\nCREATE VIEW notes AS SELECT (comment) AS c, (a # 3) AS d FROM items;\n")
@@ -3957,7 +3990,7 @@ CREATE TRIGGER touched AFTER INSERT ON items FOR EACH ROW WHEN (NEW.g > 0) EXECU
 		return
 	}
 	last := 0
-	for _, statement := range []string{`CREATE TRIGGER "touched"`, "DISABLE TRIGGER touched", "CREATE INDEX CONCURRENTLY first_index", "ALTER INDEX public.first_index SET", "CREATE INDEX CONCURRENTLY second_index"} {
+	for _, statement := range []string{`CREATE TRIGGER "touched"`, "DISABLE TRIGGER touched", "CREATE INDEX first_index", "ALTER INDEX public.first_index SET", "COMMIT", "CREATE INDEX CONCURRENTLY second_index"} {
 		at := strings.Index(output, statement)
 		assert.Greater(t, at, last, statement+"\n"+output)
 		last = at
