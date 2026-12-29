@@ -4644,6 +4644,12 @@ func (d dialect) generateForeignKeyDefinition(foreignKey ForeignKey) string {
 }
 
 func (d dialect) generateExclusionDefinition(exclusion Exclusion) string {
+	if definition := exclusion.restored.definition; definition != "" {
+		if exclusion.constraintName.IsEmpty() {
+			return definition
+		}
+		return "CONSTRAINT " + d.escapeSQLIdent(exclusion.constraintName) + " " + definition
+	}
 	var ex []string
 	for _, exclusionPair := range exclusion.exclusions {
 		ex = append(ex, fmt.Sprintf("%s WITH %s", d.formatPostgresExpr(exclusionPair.expression), exclusionPair.operator))
@@ -5803,7 +5809,7 @@ func (g *Generator) postgresCheckNeedsAdd(plan *postgresCheckMatchPlan, desiredI
 func (g *Generator) postgresColumnCheckCanBeAddedInline(plan *postgresCheckMatchPlan, currentTable, desiredTable *Table, columnName Ident) bool {
 	for desiredIndex, desired := range plan.desired {
 		if desired.location.isColumn && g.identsEqual(desired.location.columnName, columnName) {
-			return plan.desiredToCurrent[desiredIndex] < 0 && desired.check.constraintName.IsEmpty() &&
+			return plan.desiredToCurrent[desiredIndex] < 0 && desired.check.constraintName.IsEmpty() && desired.check.restored.definition == "" &&
 				!g.readsOtherAddedGeneratedColumn(desired.check.definition, currentTable, desiredTable, columnName)
 		}
 	}
@@ -5811,7 +5817,7 @@ func (g *Generator) postgresColumnCheckCanBeAddedInline(plan *postgresCheckMatch
 }
 
 func (g *Generator) generatePostgresCheckAddDDL(table *Table, check *CheckDefinition) statement {
-	return g.alterTable(table.name, addCheckAction{name: check.constraintName, expr: check.definition, noInherit: check.noInherit})
+	return g.alterTable(table.name, addCheckAction{name: check.constraintName, expr: check.definition, noInherit: check.noInherit, restored: check.restored})
 }
 
 func (g *Generator) generatePostgresCheckDropDDL(table *Table, check *CheckDefinition) (statement, error) {

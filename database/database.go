@@ -172,6 +172,7 @@ type PostgresColumnDependent struct {
 	Late      bool     // The statement needs what is created after the columns
 
 	// The object that the statement changes, if psqldef creates it: a trigger, a policy, a view, an index,
+	// "constraint" for a CHECK or an exclusion, with its definition as the statement,
 	// "view column" for one of a view, with the name of the column,
 	// or "index setting" for one that only suits the same index. The statement has PostgresObjectNamePlaceholder for its name, which the schema may have in another case.
 	ObjectType  string

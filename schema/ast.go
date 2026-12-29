@@ -411,6 +411,7 @@ type Exclusion struct {
 	where          parser.Expr
 	exclusions     []ExclusionPair
 	options        ConstraintOptions
+	restored       restoredConstraint
 }
 
 type ExclusionPair struct {
@@ -586,6 +587,14 @@ type CheckDefinition struct {
 	constraintName    Ident
 	notForReplication bool
 	noInherit         bool
+	restored          restoredConstraint
+}
+
+// restoredConstraint is a PostgreSQL constraint that goes with a column to create again and that the
+// schema has as it is. It comes back as the database has it, since formatting it may change it.
+type restoredConstraint struct {
+	name       string
+	definition string
 }
 
 // EnumValue represents a single enum value with optional rename information

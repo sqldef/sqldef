@@ -486,6 +486,41 @@ func isIndexOnOnly(statement string) bool {
 	}
 }
 
+// readsAddedEnumValue returns the constant of a generation expression that the schema adds to an enum
+func (g *Generator) readsAddedEnumValue(column *Column, desiredDDLs []DDL) string {
+	if column.generated == nil {
+		return ""
+	}
+	added := map[string]bool{}
+	for _, ddl := range desiredDDLs {
+		if desired, ok := ddl.(*Type); ok {
+			if current := g.findType(g.currentTypes, desired); current != nil {
+				for _, value := range desired.enumValues {
+					if value.renamedFrom.IsEmpty() && !containsEnumValue(current.enumValues, value.value) {
+						added[value.value] = true
+					}
+				}
+			}
+		}
+	}
+	read := ""
+	var visit func(v reflect.Value)
+	visit = func(v reflect.Value) {
+		v = unwrapInterface(v)
+		if !v.IsValid() || v.Kind() == reflect.Pointer && v.IsNil() {
+			return
+		}
+		if val, ok := v.Interface().(*parser.SQLVal); ok && added[string(val.Val)] {
+			read = string(val.Val)
+		}
+		visitChildren(v, visit)
+	}
+	if len(added) > 0 {
+		visit(reflect.ValueOf(column.generated.exprAST))
+	}
+	return read
+}
+
 func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table, desiredDDLs []DDL, createsIndexOnOnly bool) ([]statement, error) {
 	type release struct {
 		change generatedColumnChange
@@ -531,7 +566,9 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table, desiredDD
 					hasOtherReaders := limits.OtherReaders || slices.ContainsFunc(limits.Readers, isUnmanaged)
 					writesValues := change != generatedColumnDropExpression && desiredColumn.generated != nil && desiredColumn.generated.generatedType == GeneratedTypeStored
 					reason := ""
-					if limits.InRowType && writesValues {
+					if value := g.readsAddedEnumValue(desiredColumn, desiredDDLs); value != "" && !(currentColumn.generated != nil && g.haveSameGenerationExpression(current, desired, currentColumn, desiredColumn)) {
+						reason = "PostgreSQL can't use the value '" + value + "' in the transaction that adds it to an enum. Run psqldef again to change the column"
+					} else if limits.InRowType && writesValues {
 						reason = "a table has a column of the row type of its table"
 					} else if limits.PartitionExpressions && desiredColumn.generated != nil {
 						reason = "a partition has an expression of its own for it"
@@ -721,6 +758,17 @@ func (g *Generator) releaseUnreadDependents(currentTable, desiredTable *Table, c
 			// PostgreSQL drops it with the other column
 			continue
 		}
+		if dependent.ObjectType == "constraint" {
+			// Its definition may cast constants to a type that the column had, which another run would undo
+			isString := func(column *Column) bool {
+				return !column.array && isUnsizedStringCastType(&parser.ConvertType{Type: column.typeName})
+			}
+			keepsCasts := g.haveSameColumnType(current, desired) || !current.array && !desired.array && (isWiderInteger(desired.typeName, current.typeName) || isWiderInteger(current.typeName, desired.typeName)) || isString(current) && isString(desired)
+			if (keepsCasts || !strings.Contains(dependent.Statement, "::")) && !renamed && !slices.ContainsFunc(dependent.Columns, func(name string) bool { return renamedColumns[name] }) {
+				g.restoreConstraint(currentTable, desiredTable, restoredConstraint{name: dependent.ObjectName, definition: dependent.Statement})
+			}
+			continue
+		}
 		name, isCreated := g.createdDependent(currentTable, dependent)
 		if !isCreated {
 			continue
@@ -754,6 +802,27 @@ func (g *Generator) releaseUnreadDependents(currentTable, desiredTable *Table, c
 		g.releasedLateDependents = append(g.releasedLateDependents, late)
 	}
 	return nil
+}
+
+// restoreConstraint has the constraint of the schema that is the same as one of the database take its definition
+func (g *Generator) restoreConstraint(currentTable, desiredTable *Table, constraint restoredConstraint) {
+	plan := g.buildPostgresCheckMatchPlan(currentTable, desiredTable)
+	for i, current := range plan.current {
+		if current.check.constraintName.Name == constraint.name && !g.postgresCheckNeedsDrop(plan, i) {
+			plan.desired[plan.currentToDesired[i]].check.restored = constraint
+		}
+	}
+	for _, current := range currentTable.exclusions {
+		if current.constraintName.Name != constraint.name {
+			continue
+		}
+		for i, desired := range desiredTable.exclusions {
+			if (desired.constraintName.IsEmpty() || g.identsEqual(desired.constraintName, current.constraintName)) && desired.restored.definition == "" && g.areSameExclusions(current, desired) {
+				desiredTable.exclusions[i].restored = constraint
+				return
+			}
+		}
+	}
 }
 
 // lateDependent is a statement that brings back a setting of what is created after the columns
@@ -859,6 +928,10 @@ func (g *Generator) createdDependent(currentTable *Table, dependent database.Pos
 				if isObject(exclusion.constraintName) {
 					return createdName(exclusion.constraintName, true), true
 				}
+				if exclusion.restored.name == dependent.ObjectName && strings.Contains(dependent.Statement, " SET (") {
+					// Its definition has the storage parameters
+					return "", false
+				}
 			}
 		}
 		slog.Warn("An index is dropped with a column and has no name in the schema, which loses what this statement created", "statement", strings.Replace(dependent.Statement, database.PostgresObjectNamePlaceholder, dependent.ObjectName, 1))
@@ -928,14 +1001,25 @@ func (d dialect) formatGenerationExpression(expr parser.Expr) string {
 }
 
 // asWritten returns an expression with what formatting it would lose: the casts of string constants that
-// the parser sets aside, without which PostgreSQL may not find an operator, and SUBSTRING
+// the parser sets aside, without which PostgreSQL may not find an operator, SUBSTRING and CURRENT_DATE
 func asWritten(expr parser.Expr) parser.Expr {
 	if val, ok := expr.(*parser.SQLVal); ok && val.DroppedCast != nil {
 		return &parser.CastExpr{Expr: &parser.SQLVal{Type: val.Type, Val: val.Val}, Type: val.DroppedCast}
 	}
 	expr = mapChildExprs(expr, asWritten)
-	if substr, ok := expr.(*parser.SubstrExpr); ok && substr.IsSubstring {
-		return substringCall(substr)
+	switch expr := expr.(type) {
+	case *parser.SubstrExpr:
+		if expr.IsSubstring {
+			return substringCall(expr)
+		}
+	case *parser.FuncExpr:
+		if !expr.Name.Quoted && expr.Qualifier.IsEmpty() && len(expr.Exprs) == 0 {
+			switch strings.ToLower(expr.Name.Name) {
+			case "current_date", "current_time", "localtime", "localtimestamp":
+				// These take no argument list
+				return &parser.ColName{Name: expr.Name}
+			}
+		}
 	}
 	return expr
 }

@@ -3917,6 +3917,56 @@ CREATE MATERIALIZED VIEW stored_totals AS SELECT id, id::text AS name, total FRO
 	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "bigint"), config))
 }
 
+func TestPsqldefRecreateGeneratedColumnWithConstraintsAsTheyAre(t *testing.T) {
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	schema := `CREATE TABLE items (id integer, name text, day date, total %s GENERATED ALWAYS AS (id) STORED CHECK (total < 1000 AND total NOT BETWEEN 1 AND 5),
+  CONSTRAINT outside CHECK (id > 0 AND total NOT BETWEEN 1 AND 5 AND id < 100),
+  CONSTRAINT today CHECK (current_date > day AND total > 0),
+  CONSTRAINT escaped CHECK (total > 0 AND name = U&'\0041'),
+  EXCLUDE USING btree (total WITH =) WITH (fillfactor = 50) WHERE (id > 3));
+`
+	definitions := `SELECT string_agg(pg_get_constraintdef(oid), E'\n' ORDER BY conname) FROM pg_constraint WHERE conrelid = 'items'::regclass`
+	for _, parser := range []string{"generic", ""} {
+		t.Setenv("PSQLDEF_PARSER", parser)
+		for _, types := range [][2]string{{"integer", "bigint"}, {"numeric", "integer"}} {
+			resetTestDatabase()
+			schema := schema
+			if parser == "generic" {
+				schema = strings.Replace(schema, " WITH (fillfactor = 50)", "", 1)
+				schema = strings.Replace(schema, `name = U&'\0041'`, "name = 'A'", 1)
+			} else {
+				schema = strings.ReplaceAll(schema, "total NOT BETWEEN 1 AND 5", "(total < 1 OR total > 5)")
+			}
+			mustPgExec(testDatabaseName, fmt.Sprintf(schema, types[0]))
+			before, err := pgQuery(testDatabaseName, definitions)
+			if err != nil {
+				t.Fatal(err)
+			}
+			assert.Contains(t, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, types[1]), config), "DROP COLUMN")
+			after, err := pgQuery(testDatabaseName, definitions)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if types[0] == "integer" {
+				assert.Equal(t, before, after)
+			}
+			assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, types[1]), config))
+		}
+	}
+}
+
+func TestPsqldefChangeGenerationExpressionToAddedEnumValue(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TYPE mood AS ENUM ('a', 'b');\nCREATE TABLE items (m mood, g integer GENERATED ALWAYS AS (CASE m WHEN 'a' THEN 1 ELSE 2 END) STORED);\n")
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	schema := "CREATE TYPE mood AS ENUM ('a', 'b', 'c');\nCREATE TABLE items (m mood, g integer GENERATED ALWAYS AS (CASE m WHEN 'a' THEN 1 WHEN 'c' THEN 3 ELSE 2 END) STORED);\n"
+	output := assertApplyOutputWithConfig(t, schema, config)
+	assert.Contains(t, output, "ADD VALUE 'c'")
+	assert.NotContains(t, output, "items")
+	assert.Contains(t, assertApplyOutputWithConfig(t, schema, config), "WHEN 'c' THEN 3")
+	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, schema, config))
+}
+
 func TestPsqldefLeavesGeneratedColumnThatPolicyReadsInOtherCase(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, `CREATE TABLE items ("firstName" text, "fullName" text GENERATED ALWAYS AS (upper("firstName")) STORED);

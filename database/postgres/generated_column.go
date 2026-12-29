@@ -429,6 +429,14 @@ func (d *PostgresDatabase) columnDependents(table QualifiedName, column string) 
 			JOIN pg_statistic_ext s ON d.classid = 'pg_statistic_ext'::regclass AND s.oid = d.objid
 			JOIN pg_namespace n ON n.oid = s.stxnamespace
 		), statements (rank, classid, objid, statement, grantee, of_type, object_type, object_table, object_name) AS (
+			SELECT 0, 'pg_constraint'::regclass, con.oid, pg_get_constraintdef(con.oid), '', false, 'constraint', con.conrelid, con.conname::text
+			FROM pg_constraint con
+			WHERE con.contype IN ('c', 'x') AND (
+				con.oid IN (SELECT objid FROM dependents WHERE classid = 'pg_constraint'::regclass)
+				-- The predicate of an exclusion depends on the column through its index
+				OR con.oid IN (SELECT conoid FROM indexes)
+			)
+			UNION ALL
 			SELECT 1, 'pg_statistic_ext'::regclass, oid, pg_get_statisticsobjdef(oid), '', false, '', 0::oid, ''
 			FROM statistics
 			UNION ALL
@@ -555,7 +563,8 @@ func (d *PostgresDatabase) columnDependents(table QualifiedName, column string) 
 			JOIN pg_attribute a ON a.attrelid = d.refobjid AND a.attnum = d.refobjsubid
 			WHERE d.refclassid = 'pg_class'::regclass AND a.attnum > 0 AND (d.classid = s.classid AND d.objid = s.objid
 				-- The index of a constraint depends on the constraint alone
-				OR d.classid = 'pg_constraint'::regclass AND s.classid = 'pg_class'::regclass AND d.objid IN (SELECT conoid FROM indexes WHERE indexrelid = s.objid))
+				OR d.classid = 'pg_constraint'::regclass AND s.classid = 'pg_class'::regclass AND d.objid IN (SELECT conoid FROM indexes WHERE indexrelid = s.objid)
+				OR d.classid = 'pg_class'::regclass AND s.classid = 'pg_constraint'::regclass AND d.objid IN (SELECT indexrelid FROM indexes WHERE conoid = s.objid))
 			ORDER BY 1
 		)
 		FROM statements s

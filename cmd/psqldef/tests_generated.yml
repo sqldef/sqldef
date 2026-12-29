@@ -117,7 +117,7 @@ RecreateGeneratedColumnWithItsDependents:
     DROP VIEW public.item_totals;
     ALTER TABLE public.items DROP COLUMN total;
     ALTER TABLE public.items ADD COLUMN total bigint GENERATED ALWAYS AS (price * 3) STORED;
-    ALTER TABLE public.items ADD CONSTRAINT items_total_check CHECK (total >= price);
+    ALTER TABLE public.items ADD CONSTRAINT items_total_check CHECK ((total >= price));
     ALTER TABLE public.items ADD CONSTRAINT items_total_key UNIQUE (total);
     CREATE POLICY items_policy ON items FOR SELECT USING (total > 0);
     CREATE VIEW item_totals AS SELECT id, total FROM items;
@@ -133,7 +133,7 @@ RecreateGeneratedColumnWithItsDependents:
     DROP VIEW public.item_totals;
     ALTER TABLE public.items DROP COLUMN total;
     ALTER TABLE public.items ADD COLUMN total integer GENERATED ALWAYS AS (price * 2) STORED;
-    ALTER TABLE public.items ADD CONSTRAINT items_total_check CHECK (total >= price);
+    ALTER TABLE public.items ADD CONSTRAINT items_total_check CHECK ((total >= price));
     ALTER TABLE public.items ADD CONSTRAINT items_total_key UNIQUE (total);
     CREATE POLICY items_policy ON items FOR SELECT USING (total > 0);
     CREATE VIEW item_totals AS SELECT id, total FROM items;
@@ -793,11 +793,11 @@ RecreateGeneratedColumnReadByCheckOfQuotedColumnInLegacyMode:
   up: |
     ALTER TABLE "public"."Items" DROP COLUMN "Total";
     ALTER TABLE "public"."Items" ADD COLUMN "Total" bigint GENERATED ALWAYS AS ("Price" * 3) STORED;
-    ALTER TABLE "public"."Items" ADD CONSTRAINT "TotalCheck" CHECK ("Total" > 0);
+    ALTER TABLE "public"."Items" ADD CONSTRAINT "TotalCheck" CHECK (("Total" > 0));
   down: |
     ALTER TABLE "public"."Items" DROP COLUMN "Total";
     ALTER TABLE "public"."Items" ADD COLUMN "Total" integer GENERATED ALWAYS AS ("Price" * 2) STORED;
-    ALTER TABLE "public"."Items" ADD CONSTRAINT "TotalCheck" CHECK ("Total" > 0);
+    ALTER TABLE "public"."Items" ADD CONSTRAINT "TotalCheck" CHECK (("Total" > 0));
 
 GeneratedColumnsWithLiterals:
   legacy_ignore_quotes: false
@@ -1161,12 +1161,12 @@ RecreateGeneratedColumnReadByVariadicAndSubstringChecks:
   up: |
     ALTER TABLE public.items DROP COLUMN g;
     ALTER TABLE public.items ADD COLUMN g varchar(9) GENERATED ALWAYS AS (lower(a)) STORED;
-    ALTER TABLE public.items ADD CONSTRAINT two CHECK (substring(g, 'y.z') is null);
+    ALTER TABLE public.items ADD CONSTRAINT two CHECK (("substring"(g, 'y.z'::text) IS NULL));
   down: |
     ALTER TABLE public.items DROP COLUMN g;
     ALTER TABLE public.items ADD COLUMN g text GENERATED ALWAYS AS (lower(a)) STORED;
     ALTER TABLE public.items ADD CONSTRAINT one CHECK (num_nonnulls(VARIADIC ARRAY[g, b]) = 1);
-    ALTER TABLE public.items ADD CONSTRAINT two CHECK (substring(g, 'y.z') is null);
+    ALTER TABLE public.items ADD CONSTRAINT two CHECK (("substring"((g)::text, 'y.z'::text) IS NULL));
 
 RecreateGeneratedColumnOfForeignKeyWithMatchFull:
   legacy_ignore_quotes: false
@@ -1221,16 +1221,16 @@ RecreateGeneratedColumnReadByExclusionsAndCasts:
     ALTER TABLE public.items DROP CONSTRAINT items_where;
     ALTER TABLE public.items DROP COLUMN "B";
     ALTER TABLE public.items ADD COLUMN "B" bigint GENERATED ALWAYS AS (a * 2) STORED;
-    ALTER TABLE public.items ADD CONSTRAINT items_check CHECK ('2020-01-01'::date + a < d OR "B" > 0);
+    ALTER TABLE public.items ADD CONSTRAINT items_check CHECK (((('2020-01-01'::date + a) < d) OR ("B" > 0)));
     ALTER TABLE public.items ADD CONSTRAINT items_key EXCLUDE USING btree ("B" WITH =);
-    ALTER TABLE public.items ADD CONSTRAINT items_where EXCLUDE USING gist (r WITH &&) WHERE ("B" > 0);
+    ALTER TABLE public.items ADD CONSTRAINT items_where EXCLUDE USING gist (r WITH &&) WHERE (("B" > 0));
   down: |
     ALTER TABLE public.items DROP CONSTRAINT items_where;
     ALTER TABLE public.items DROP COLUMN "B";
     ALTER TABLE public.items ADD COLUMN "B" integer GENERATED ALWAYS AS (a * 2) STORED;
-    ALTER TABLE public.items ADD CONSTRAINT items_check CHECK ('2020-01-01'::date + a < d OR "B" > 0);
+    ALTER TABLE public.items ADD CONSTRAINT items_check CHECK (((('2020-01-01'::date + a) < d) OR ("B" > 0)));
     ALTER TABLE public.items ADD CONSTRAINT items_key EXCLUDE USING btree ("B" WITH =);
-    ALTER TABLE public.items ADD CONSTRAINT items_where EXCLUDE USING gist (r WITH &&) WHERE ("B" > 0);
+    ALTER TABLE public.items ADD CONSTRAINT items_where EXCLUDE USING gist (r WITH &&) WHERE (("B" > 0));
 
 RenameTableReferencedWithoutColumns:
   legacy_ignore_quotes: false

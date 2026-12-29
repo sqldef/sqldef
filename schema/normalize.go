@@ -338,7 +338,13 @@ func normalizeCheckExpr(expr parser.Expr, mode GeneratorMode) parser.Expr {
 // comparison canonicalizes both sides anyway, so reordering here would only rewrite the
 // author's schema, discarding an order that often carries meaning (a status lifecycle, say).
 func normalizeCheckExprForOutput(expr parser.Expr, mode GeneratorMode) parser.Expr {
-	return normalizeCheckExprWith(expr, mode, false)
+	normalized := normalizeCheckExprWith(expr, mode, false)
+	if _, ok := expr.(*parser.RangeCond); ok {
+		if paren, ok := normalized.(*parser.ParenExpr); ok {
+			return paren.Expr
+		}
+	}
+	return normalized
 }
 
 // normalizeTrimFunction canonicalizes parser implementations that represent TRIM
@@ -611,18 +617,27 @@ func normalizeCheckExprWith(expr parser.Expr, mode GeneratorMode, forComparison 
 			from := recur(e.From, mode)
 			to := recur(e.To, mode)
 
-			if e.Operator == parser.BetweenStr {
+			var expanded parser.Expr
+			switch e.Operator {
+			case parser.BetweenStr:
 				// x BETWEEN a AND b -> x >= a AND x <= b
-				return &parser.AndExpr{
+				expanded = &parser.AndExpr{
 					Left:  &parser.ComparisonExpr{Left: left, Operator: parser.GreaterEqualStr, Right: from},
 					Right: &parser.ComparisonExpr{Left: left, Operator: parser.LessEqualStr, Right: to},
 				}
-			} else if e.Operator == parser.NotBetweenStr {
+			case parser.NotBetweenStr:
 				// x NOT BETWEEN a AND b -> x < a OR x > b
-				return &parser.OrExpr{
+				expanded = &parser.OrExpr{
 					Left:  &parser.ComparisonExpr{Left: left, Operator: parser.LessThanStr, Right: from},
 					Right: &parser.ComparisonExpr{Left: left, Operator: parser.GreaterThanStr, Right: to},
 				}
+			}
+			if expanded != nil {
+				if forComparison {
+					return expanded
+				}
+				// AND and OR bind less than BETWEEN
+				return &parser.ParenExpr{Expr: expanded}
 			}
 		}
 		return &parser.RangeCond{

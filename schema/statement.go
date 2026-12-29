@@ -915,6 +915,7 @@ type addCheckAction struct {
 	expr              parser.Expr
 	notForReplication bool
 	noInherit         bool
+	restored          restoredConstraint
 }
 
 func (a addCheckAction) render(d dialect) string {
@@ -922,6 +923,9 @@ func (a addCheckAction) render(d dialect) string {
 	// PostgreSQL names an unnamed CHECK itself.
 	if d.mode != GeneratorModePostgres || !a.name.IsEmpty() {
 		ddl += "CONSTRAINT " + d.escapeSQLIdent(a.name) + " "
+	}
+	if a.restored.definition != "" {
+		return ddl + a.restored.definition
 	}
 	ddl += "CHECK"
 	if a.notForReplication {
