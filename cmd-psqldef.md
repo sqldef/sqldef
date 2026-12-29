@@ -544,13 +544,13 @@ ANALYZE public.users;
 - Defaults, CHECK constraints, and partial or expression indexes that depend on the type are dropped and created again from the schema file.
 - psqldef used to add every new value at the end of the type. If the database has values in another order than the schema file for that reason, upgrading psqldef creates the type again. Look for it with `--dry-run` first.
 
-psqldef asks the database beforehand, with `--dry-run` too, whether the type can be created again. If not, it applies the other changes and only shows these statements as `-- Skipped:`, with the reason in a warning. Values that the schema file adds are still added. This happens in these cases:
+psqldef asks the database beforehand, with `--dry-run` too, whether the type can be created again. If not, it applies the other changes and only shows these statements as `-- Skipped:`, with the reason in a warning. Values that the schema file adds are still added. Without a database to ask, as when it compares two files, psqldef always shows the statements. They are skipped in these cases:
 
 - `--enable-drop` is not given, or `disable_ddl_transaction` is set.
-- A row has a removed value. Update such rows first. To find them, psqldef reads the tables with a column of the type.
+- A row has a removed value. Update such rows first. To find them, psqldef reads the tables with a column of the type, which fails if row-level security applies to the role.
 - An object that psqldef does not create again depends on the type or on a column of the type, such as a view, a function, a trigger, a policy, a composite type, a generated column, a partition key, a foreign key, or a table that the configuration excludes. psqldef cannot restore everything about such an object. Drop it first, or change the type by hand.
 - Creating a constraint or an index again would change it: a CHECK constraint is `NOT VALID`, an index has its own tablespace, or a partition has another default than its parent.
-- The connecting role does not own the type or a table with a column of it.
+- The connecting role, or the one that a `SET ROLE` in `--before-apply` gives, does not own the type or a table that depends on it.
 - The type has the name of a built-in type such as `time`, or with `legacy_ignore_quotes: true` differs from another type only in the case of its name.
 - The same run drops a column of the type or gives it another type. Run psqldef again after that.
 - `create_index_concurrently` is set and a unique index has an expression or a condition that depends on the type.

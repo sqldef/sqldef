@@ -172,6 +172,8 @@ func (r *enumRecreation) prepare(values []string) string {
 		}
 	}
 	if r.config.PostgresPrepareTypeRecreation == nil {
+		slog.Warn("No database tells whether an enum type can be created again. It cannot when, for example, a view depends on it or a row has a removed value.",
+			"type", r.current.name.RawString())
 		return ""
 	}
 

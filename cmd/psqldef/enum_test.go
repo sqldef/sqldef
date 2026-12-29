@@ -53,22 +53,24 @@ func TestPsqldefEnumRecreationObstacles(t *testing.T) {
 		current, desired, reason string
 		config                   database.GeneratorConfig
 	}{
-		"CompositeType":     {current: enumTestSchema + "CREATE TYPE pair AS (mood mood);", reason: "column mood of composite type pair"},
-		"Procedure":         {current: enumTestSchema + "CREATE PROCEDURE p(mood) LANGUAGE sql AS '';", reason: "function p(mood)"},
-		"Aggregate":         {current: enumTestSchema + "CREATE AGGREGATE worst(mood) (SFUNC = enum_smaller, STYPE = mood);", reason: "function worst(mood)"},
-		"Cast":              {current: enumTestSchema + "CREATE CAST (mood AS text) WITH INOUT;", reason: "cast from mood to text"},
-		"TableOfRowType":    {current: enumTestSchema + "CREATE TABLE teams (leaders people[]);", desired: enumTestDesired + "CREATE TABLE teams (leaders people[]);", reason: "column leaders of table teams"},
-		"OtherSchema":       {current: enumTestSchema + "CREATE SCHEMA s; CREATE TABLE s.t (mood mood);", config: database.GeneratorConfig{TargetSchema: []string{"public"}}, reason: "column mood of table s.t"},
-		"SkippedTable":      {current: enumTestSchema + "CREATE TABLE t (mood mood);", config: database.GeneratorConfig{SkipTables: []string{`public\.t`}}, reason: "column mood of table t"},
-		"InheritedColumn":   {current: enumTestSchema + "CREATE TABLE child () INHERITS (people);", desired: enumTestDesired + "CREATE TABLE child (id bigint, mood mood DEFAULT 'ok', label text, CONSTRAINT mood_check CHECK (mood = 'ok' OR id > 0));", reason: "is an inherited one"},
-		"UsedValue":         {current: enumTestSchema + "INSERT INTO people VALUES (1, 'sad');", reason: "Rows of public.people.mood have a removed value (sad)"},
-		"UsedValueInArray":  {current: enumTestSchema + "CREATE TABLE t (moods mood[]); INSERT INTO t VALUES ('{ok,sad}');", desired: enumTestDesired + "CREATE TABLE t (moods mood[]);", reason: "Rows of public.t.moods have a removed value (sad)"},
-		"NotValidCheck":     {current: strings.Replace(enumTestSchema, ", CONSTRAINT mood_check CHECK (mood = 'ok' OR id > 0)", "", 1) + "ALTER TABLE people ADD CONSTRAINT mood_check CHECK (mood = 'ok' OR id > 0) NOT VALID;", reason: "constraint mood_check on table people is not validated"},
-		"ClusteredIndex":    {current: enumTestSchema + "DROP INDEX people_ok; CREATE INDEX people_ok ON people ((mood = 'ok')); ALTER TABLE people CLUSTER ON people_ok;", reason: "index people_ok has a tablespace, CLUSTER"},
-		"PartitionCheck":    {current: partitionedEnumTestSchema + "ALTER TABLE people_1 ADD CONSTRAINT c CHECK (mood = 'ok');", desired: partitionedEnumTestDesired, reason: "constraint c on table people_1"},
-		"PartitionIndex":    {current: partitionedEnumTestSchema + "CREATE INDEX i ON people_1 (id) WHERE mood = 'ok';", desired: partitionedEnumTestDesired, reason: "index i"},
-		"PartitionDefault":  {current: partitionedEnumTestSchema + "ALTER TABLE people_1 ALTER COLUMN mood SET DEFAULT 'sad';", desired: partitionedEnumTestDesired, reason: "column mood of table people_1 has another default than its parent"},
-		"PartitionUseValue": {current: partitionedEnumTestSchema + "INSERT INTO people VALUES (1, 'sad');", desired: partitionedEnumTestDesired, reason: "Rows of public.people.mood have a removed value (sad)"},
+		"CompositeType":      {current: enumTestSchema + "CREATE TYPE pair AS (mood mood);", reason: "column mood of composite type pair"},
+		"Procedure":          {current: enumTestSchema + "CREATE PROCEDURE p(mood) LANGUAGE sql AS '';", reason: "function p(mood)"},
+		"Aggregate":          {current: enumTestSchema + "CREATE AGGREGATE worst(mood) (SFUNC = enum_smaller, STYPE = mood);", reason: "function worst(mood)"},
+		"Cast":               {current: enumTestSchema + "CREATE CAST (mood AS text) WITH INOUT;", reason: "cast from mood to text"},
+		"TableOfRowType":     {current: enumTestSchema + "CREATE TABLE teams (leaders people[]);", desired: enumTestDesired + "CREATE TABLE teams (leaders people[]);", reason: "column leaders of table teams"},
+		"OtherSchema":        {current: enumTestSchema + "CREATE SCHEMA s; CREATE TABLE s.t (mood mood);", config: database.GeneratorConfig{TargetSchema: []string{"public"}}, reason: "column mood of table s.t"},
+		"SkippedTable":       {current: enumTestSchema + "CREATE TABLE t (mood mood);", config: database.GeneratorConfig{SkipTables: []string{`public\.t`}}, reason: "column mood of table t"},
+		"InheritedColumn":    {current: enumTestSchema + "CREATE TABLE child () INHERITS (people);", desired: enumTestDesired + "CREATE TABLE child (id bigint, mood mood DEFAULT 'ok', label text, CONSTRAINT mood_check CHECK (mood = 'ok' OR id > 0));", reason: "is an inherited one"},
+		"UsedValue":          {current: enumTestSchema + "INSERT INTO people VALUES (1, 'sad');", reason: "Rows of public.people.mood have a removed value (sad)"},
+		"UsedValueInArray":   {current: enumTestSchema + "CREATE TABLE t (moods mood[]); INSERT INTO t VALUES ('{ok,sad}');", desired: enumTestDesired + "CREATE TABLE t (moods mood[]);", reason: "Rows of public.t.moods have a removed value (sad)"},
+		"NotValidCheck":      {current: strings.Replace(enumTestSchema, ", CONSTRAINT mood_check CHECK (mood = 'ok' OR id > 0)", "", 1) + "ALTER TABLE people ADD CONSTRAINT mood_check CHECK (mood = 'ok' OR id > 0) NOT VALID;", reason: "constraint mood_check on table people is not validated"},
+		"ClusteredIndex":     {current: enumTestSchema + "DROP INDEX people_ok; CREATE INDEX people_ok ON people ((mood = 'ok')); ALTER TABLE people CLUSTER ON people_ok;", reason: "index people_ok has a tablespace, CLUSTER"},
+		"ExcludedChildTable": {current: enumTestSchema + "CREATE TABLE child () INHERITS (people);", config: database.GeneratorConfig{SkipTables: []string{`public\.child`}}, reason: "column mood of table child"},
+		"ChildDefault":       {current: enumTestSchema + "CREATE TABLE l (label text DEFAULT 'ok'::mood::text); CREATE TABLE child (label text DEFAULT 'x') INHERITS (l);", desired: enumTestDesired + "CREATE TABLE l (label text DEFAULT 'ok'::mood::text);", config: database.GeneratorConfig{SkipTables: []string{`public\.child`}}, reason: "column label of table child has another default than its parent"},
+		"PartitionCheck":     {current: partitionedEnumTestSchema + "ALTER TABLE people_1 ADD CONSTRAINT c CHECK (mood = 'ok');", desired: partitionedEnumTestDesired, reason: "constraint c on table people_1"},
+		"PartitionIndex":     {current: partitionedEnumTestSchema + "CREATE INDEX i ON people_1 (id) WHERE mood = 'ok';", desired: partitionedEnumTestDesired, reason: "index i"},
+		"PartitionDefault":   {current: partitionedEnumTestSchema + "ALTER TABLE people_1 ALTER COLUMN mood SET DEFAULT 'sad';", desired: partitionedEnumTestDesired, reason: "column mood of table people_1 has another default than its parent"},
+		"PartitionUseValue":  {current: partitionedEnumTestSchema + "INSERT INTO people VALUES (1, 'sad');", desired: partitionedEnumTestDesired, reason: "Rows of public.people.mood have a removed value (sad)"},
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -94,6 +96,23 @@ func TestPsqldefEnumRecreationOfPartitionedTable(t *testing.T) {
 	assert.NotContains(t, out, "Skipped")
 	assert.True(t, strings.HasSuffix(out, "COMMIT;\nANALYZE public.people;\n"), out)
 	out, _ = applyEnumSchema(t, partitionedEnumTestDesired, database.GeneratorConfig{})
+	assert.Equal(t, nothingModified, out)
+}
+
+func TestPsqldefEnumRecreationWithIndexesOnOtherExpressions(t *testing.T) {
+	resetTestDatabase()
+	const table = `
+		CREATE TABLE t (id bigint, a mood, b mood);
+		CREATE INDEX t_1 ON t (a) WHERE id IS NOT NULL;
+		CREATE INDEX t_2 ON t (a, (id + 1));
+		CREATE INDEX t_3 ON t (a, b) WHERE id > 1;`
+	mustPgExec(testDatabaseName, "CREATE TYPE mood AS ENUM ('sad', 'ok');"+table)
+
+	desired := "CREATE TYPE mood AS ENUM ('ok');" + table
+	out, _ := applyEnumSchema(t, desired, database.GeneratorConfig{})
+	assert.NotContains(t, out, "Skipped")
+	assert.NotContains(t, out, "INDEX")
+	out, _ = applyEnumSchema(t, desired, database.GeneratorConfig{})
 	assert.Equal(t, nothingModified, out)
 }
 
@@ -144,14 +163,48 @@ func TestPsqldefEnumRecreationKeepsAccessAndStatistics(t *testing.T) {
 }
 
 func TestPsqldefEnumRecreationByOtherRole(t *testing.T) {
-	resetTestDatabase()
-	mustPgExec(testDatabaseName, "DO $$ BEGIN CREATE ROLE psqldef_user LOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$; GRANT ALL ON SCHEMA public TO psqldef_user;")
-	mustPgExec(testDatabaseName, enumTestSchema)
-	tu.WriteFile("schema.sql", strings.Replace(enumTestDesired, " note text,", "", 1))
-	defer tu.MustExecute(t, "rm", "-f", "schema.sql")
+	const access = "SELECT pg_get_userbyid(typowner), (SELECT array_agg(a::text ORDER BY a::text) FROM unnest(typacl) a) FROM pg_type WHERE typname = 'mood'"
+	tests := map[string]struct {
+		setup, beforeApply string
+		reason             string // empty if the type is created again
+	}{
+		"NotOwner":      {reason: "The connecting role does not own the type"},
+		"NotTableOwner": {setup: "ALTER TYPE mood OWNER TO psqldef_user;", reason: "The connecting role does not own people"},
+		"RowSecurity": {
+			setup:  "ALTER TYPE mood OWNER TO psqldef_user; ALTER TABLE people OWNER TO psqldef_user; ALTER TABLE people FORCE ROW LEVEL SECURITY, ENABLE ROW LEVEL SECURITY;",
+			reason: "row-level security policy",
+		},
+		"SetRole": {
+			setup: `ALTER TYPE mood OWNER TO app_user; ALTER TABLE people OWNER TO app_user;
+				ALTER DEFAULT PRIVILEGES FOR ROLE app_user REVOKE USAGE ON TYPES FROM PUBLIC; ALTER DEFAULT PRIVILEGES FOR ROLE app_user GRANT USAGE ON TYPES TO readonly_user;
+				GRANT USAGE ON TYPE mood TO psqldef_user;`,
+			beforeApply: "SET ROLE app_user",
+		},
+	}
+	for name, test := range tests {
+		t.Run(name, func(t *testing.T) {
+			resetTestDatabase()
+			for _, role := range []string{"psqldef_user LOGIN", "app_user", "readonly_user"} {
+				mustPgExec(testDatabaseName, fmt.Sprintf("DO $$ BEGIN CREATE ROLE %s; EXCEPTION WHEN duplicate_object THEN NULL; END $$;", role))
+			}
+			mustPgExec(testDatabaseName, "GRANT ALL ON SCHEMA public TO psqldef_user, app_user; GRANT app_user TO psqldef_user;"+enumTestSchema+test.setup)
+			defer mustPgExec(testDatabaseName, "REVOKE app_user FROM psqldef_user")
+			before, err := pgQuery(testDatabaseName, access)
+			assert.NoError(t, err)
 
-	args := append(psqldefArgs(testDatabaseName, "--enable-drop", "--file", "schema.sql"), "-U", "psqldef_user")
-	out := tu.MustExecute(t, "./psqldef", args...)
-	assert.Contains(t, out, "-- Skipped: CREATE TYPE")
-	assert.Contains(t, out, "The connecting role does not own the type")
+			tu.WriteFile("schema.sql", strings.Replace(enumTestDesired, " note text,", "", 1))
+			defer tu.MustExecute(t, "rm", "-f", "schema.sql")
+			args := append(psqldefArgs(testDatabaseName, "--enable-drop", "--file", "schema.sql", "--before-apply", test.beforeApply), "-U", "psqldef_user")
+			out := tu.MustExecute(t, "./psqldef", args...)
+			if test.reason != "" {
+				assert.Contains(t, out, "-- Skipped: CREATE TYPE")
+				assert.Contains(t, out, test.reason)
+				return
+			}
+			assert.NotContains(t, out, "Skipped")
+			after, err := pgQuery(testDatabaseName, access)
+			assert.NoError(t, err)
+			assert.Equal(t, before, after)
+		})
+	}
 }

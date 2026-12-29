@@ -98,6 +98,9 @@ type GeneratorConfig struct {
 	// False in offline mode and when the server version cannot be determined.
 	PostgresDatePartIsExtractAlias bool
 
+	// PostgreSQL-specific: the SET statements of --before-apply, among which may be a SET ROLE.
+	PostgresSettings []string
+
 	// PostgreSQL-specific: tells why the database cannot create an enum type again, or "", and what
 	// access to give to the new type.
 	// Nil in offline mode.

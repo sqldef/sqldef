@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/sqldef/sqldef/v3/database"
+	"github.com/sqldef/sqldef/v3/parser"
 	"github.com/sqldef/sqldef/v3/schema"
 	"github.com/sqldef/sqldef/v3/util"
 )
@@ -64,6 +65,7 @@ const CheckExitCode = 2
 // Main function shared by all commands
 func Run(generatorMode schema.GeneratorMode, db database.Database, sqlParser database.Parser, options *Options) {
 	if generatorMode == schema.GeneratorModePostgres {
+		options.Config.PostgresSettings = parser.PostgresSettings(options.BeforeApply)
 		if options.Config.ManagesOwnersImplicitly() {
 			slog.Warn("manage.owner is not set, so ownership of all roles is managed because manage.privilege or managed_roles is set. From psqldef v4, an unset manage.owner will not manage ownership. Set manage.owner to true, false, or a list of role names.")
 		}

@@ -1,9 +1,11 @@
 package postgres
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/lib/pq"
@@ -14,24 +16,38 @@ import (
 // enum type is created again, before the run takes any lock.
 func (d *PostgresDatabase) prepareTypeRecreation(recreation database.PostgresTypeRecreation) (database.PostgresTypeAccess, string, error) {
 	var access database.PostgresTypeAccess
-	obstacle, err := d.typeRecreationObstacle(recreation)
+	tx, err := d.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return access, "", err
+	}
+	defer tx.Rollback()
+	// The role that runs the DDLs decides on the access. Without row_security, a policy that hides
+	// rows is an error.
+	for _, setting := range append(slices.Clone(d.generatorConfig.PostgresSettings), "SET LOCAL row_security = off") {
+		if _, err := tx.Exec(setting); err != nil {
+			return access, "", err
+		}
+	}
+
+	obstacle, err := typeRecreationObstacle(tx, recreation)
 	if err != nil || obstacle != "" {
 		return access, obstacle, err
 	}
-	obstacle, err = d.removedValueObstacle(recreation)
+	obstacle, err = removedValueObstacle(tx, recreation)
 	if err != nil || obstacle != "" {
 		return access, obstacle, err
 	}
-	access, err = d.typeAccess(recreation.Type)
+	access, err = typeAccess(tx, recreation.Type)
 	return access, "", err
 }
 
 // typeRecreationObstacle finds what depends on the type, on the columns that change their type, or
 // on the row type of their tables, other than what the generator drops and what PostgreSQL
-// maintains itself, namely indexes and statistics on plain columns.
+// maintains itself. It rebuilds an index or a check that reads a single changing column, unless
+// it depends on the type itself, but not one that compares two of them, as they change one by one.
 //
-// An object of a parent table stands for those that its partitions and child tables inherit.
-func (d *PostgresDatabase) typeRecreationObstacle(recreation database.PostgresTypeRecreation) (string, error) {
+// An object of a parent table stands for those that its partitions inherit.
+func typeRecreationObstacle(tx *sql.Tx, recreation database.PostgresTypeRecreation) (string, error) {
 	const query = `
 WITH RECURSIVE enum AS (
 	SELECT t.oid, t.typarray, t.typowner, t.typnamespace
@@ -51,6 +67,7 @@ WITH RECURSIVE enum AS (
 	UNION
 	SELECT a.attrelid, a.attnum, a.attname, 0, col.root, col.rootnum, col.changes
 	FROM col JOIN pg_inherits i ON i.inhparent = col.relid
+	JOIN pg_class c ON c.oid = i.inhrelid AND (c.relispartition OR NOT col.changes)
 	JOIN pg_attribute a ON a.attrelid = i.inhrelid AND a.attname = col.attname
 ), con AS (
 	SELECT c.oid, c.conrelid, c.conname, c.convalidated
@@ -80,7 +97,14 @@ WITH RECURSIVE enum AS (
 	WHERE d.refclassid = 'pg_class'::regclass
 		AND d.classid <> 'pg_statistic_ext'::regclass
 		AND NOT (d.classid = 'pg_constraint'::regclass AND d.objid IN (SELECT oid FROM pg_constraint WHERE contype IN ('p', 'u', 'n')))
-		AND NOT (d.classid = 'pg_class'::regclass AND d.objid IN (SELECT indexrelid FROM pg_index WHERE indexprs IS NULL AND indpred IS NULL))
+		AND NOT (d.classid = 'pg_class'::regclass AND EXISTS (
+			SELECT 1 FROM pg_index i WHERE i.indexrelid = d.objid AND (i.indexprs IS NULL AND i.indpred IS NULL OR NOT EXISTS (
+				SELECT 1 FROM pg_depend o JOIN col c ON c.changes AND o.refobjid = c.relid AND o.refobjsubid = c.attnum
+				WHERE o.refclassid = 'pg_class'::regclass AND o.classid = d.classid AND o.objid = d.objid
+					AND c.attnum <> col.attnum AND NOT (c.attnum = ANY (i.indkey) AND col.attnum = ANY (i.indkey))))))
+		AND NOT (d.classid = 'pg_constraint'::regclass AND d.objid IN (SELECT oid FROM pg_constraint WHERE contype = 'c') AND NOT EXISTS (
+			SELECT 1 FROM pg_depend o JOIN col c ON c.changes AND o.refobjid = c.relid AND o.refobjsubid = c.attnum
+			WHERE o.refclassid = 'pg_class'::regclass AND o.classid = d.classid AND o.objid = d.objid AND c.attnum <> col.attnum))
 	UNION
 	SELECT d.classid, d.objid, d.objsubid
 	FROM col JOIN pg_type t ON col.changes AND t.typrelid = col.relid
@@ -96,8 +120,10 @@ SELECT reason FROM (
 	WHERE typowner <> r.oid AND pg_has_role(typowner, 'USAGE') AND NOT r.rolsuper AND NOT (has_schema_privilege(typowner, typnamespace, 'CREATE')
 		AND pg_has_role(typowner, CASE WHEN current_setting('server_version_num')::int >= 160000 THEN 'SET' ELSE 'MEMBER' END))
 	UNION ALL
-	SELECT 2, 'The connecting role does not own ' || c.oid::regclass || '.'
-	FROM col JOIN pg_class c ON c.oid = col.relid WHERE NOT pg_has_role(c.relowner, 'USAGE')
+	SELECT 2, 'The connecting role does not own ' || c.oid::regclass || ' or cannot create an index in its schema.'
+	FROM pg_class c WHERE c.oid IN (SELECT relid FROM part UNION SELECT relid FROM col)
+		AND (NOT pg_has_role(c.relowner, 'USAGE')
+			OR NOT has_schema_privilege(c.relnamespace, 'CREATE') AND c.oid IN (SELECT relid FROM part WHERE kind = 'index'))
 	UNION ALL
 	SELECT 3, pg_describe_object('pg_class'::regclass, relid, attnum) || ' is an inherited one.'
 	FROM col WHERE changes AND attinhcount > 0
@@ -143,7 +169,7 @@ LIMIT 1`
 	add("index", recreation.Indexes)
 
 	var obstacle string
-	err := d.db.QueryRow(query, recreation.Type.Schema.Name, recreation.Type.Name.Name,
+	err := tx.QueryRow(query, recreation.Type.Schema.Name, recreation.Type.Name.Name,
 		pq.Array(kinds), pq.Array(schemas), pq.Array(relations), pq.Array(names)).Scan(&obstacle)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
@@ -152,7 +178,7 @@ LIMIT 1`
 }
 
 // removedValueObstacle finds a row with a value that the new type does not have
-func (d *PostgresDatabase) removedValueObstacle(recreation database.PostgresTypeRecreation) (string, error) {
+func removedValueObstacle(tx *sql.Tx, recreation database.PostgresTypeRecreation) (string, error) {
 	if len(recreation.RemovedValues) == 0 {
 		return "", nil
 	}
@@ -161,7 +187,7 @@ func (d *PostgresDatabase) removedValueObstacle(recreation database.PostgresType
 		table := forceQuoteIdentifier(column.Table.Schema.Name) + "." + forceQuoteIdentifier(column.Table.Name.Name)
 		name := forceQuoteIdentifier(column.Name)
 		var isArray bool
-		if err := d.db.QueryRow(`SELECT atttypid <> $1::regtype FROM pg_attribute WHERE attrelid = $2::regclass AND attname = $3`,
+		if err := tx.QueryRow(`SELECT atttypid <> $1::regtype FROM pg_attribute WHERE attrelid = $2::regclass AND attname = $3`,
 			typeName, table, column.Name).Scan(&isArray); err != nil {
 			return "", err
 		}
@@ -170,7 +196,7 @@ func (d *PostgresDatabase) removedValueObstacle(recreation database.PostgresType
 			condition = fmt.Sprintf("%s && $1::%s[]", name, typeName)
 		}
 		var used bool
-		if err := d.db.QueryRow(fmt.Sprintf("SELECT EXISTS (SELECT 1 FROM %s WHERE %s)", table, condition),
+		if err := tx.QueryRow(fmt.Sprintf("SELECT EXISTS (SELECT 1 FROM %s WHERE %s)", table, condition),
 			pq.Array(recreation.RemovedValues)).Scan(&used); err != nil {
 			return "", err
 		}
@@ -184,9 +210,9 @@ func (d *PostgresDatabase) removedValueObstacle(recreation database.PostgresType
 
 // typeAccess compares the owner and the privileges of a type with those that a type gets when the
 // connecting role creates it, which ALTER DEFAULT PRIVILEGES can change
-func (d *PostgresDatabase) typeAccess(name database.QualifiedName) (database.PostgresTypeAccess, error) {
+func typeAccess(tx *sql.Tx, name database.QualifiedName) (database.PostgresTypeAccess, error) {
 	var access database.PostgresTypeAccess
-	rows, err := d.db.Query(`
+	rows, err := tx.Query(`
 WITH enum AS (
 	SELECT t.typowner, t.typacl, t.typnamespace, r.oid AS creator
 	FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace

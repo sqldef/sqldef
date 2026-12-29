@@ -1824,6 +1824,29 @@ func CreateOrReplace(sql string, mode ParserMode) string {
 	return sql[:end] + " OR REPLACE" + sql[end:]
 }
 
+// PostgresSettings returns the SET statements among SQL statements
+func PostgresSettings(sql string) []string {
+	tkn := NewTokenizer(sql, ParserModePostgres)
+	var settings []string
+	first, start := 0, 0
+	for {
+		typ, _ := tkn.scanSkippingComments()
+		if typ != 0 && typ != LEX_ERROR && typ != ';' {
+			if first == 0 {
+				first = typ
+			}
+			continue
+		}
+		if first == SET && typ != LEX_ERROR {
+			settings = append(settings, strings.Trim(sql[start:tkn.offset()], "; \t\r\n"))
+		}
+		if typ != ';' {
+			return settings
+		}
+		first, start = 0, tkn.offset()
+	}
+}
+
 // EndsWithLineComment reports whether a statement ends with a comment that runs to the end of the
 // line, such as -- or #, which would take in anything written after it on the same line
 func EndsWithLineComment(sql string, mode ParserMode) bool {
