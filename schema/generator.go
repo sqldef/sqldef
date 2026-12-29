@@ -128,6 +128,8 @@ type Generator struct {
 	currentSequences []*CreateSequence
 	sequenceUsers    []sequenceUser // in the current schema
 
+	unmanagedDDLs []DDL // what the configuration leaves out of the current schema
+
 	desiredPartitionOfs []*CreatePartitionOf
 	currentPartitionOfs []*CreatePartitionOf
 
@@ -209,12 +211,18 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 		return nil, err
 	}
 	sequenceUsers := collectSequenceUsers(currentDDLs, mode)
+	unmanagedDDLs := slices.Clone(currentDDLs)
 	currentDDLs = FilterObjects(currentDDLs, config, mode, defaultSchema)
 	currentDDLs = FilterSchemas(currentDDLs, config)
 	currentDDLs = FilterPrivileges(currentDDLs, config)
 	currentDDLs = FilterExtensions(currentDDLs, config)
 	currentDDLs = FilterFunctions(currentDDLs, config, defaultSchema)
 	currentDDLs = FilterSequences(currentDDLs, config, defaultSchema)
+	managed := make(map[DDL]bool, len(currentDDLs))
+	for _, ddl := range currentDDLs {
+		managed[ddl] = true
+	}
+	unmanagedDDLs = slices.DeleteFunc(unmanagedDDLs, func(ddl DDL) bool { return managed[ddl] })
 
 	currentDDLs = SortTablesByDependencies(currentDDLs, defaultSchema, mode, config.LegacyIgnoreQuotes, config.MysqlLowerCaseTableNames)
 
@@ -283,6 +291,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	// Build index-to-table mapping before any tables are dropped
 	generator.buildIndexToTableMap()
 	generator.sequenceUsers = sequenceUsers
+	generator.unmanagedDDLs = unmanagedDDLs
 	for _, user := range collectSequenceUsers(desiredDDLs, mode) {
 		if user.serial && generator.findSequenceByName(generator.desiredSequences, user.sequence) != nil {
 			return nil, fmt.Errorf("CREATE SEQUENCE %s declares the sequence that the serial column %s.%s creates", user.sequence.RawString(), user.table.RawString(), user.column.Name)
@@ -2774,7 +2783,7 @@ func (g *Generator) dropViewsReading(ddls []statement, reads func(view *View, de
 	dropped := map[string]bool{}
 	for _, view := range g.currentViews {
 		key := g.viewKey(view)
-		viewDeps[key] = extractViewDependencies(view.definition, g.defaultSchema, g.mode, g.legacyIgnoreQuotes, g.config.MysqlLowerCaseTableNames)
+		viewDeps[key] = g.viewDependencies(view)
 		dropped[key] = reads(view, viewDeps[key])
 	}
 	for grown := true; grown; {
@@ -2809,6 +2818,10 @@ func (g *Generator) dropViewsReading(ddls []statement, reads func(view *View, de
 			append([]any{"view", view.name.RawString()}, changed...)...)
 	}
 	return ddls
+}
+
+func (g *Generator) viewDependencies(view *View) []string {
+	return extractViewDependencies(view.definition, g.defaultSchema, g.mode, g.legacyIgnoreQuotes, g.config.MysqlLowerCaseTableNames)
 }
 
 func (g *Generator) viewKey(view *View) string {

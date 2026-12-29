@@ -32,7 +32,7 @@ AlterTypeAddValue:
       'example',
       'send_message'
     );
-    ALTER TABLE "public"."events" ALTER COLUMN "event_type" TYPE eventtype USING "event_type"::text::eventtype;
+    ALTER TABLE "public"."events" ALTER COLUMN "event_type" TYPE "public"."eventtype" USING "event_type"::text::"public"."eventtype";
     DROP TYPE "public"."eventtype_sqldef_old";
   min_version: '12'
 AlterTypeAddValueWithSameTypeNameInDifferentSchema:
@@ -792,15 +792,15 @@ RemoveEnumValue:
       moods mood[] DEFAULT '{ok}'
     );
   up: |
+    ALTER TABLE public.people ALTER COLUMN mood DROP DEFAULT;
+    ALTER TABLE public.people ALTER COLUMN moods DROP DEFAULT;
     ALTER TYPE public.mood RENAME TO mood_sqldef_old;
     CREATE TYPE mood AS ENUM ('ok', 'happy');
-    ALTER TABLE public.people ALTER COLUMN mood DROP DEFAULT;
-    ALTER TABLE public.people ALTER COLUMN mood TYPE mood USING mood::text::mood;
-    ALTER TABLE public.people ALTER COLUMN moods DROP DEFAULT;
-    ALTER TABLE public.people ALTER COLUMN moods TYPE mood[] USING moods::text[]::mood[];
+    ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    ALTER TABLE public.people ALTER COLUMN moods TYPE public.mood[] USING moods::text[]::public.mood[];
+    DROP TYPE public.mood_sqldef_old;
     ALTER TABLE public.people ALTER COLUMN mood SET DEFAULT 'ok';
     ALTER TABLE public.people ALTER COLUMN moods SET DEFAULT '{ok}';
-    DROP TYPE public.mood_sqldef_old;
   down: |
     ALTER TYPE public.mood ADD VALUE 'sad' BEFORE 'ok';
 
@@ -860,13 +860,13 @@ RemoveEnumValueWithoutEnableDrop:
     -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
     -- Skipped: CREATE TYPE mood AS ENUM ('fine', 'ok');
     -- Skipped: ALTER TABLE public.people ALTER COLUMN mood DROP DEFAULT;
-    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE mood USING mood::text::mood;
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
     -- Skipped: DROP TYPE public.mood_sqldef_old;
   down: |
     -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
     -- Skipped: CREATE TYPE mood AS ENUM ('sad', 'ok');
     -- Skipped: ALTER TABLE public.people ALTER COLUMN mood DROP DEFAULT;
-    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE mood USING mood::text::mood;
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
     -- Skipped: DROP TYPE public.mood_sqldef_old;
 
 RemoveEnumValueWithDependentObjects:
@@ -881,7 +881,7 @@ RemoveEnumValueWithDependentObjects:
     CREATE TABLE people (
       id bigint NOT NULL PRIMARY KEY,
       mood mood NOT NULL,
-      label text,
+      label text DEFAULT ('ok'::mood)::text,
       CONSTRAINT mood_check CHECK (mood <> 'ok' OR id > 0),
       CONSTRAINT label_check CHECK (label IS NULL OR label::mood = 'ok'),
       CONSTRAINT id_check CHECK (id > 0),
@@ -912,7 +912,7 @@ RemoveEnumValueWithDependentObjects:
     CREATE TABLE people (
       id bigint NOT NULL PRIMARY KEY,
       mood mood NOT NULL,
-      label text,
+      label text DEFAULT ('ok'::mood)::text,
       CONSTRAINT mood_check CHECK (mood <> 'ok' OR id > 0),
       CONSTRAINT label_check CHECK (label IS NULL OR label::mood = 'ok'),
       CONSTRAINT id_check CHECK (id > 0),
@@ -934,24 +934,27 @@ RemoveEnumValueWithDependentObjects:
     COMMENT ON TRIGGER people_when ON people IS 'When';
     COMMENT ON VIEW ok_people IS 'OK';
   up: |
-    DROP VIEW public.ok_ids;
-    DROP VIEW public.ok_people;
     DROP TRIGGER people_of ON public.people;
     DROP TRIGGER people_when ON public.people;
     DROP POLICY people_policy ON public.people;
+    DROP VIEW public.ok_ids;
+    DROP VIEW public.ok_people;
     ALTER TABLE public.people DROP CONSTRAINT people_mood_fkey;
     ALTER TABLE public.people DROP CONSTRAINT label_check;
+    ALTER TABLE public.people ALTER COLUMN label DROP DEFAULT;
     ALTER TABLE public.people DROP CONSTRAINT mood_check;
     DROP INDEX public.people_ok;
     DROP INDEX public.people_is_ok;
-    DROP FUNCTION public.count_mood(mood);
-    DROP FUNCTION public.is_ok(mood);
+    DROP FUNCTION public.count_mood(public.mood);
+    DROP FUNCTION public.is_ok(public.mood);
     ALTER TYPE public.mood RENAME TO mood_sqldef_old;
     CREATE TYPE mood AS ENUM ('ok', 'happy');
-    ALTER TABLE public.moods ALTER COLUMN mood TYPE mood USING mood::text::mood;
-    ALTER TABLE public.people ALTER COLUMN mood TYPE mood USING mood::text::mood;
+    ALTER TABLE public.moods ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    DROP TYPE public.mood_sqldef_old;
     CREATE FUNCTION is_ok(v mood) RETURNS boolean LANGUAGE sql AS $$ SELECT v = 'ok' $$;
     CREATE FUNCTION count_mood(v mood) RETURNS bigint LANGUAGE sql AS $$ SELECT count(*) FROM people WHERE mood = v $$;
+    ALTER TABLE public.people ALTER COLUMN label SET DEFAULT 'ok'::mood::text;
     ALTER TABLE public.people ADD CONSTRAINT mood_check CHECK (mood <> 'ok' OR id > 0);
     ALTER TABLE public.people ADD CONSTRAINT label_check CHECK (label is null OR label::mood = 'ok');
     CREATE POLICY people_policy ON people USING (mood = 'ok');
@@ -967,7 +970,6 @@ RemoveEnumValueWithDependentObjects:
     CREATE UNIQUE INDEX people_is_ok ON public.people ((mood = 'ok'), id);
     COMMENT ON INDEX public.people_ok IS 'OK';
     ALTER TABLE public.people ADD CONSTRAINT people_mood_fkey FOREIGN KEY (mood) REFERENCES public.moods (mood);
-    DROP TYPE public.mood_sqldef_old;
   down: |
     ALTER TYPE public.mood ADD VALUE 'sad' BEFORE 'ok';
 
@@ -1035,3 +1037,104 @@ AddEnumValueWithStaleRenameAnnotation:
     ALTER TYPE public.mood RENAME TO mood_sqldef_old;
     CREATE TYPE mood AS ENUM ('ok');
     DROP TYPE public.mood_sqldef_old;
+
+RemoveEnumValueUsedThroughFunctions:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE "Mood" AS ENUM ('sad', 'ok', 'happy');
+    CREATE FUNCTION default_mood() RETURNS "Mood" LANGUAGE sql IMMUTABLE AS $$ SELECT 'ok'::"Mood" $$;
+    CREATE FUNCTION score(v "Mood"[], w integer) RETURNS integer LANGUAGE sql IMMUTABLE AS $$ SELECT w $$;
+    CREATE FUNCTION moods() RETURNS TABLE(id integer, val "Mood") LANGUAGE sql AS $$ SELECT 1, 'ok'::"Mood" $$;
+    CREATE TABLE people (
+      id bigint NOT NULL PRIMARY KEY,
+      mood "Mood" DEFAULT default_mood(),
+      score integer DEFAULT score('{ok}', 1)
+    );
+    CREATE VIEW moods_view AS SELECT default_mood() AS m;
+  desired: |
+    CREATE TYPE "Mood" AS ENUM ('ok', 'happy');
+    CREATE FUNCTION default_mood() RETURNS "Mood" LANGUAGE sql IMMUTABLE AS $$ SELECT 'ok'::"Mood" $$;
+    CREATE FUNCTION score(v "Mood"[], w integer) RETURNS integer LANGUAGE sql IMMUTABLE AS $$ SELECT w $$;
+    CREATE FUNCTION moods() RETURNS TABLE(id integer, val "Mood") LANGUAGE sql AS $$ SELECT 1, 'ok'::"Mood" $$;
+    CREATE TABLE people (
+      id bigint NOT NULL PRIMARY KEY,
+      mood "Mood" DEFAULT default_mood(),
+      score integer DEFAULT score('{ok}', 1)
+    );
+    CREATE VIEW moods_view AS SELECT default_mood() AS m;
+  up: |
+    DROP VIEW public.moods_view;
+    ALTER TABLE public.people ALTER COLUMN mood DROP DEFAULT;
+    ALTER TABLE public.people ALTER COLUMN score DROP DEFAULT;
+    DROP FUNCTION public.default_mood();
+    DROP FUNCTION public.moods();
+    DROP FUNCTION public.score(public."Mood"[], integer);
+    ALTER TYPE public."Mood" RENAME TO "Mood_sqldef_old";
+    CREATE TYPE "Mood" AS ENUM ('ok', 'happy');
+    ALTER TABLE public.people ALTER COLUMN mood TYPE public."Mood" USING mood::text::public."Mood";
+    DROP TYPE public."Mood_sqldef_old";
+    CREATE FUNCTION default_mood() RETURNS "Mood" LANGUAGE sql IMMUTABLE AS $$ SELECT 'ok'::"Mood" $$;
+    CREATE FUNCTION score(v "Mood"[], w integer) RETURNS integer LANGUAGE sql IMMUTABLE AS $$ SELECT w $$;
+    CREATE FUNCTION moods() RETURNS TABLE(id integer, val "Mood") LANGUAGE sql AS $$ SELECT 1, 'ok'::"Mood" $$;
+    ALTER TABLE public.people ALTER COLUMN mood SET DEFAULT default_mood();
+    ALTER TABLE public.people ALTER COLUMN score SET DEFAULT score('{ok}', 1);
+    CREATE VIEW moods_view AS SELECT default_mood() AS m;
+  down: |
+    ALTER TYPE public."Mood" ADD VALUE 'sad' BEFORE 'ok';
+
+RemoveEnumValueWithSchemaQualifiedMixedCaseType:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE SCHEMA s;
+    CREATE TYPE s."Mood" AS ENUM ('sad', 'ok');
+    CREATE TABLE people (
+      mood s."Mood"
+    );
+  desired: |
+    CREATE SCHEMA s;
+    CREATE TYPE s."Mood" AS ENUM ('ok');
+    CREATE TABLE people (
+      mood s."Mood"
+    );
+  up: |
+    ALTER TYPE s."Mood" RENAME TO "Mood_sqldef_old";
+    CREATE TYPE s."Mood" AS ENUM ('ok');
+    ALTER TABLE public.people ALTER COLUMN mood TYPE s."Mood" USING mood::text::s."Mood";
+    DROP TYPE s."Mood_sqldef_old";
+  down: |
+    ALTER TYPE s."Mood" ADD VALUE 'sad' BEFORE 'ok';
+
+RemoveEnumValueOfDomainBaseType:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE DOMAIN feeling AS mood;
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok', 'happy');
+    CREATE DOMAIN feeling AS mood;
+  up: |
+    ALTER TYPE public.mood ADD VALUE 'happy';
+    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    -- Skipped: CREATE TYPE mood AS ENUM ('ok', 'happy');
+    -- Skipped: DROP TYPE public.mood_sqldef_old;
+  down: |
+    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    -- Skipped: CREATE TYPE mood AS ENUM ('sad', 'ok');
+    -- Skipped: DROP TYPE public.mood_sqldef_old;
+
+RenameEnumValueToNameOfAnotherRenamedValue:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE level AS ENUM ('low', 'medium');
+  desired: |
+    CREATE TYPE level AS ENUM (
+      'medium' /* @renamed from=low */,
+      'high' /* @renamed from=medium */
+    );
+  up: |
+    ALTER TYPE public."level" RENAME VALUE 'medium' TO 'high';
+    ALTER TYPE public."level" RENAME VALUE 'low' TO 'medium';
+  down: |
+    ALTER TYPE public."level" RENAME TO "level_sqldef_old";
+    CREATE TYPE level AS ENUM ('low', 'medium');
+    DROP TYPE public."level_sqldef_old";

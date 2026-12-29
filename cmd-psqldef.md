@@ -533,7 +533,7 @@ PostgreSQL can add an enum value at any position, but it can neither remove nor 
 ```sql
 ALTER TYPE public.status RENAME TO status_sqldef_old;
 CREATE TYPE status AS ENUM ('active', 'inactive');
-ALTER TABLE public.users ALTER COLUMN status TYPE status USING status::text::status;
+ALTER TABLE public.users ALTER COLUMN status TYPE public.status USING status::text::public.status;
 DROP TYPE public.status_sqldef_old;
 ```
 
@@ -541,9 +541,9 @@ DROP TYPE public.status_sqldef_old;
 - The migration fails and is rolled back when a row still has a removed value. Update such rows first.
 - Defaults, views, triggers, policies, functions, foreign keys, CHECK and EXCLUDE constraints, and partial or expression indexes that depend on the type are dropped and created again from the schema file.
 - The owner and the privileges of the type, and the privileges of a function that takes or returns it, are not restored.
-- The migration fails and is rolled back when something else depends on the type, such as a domain, a generated column or a partition key.
+- The migration fails and is rolled back when something else depends on the type, such as a composite type, a partition key or an inherited column.
 
-Without `--enable-drop`, these statements are only shown as `-- Skipped:`. Values that the schema file adds are still added.
+The statements that create the type again are only shown as `-- Skipped:` without `--enable-drop`, or when the type is used by a domain, a generated column, or an object that the configuration excludes, such as a table in `skip_tables`. Values that the schema file adds are still added.
 
 ### Enum Type Renaming
 
