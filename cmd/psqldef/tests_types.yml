@@ -1596,20 +1596,6 @@ RemoveEnumValueOfTypeWithSameNameInDifferentSchema:
   down: |
     ALTER TYPE s.mood ADD VALUE 'sad' BEFORE 'ok';
 
-RenameEnumValuesFromEachOther:
-  legacy_ignore_quotes: false
-  current: |
-    CREATE TYPE mood AS ENUM ('ok');
-  desired: |
-    CREATE TYPE mood AS ENUM ('ok' /* @renamed from=fine */, 'fine' /* @renamed from=ok */);
-  up: |
-    ALTER TYPE public.mood RENAME VALUE 'ok' TO 'fine';
-    ALTER TYPE public.mood ADD VALUE 'ok' BEFORE 'fine';
-  down: |
-    ALTER TYPE public.mood RENAME TO mood_sqldef_old;
-    CREATE TYPE public.mood AS ENUM ('ok');
-    DROP TYPE public.mood_sqldef_old;
-
 RemoveEnumValueWithSchemaQualifiedMixedCaseType:
   legacy_ignore_quotes: false
   current: |
@@ -1781,3 +1767,27 @@ RemoveEnumValueWithUndeclaredOptionOfRenamedIndex:
     ALTER INDEX public.people_ok RENAME TO people_mood_ok;
   down: |
     ALTER INDEX public.people_mood_ok RENAME TO people_ok;
+
+RemoveEnumValueWithChainedCastInDefault:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok', 'o');
+    CREATE TABLE people (mood mood DEFAULT 'ok'::varchar(1)::mood);
+  desired: |
+    CREATE TYPE mood AS ENUM ('ok', 'o');
+    CREATE TABLE people (mood mood DEFAULT 'ok'::varchar(1)::mood);
+  up: |
+    -- Skipped: ALTER TYPE public.mood RENAME TO mood_sqldef_old;
+    -- Skipped: CREATE TYPE public.mood AS ENUM ('ok', 'o');
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood DROP DEFAULT;
+    -- Skipped: ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
+    -- Skipped: DROP TYPE public.mood_sqldef_old;
+  down: ""
+
+SwapEnumValueNames:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('a', 'b');
+  desired: |
+    CREATE TYPE mood AS ENUM ('b' /* @renamed from=a */, 'a' /* @renamed from=b */);
+  error: "the values of enum type public.mood cannot swap their names by @renamed: 'b'"

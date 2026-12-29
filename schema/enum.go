@@ -17,10 +17,14 @@ import (
 // generateDDLsForEnumValues changes the values of an existing enum type. PostgreSQL can rename a
 // value and add one anywhere, but it can neither remove nor move one, for which the type is
 // created again. databaseName is the name that the type has before this run.
-func (g *Generator) generateDDLsForEnumValues(current, desired *Type, databaseName QualifiedName) []statement {
+func (g *Generator) generateDDLsForEnumValues(current, desired *Type, databaseName QualifiedName) ([]statement, error) {
 	var ddls []statement
 	values := enumLabels(current.enumValues)
 	desiredValues := enumLabels(desired.enumValues)
+	if value := renamedInCycle(desired.enumValues); value != "" {
+		// A later run could not tell whether they are renamed already
+		return nil, fmt.Errorf("the values of enum type %s cannot swap their names by @renamed: '%s'", desired.name.RawString(), value)
+	}
 
 	// A value can take the name of another one only after that one is renamed. A value whose new
 	// name stays taken was renamed by an earlier run.
@@ -50,7 +54,7 @@ func (g *Generator) generateDDLsForEnumValues(current, desired *Type, databaseNa
 			slog.Warn("An enum type is not created again to remove or reorder its values.",
 				"type", current.name.RawString(), "reason", obstacle)
 		} else {
-			return append(ddls, recreation.run()...)
+			return append(ddls, recreation.run()...), nil
 		}
 	}
 
@@ -67,7 +71,28 @@ func (g *Generator) generateDDLsForEnumValues(current, desired *Type, databaseNa
 	if recreation != nil {
 		ddls = append(ddls, skippedStatements(recreation.replaceType())...)
 	}
-	return ddls
+	return ddls, nil
+}
+
+// renamedInCycle returns a value that takes the name of a renamed one, which directly or indirectly
+// takes its own, or ""
+func renamedInCycle(values []EnumValue) string {
+	renamedFrom := map[string]string{}
+	for _, value := range values {
+		if !value.renamedFrom.IsEmpty() && value.renamedFrom.Name != value.value {
+			renamedFrom[value.value] = value.renamedFrom.Name
+		}
+	}
+	for _, value := range values {
+		from, renamed := renamedFrom[value.value]
+		for i := 0; renamed && i < len(values); i++ {
+			if from == value.value {
+				return from
+			}
+			from, renamed = renamedFrom[from]
+		}
+	}
+	return ""
 }
 
 func enumLabels(values []EnumValue) []string {
@@ -190,7 +215,7 @@ func (r *enumRecreation) prepare(values []string) string {
 		return ""
 	}
 
-	recreation := database.PostgresTypeRecreation{Type: r.databaseName}
+	recreation := database.PostgresTypeRecreation{Type: r.databaseName, Reordered: r.reordered}
 	for _, value := range values {
 		if !slices.Contains(desiredValues, value) {
 			recreation.RemovedValues = append(recreation.RemovedValues, value)
@@ -402,7 +427,7 @@ func (r *enumRecreation) castsToDesired(t *parser.ConvertType) bool {
 // plainDefault returns the default of a column without the cast of a literal, which the column
 // implies
 func plainDefault(column *Column) *DefaultDefinition {
-	if cast, ok := unwrapParenExpr(column.defaultDef.expression).(*parser.CastExpr); ok {
+	if cast, ok := unwrapParenExpr(column.defaultDef.expression).(*parser.CastExpr); ok && cast.Type.Dropped == nil {
 		if literal, ok := cast.Expr.(*parser.SQLVal); ok && literal.Type == parser.StrVal {
 			plain := *column.defaultDef
 			plain.expression = literal

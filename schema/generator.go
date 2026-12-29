@@ -3565,7 +3565,11 @@ func (g *Generator) generateDDLsForCreateType(desired *Type) ([]statement, error
 	}
 
 	if currentType != nil {
-		ddls = append(ddls, g.generateDDLsForEnumValues(currentType, desired, databaseName)...)
+		valueDDLs, err := g.generateDDLsForEnumValues(currentType, desired, databaseName)
+		if err != nil {
+			return nil, err
+		}
+		ddls = append(ddls, valueDDLs...)
 	} else {
 		// Type not found, add type.
 		ddls = append(ddls, inputStatement{statement: desired.statement})

@@ -376,14 +376,15 @@ func canonicalStorageParamInteger(s string) string {
 %left <str> '|'
 %left <str> '&'
 %left <str> SHIFT_LEFT SHIFT_RIGHT
-// PostgreSQL || (string concatenation) and custom operators bind tighter than comparison and looser
+// PostgreSQL || (string concatenation) binds tighter than comparison and looser
 // than additive, matching PostgreSQL's "any other operator" precedence tier.
 // The rule is declared at the value_expression level (not the expression level)
 // so that comparison operators — which are defined in condition rules over
 // value_expression — naturally take || as a sub-expression. Only the PG-mode
 // lexer emits CONCAT; other modes keep lexing || as OR.
-%left <str> CONCAT CUSTOM_OP
+%left <str> CONCAT
 %left <str> '+' '-'
+%left <str> CUSTOM_OP
 %left <str> '*' '/' DIV '%' MOD
 %left <str> '^'
 %left <str> AT

@@ -79,6 +79,9 @@ type Tokenizer struct {
 	mode                 ParserMode
 	peeking              bool // true when peeking ahead to avoid infinite recursion
 	lastIdentifierQuoted bool // true if the last scanned identifier was quoted
+	// postgresComments leaves # and // to operators and nests block comments, which the grammar and
+	// the splitting of a schema file do not support
+	postgresComments bool
 
 	buf     string
 	bufPos  int
@@ -842,7 +845,7 @@ func (tkn *Tokenizer) Scan() (int, string) {
 			}
 			return int(ch), ""
 		case '/':
-			if tkn.mode == ParserModePostgres {
+			if tkn.postgresComments {
 				switch tkn.lastChar {
 				case '/':
 					return tkn.scanCustomOp(ch)
@@ -866,7 +869,7 @@ func (tkn *Tokenizer) Scan() (int, string) {
 				return int(ch), ""
 			}
 		case '#':
-			if tkn.mode == ParserModePostgres {
+			if tkn.postgresComments {
 				return tkn.scanCustomOp(ch)
 			}
 			return tkn.scanCommentType1("#")
@@ -1866,6 +1869,7 @@ func CreateOrReplace(sql string, mode ParserMode) string {
 // there are others
 func PostgresSettings(sql string) (settings []string, others bool) {
 	tkn := NewTokenizer(sql, ParserModePostgres)
+	tkn.postgresComments = true
 	first, start := "", 0
 	for {
 		typ, val := tkn.scanSkippingComments()

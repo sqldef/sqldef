@@ -52,7 +52,8 @@ func (d *PostgresDatabase) prepareTypeRecreation(recreation database.PostgresTyp
 // typeRecreationObstacle finds what depends on the type, on the columns that change their type, or
 // on the row type of their tables, other than what the generator drops and what PostgreSQL
 // maintains itself. It rebuilds the indexes, checks and statistics that read the columns, unless
-// their expressions name the type.
+// their expressions name the type. In a new order, the rows may not satisfy a check or a unique
+// index, unless the generator has looked at its expression.
 //
 // An object of a parent table stands for those that its partitions inherit.
 func typeRecreationObstacle(tx *sql.Tx, recreation database.PostgresTypeRecreation) (string, error) {
@@ -104,8 +105,8 @@ WITH RECURSIVE enum AS (
 	FROM pg_depend d JOIN col ON col.changes AND d.refobjid = col.relid AND d.refobjsubid = col.attnum
 	WHERE d.refclassid = 'pg_class'::regclass
 		AND d.classid <> 'pg_statistic_ext'::regclass
-		AND NOT (d.classid = 'pg_constraint'::regclass AND d.objid IN (SELECT oid FROM pg_constraint WHERE contype IN ('p', 'u', 'n', 'c')))
-		AND NOT (d.classid = 'pg_class'::regclass AND d.objid IN (SELECT indexrelid FROM pg_index))
+		AND NOT (d.classid = 'pg_constraint'::regclass AND d.objid IN (SELECT oid FROM pg_constraint WHERE contype IN ('p', 'u', 'n') OR contype = 'c' AND NOT $7))
+		AND NOT (d.classid = 'pg_class'::regclass AND d.objid IN (SELECT indexrelid FROM pg_index WHERE NOT $7 OR NOT indisunique OR indexprs IS NULL AND indpred IS NULL))
 	UNION
 	SELECT d.classid, d.objid, d.objsubid
 	FROM col JOIN pg_type t ON col.changes AND t.typrelid = col.relid
@@ -138,7 +139,8 @@ SELECT reason FROM (
 		AND NOT (classid = 'pg_class'::regclass AND objid IN (SELECT indexrelid FROM idx))
 	UNION ALL
 	SELECT 5, pg_describe_object('pg_class'::regclass, col.relid, col.attnum) || ' is part of a partition key.'
-	FROM col JOIN pg_partitioned_table p ON p.partrelid = col.relid AND col.attnum = ANY (p.partattrs)
+	FROM col JOIN pg_depend d ON d.classid = 'pg_class'::regclass AND d.objid = col.relid AND d.objsubid = col.attnum AND d.deptype = 'i'
+	JOIN pg_partitioned_table p ON d.refclassid = 'pg_class'::regclass AND d.refobjid = p.partrelid AND p.partrelid = col.relid
 	WHERE col.changes
 	UNION ALL
 	SELECT 6, pg_describe_object('pg_class'::regclass, def.relid, def.attnum) || ' has another default than its parent.'
@@ -193,7 +195,7 @@ LIMIT 1`
 
 	var obstacle string
 	err := tx.QueryRow(query, recreation.Type.Schema.Name, recreation.Type.Name.Name,
-		pq.Array(kinds), pq.Array(schemas), pq.Array(relations), pq.Array(names)).Scan(&obstacle)
+		pq.Array(kinds), pq.Array(schemas), pq.Array(relations), pq.Array(names), recreation.Reordered).Scan(&obstacle)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
