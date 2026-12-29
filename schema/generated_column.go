@@ -144,12 +144,28 @@ func (g *Generator) haveSameColumnType(current, desired *Column) bool {
 	return g.haveSameDataType(a, b) && g.haveSameColumnCollation(a, b)
 }
 
+// readByUnreadable returns the columns that a current generated column reads whose expression psqldef can't
+// read, and whether it is one
+func (g *Generator) readByUnreadable(table *Table, column *Column) ([]string, bool) {
+	names, ok := g.config.PostgresUnreadableGeneratedColumns[table.name.Schema.Name+"."+table.name.Name.Name+"."+column.name.Name]
+	return names, ok
+}
+
+// generatedColumnReads reports whether a current column is a generated one that reads another column
+func (g *Generator) generatedColumnReads(table *Table, column *Column, name Ident) bool {
+	if column.generated != nil {
+		return g.exprReadsColumn(column.generated.exprAST, name)
+	}
+	names, _ := g.readByUnreadable(table, column)
+	return slices.Contains(names, name.Name)
+}
+
 // readsReplacedColumn reports whether a current generated column reads a column that changes its type
 // or becomes a generated one, which PostgreSQL refuses while the generated column exists
 func (g *Generator) readsReplacedColumn(currentTable, desiredTable *Table, generated *Column) bool {
 	for _, desired := range desiredTable.columns {
 		current := g.currentColumn(currentTable, desired)
-		if current == nil || current.generated != nil || g.heldBackColumns[desired] != nil || !g.exprReadsColumn(generated.generated.exprAST, current.name) {
+		if current == nil || current.generated != nil || g.heldBackColumns[desired] != nil || !g.generatedColumnReads(currentTable, generated, current.name) {
 			continue
 		}
 		if desired.generated != nil || !g.haveSameColumnType(current, desired) {
@@ -478,7 +494,7 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table, desiredDD
 					left = append(left, currentColumn)
 					continue
 				}
-				if g.config.PostgresUnreadableGeneratedColumns[current.name.Schema.Name+"."+current.name.Name.Name+"."+currentColumn.name.Name] {
+				if _, isUnreadable := g.readByUnreadable(current, currentColumn); isUnreadable {
 					left = append(left, currentColumn)
 					g.heldBackColumns[desiredColumn] = currentColumn
 					continue
@@ -552,7 +568,7 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table, desiredDD
 		if g.config.EnableDrop {
 			for _, column := range getSortedColumns(current.columns) {
 				// A column left as it is stays, and PostgreSQL refuses the change of the column it reads
-				if !desiredCurrents[column] && column.generated != nil && g.readsReplacedColumn(current, desired, column) {
+				if !desiredCurrents[column] && g.readsReplacedColumn(current, desired, column) {
 					releases = append(releases, release{change: generatedColumnRecreate, current: column})
 				}
 			}
@@ -626,7 +642,7 @@ func (g *Generator) leaveColumnsReadBy(left []*Column, currentTable, desiredTabl
 	more := false
 	isRead := func(column *Column) bool {
 		return slices.ContainsFunc(left, func(other *Column) bool {
-			return other.generated != nil && g.exprReadsColumn(other.generated.exprAST, column.name)
+			return g.generatedColumnReads(currentTable, other, column.name)
 		})
 	}
 	desiredCurrents := map[*Column]bool{}
@@ -792,7 +808,7 @@ func (g *Generator) createdDependent(currentTable *Table, dependent database.Pos
 			return "", false
 		}
 		if dependent.ObjectType == "view column" {
-			if g.hasDesiredComment("OBJECT_COLUMN", dependent.ObjectTable.Schema, dependent.ObjectTable.Name, NewIdentWithQuoteDetected(dependent.ObjectName)) {
+			if strings.HasPrefix(dependent.Statement, "COMMENT ") && g.hasDesiredComment("OBJECT_COLUMN", dependent.ObjectTable.Schema, dependent.ObjectTable.Name, NewIdentWithQuoteDetected(dependent.ObjectName)) {
 				return "", false
 			}
 			if !slices.ContainsFunc(g.viewColumnTypes[view.definition], func(column relationColumn) bool { return isObject(column.name) }) {
@@ -825,6 +841,13 @@ func (g *Generator) createdDependent(currentTable *Table, dependent database.Pos
 					return "", false
 				}
 				return createdName(index.name, index.constraint || index.primary), true
+			}
+		}
+		if g.sameTable(currentTable.name, dependent.ObjectTable) {
+			for _, exclusion := range g.desiredTableOf(currentTable).exclusions {
+				if isObject(exclusion.constraintName) {
+					return createdName(exclusion.constraintName, true), true
+				}
 			}
 		}
 		slog.Warn("An index is dropped with a column and has no name in the schema, which loses what this statement created", "statement", strings.Replace(dependent.Statement, database.PostgresObjectNamePlaceholder, dependent.ObjectName, 1))
@@ -1135,12 +1158,13 @@ func (g *Generator) managesRelation(name QualifiedName) bool {
 
 // desiredTableOf returns the desired table that a current one becomes, or nil
 func (g *Generator) desiredTableOf(current *Table) *Table {
-	for _, desired := range g.desiredTables {
-		if g.sameTable(current.name, desired.name) {
-			return desired
+	for _, names := range g.renamedTables {
+		if g.qualifiedNamesEqual(names[0], current.name) && g.findTableByName(g.currentTables, names[1]) == nil {
+			// Another table may take the old name afterwards
+			return g.findTableByName(g.desiredTables, names[1])
 		}
 	}
-	return nil
+	return g.findTableByName(g.desiredTables, current.name)
 }
 
 // dropChecksForSetExpression drops the CHECKs that change or go away and read a generated column

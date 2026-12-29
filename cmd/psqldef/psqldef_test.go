@@ -3959,6 +3959,53 @@ func TestPsqldefAddGeneratedColumnThatReadsNamesInOtherCase(t *testing.T) {
 	}
 }
 
+func TestPsqldefRecreateGeneratedColumnOfRenamedTable(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TABLE users (id integer, g integer GENERATED ALWAYS AS (id * 2) STORED UNIQUE);")
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	schema := `CREATE TABLE users (id integer, name text);
+CREATE TABLE accounts ( -- @renamed from=users
+  id integer,
+  g integer GENERATED ALWAYS AS (id * 3) STORED UNIQUE
+);
+`
+	assertApplyOutputWithConfig(t, schema, config)
+	schema = strings.Replace(schema, " -- @renamed from=users", "", 1)
+	// The table that takes the old name comes with the next run
+	assertApplyOutputWithConfig(t, schema, config)
+	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, schema, config))
+	out, err := pgQuery(testDatabaseName, "SELECT conname FROM pg_constraint WHERE conrelid = 'accounts'::regclass AND contype = 'u'")
+	assert.NoError(t, err)
+	assert.Contains(t, out, "_g_key")
+}
+
+func TestPsqldefLeavesColumnsThatUnreadableGeneratedColumnReads(t *testing.T) {
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	// The generic parser cannot read @>, while the schema has an expression that it reads
+	t.Setenv("PSQLDEF_PARSER", "generic")
+	for _, tags := range []string{"tags json, ", ""} {
+		resetTestDatabase()
+		mustPgExec(testDatabaseName, `CREATE TABLE items (id integer, tags jsonb, vip boolean GENERATED ALWAYS AS (tags @> '{"vip": true}') STORED);`)
+		schema := "CREATE TABLE items (id bigint, " + tags + "vip boolean GENERATED ALWAYS AS (id > 0) STORED);\n"
+		assert.Equal(t, wrapWithTransaction(`ALTER TABLE "public"."items" ALTER COLUMN "id" TYPE bigint;`+"\n"), assertApplyOutputWithConfig(t, schema, config))
+		assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, schema, config))
+	}
+}
+
+func TestPsqldefRecreateGeneratedColumnWithSettingsOfExclusion(t *testing.T) {
+	resetTestDatabase()
+	schema := `CREATE TABLE items (price integer, total %s GENERATED ALWAYS AS (price) STORED, CONSTRAINT items_ex EXCLUDE USING btree (total WITH =));
+CREATE VIEW totals AS SELECT total, price FROM items;
+COMMENT ON COLUMN totals.price IS 'price';
+`
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "integer")+"ALTER TABLE items CLUSTER ON items_ex;\nALTER VIEW totals ALTER COLUMN price SET DEFAULT 7;\n")
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	output := assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "bigint"), config)
+	assert.Contains(t, output, "CLUSTER ON items_ex")
+	assert.Contains(t, output, "ALTER COLUMN price SET DEFAULT 7")
+	assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "bigint"), config)
+}
+
 func TestPsqldefHashAfterPeekedParentheses(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, "CREATE TABLE items (a integer, comment integer);\nCREATE VIEW notes AS SELECT (comment) AS c, (a # 3) AS d FROM items;\n")

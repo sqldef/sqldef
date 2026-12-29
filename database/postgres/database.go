@@ -40,7 +40,7 @@ type PostgresDatabase struct {
 	hasIndnkeyatts   *bool           // cached: whether pg_index has indnkeyatts column (PG11+)
 	defaultOpclasses map[string]bool // cached: see defaultOperatorClasses()
 	// unreadableGeneratedColumns is what the last export set, shared with the generator config
-	unreadableGeneratedColumns map[string]bool
+	unreadableGeneratedColumns map[string][]string
 	partitionTriggers          map[string]database.QualifiedName // likewise
 	foreignKeyCopies           map[string]bool                   // likewise
 }
@@ -55,7 +55,7 @@ func NewDatabase(config database.Config) (database.Database, error) {
 	return &PostgresDatabase{
 		db:                         db,
 		config:                     config,
-		unreadableGeneratedColumns: map[string]bool{},
+		unreadableGeneratedColumns: map[string][]string{},
 		partitionTriggers:          map[string]database.QualifiedName{},
 		foreignKeyCopies:           map[string]bool{},
 	}, nil
@@ -266,7 +266,9 @@ func (d *PostgresDatabase) ExportDDLs() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	d.omitUnreadableExpressions(tableNames, cache)
+	if err := d.omitUnreadableExpressions(tableNames, cache); err != nil {
+		return "", err
+	}
 	tableDDLs, err := database.ConcurrentMapFuncWithError(
 		tableNames,
 		d.config.DumpConcurrency,
@@ -1314,7 +1316,7 @@ func (d *PostgresDatabase) exportTableDDL(table string, cache *TableDDLComponent
 // omitUnreadableExpressions leaves the generation expressions out of the export that can't be read
 // back, on their own or next to the rest of the table, which would keep psqldef from handling the
 // rest of the schema
-func (d *PostgresDatabase) omitUnreadableExpressions(tableNames []string, cache *TableDDLComponentsCache) {
+func (d *PostgresDatabase) omitUnreadableExpressions(tableNames []string, cache *TableDDLComponentsCache) error {
 	clear(d.unreadableGeneratedColumns)
 	for _, table := range tableNames {
 		columns := cache.columns[table]
@@ -1345,12 +1347,18 @@ func (d *PostgresDatabase) omitUnreadableExpressions(tableNames []string, cache 
 				continue
 			}
 			exported[i].GeneratedExpr = ""
-			d.unreadableGeneratedColumns[table+"."+col.Name] = true
+			schema, name := splitTableName(table, d.GetDefaultSchema())
+			read, err := d.columnsReadByGeneratedColumn(schema, name, col.Name)
+			if err != nil {
+				return err
+			}
+			d.unreadableGeneratedColumns[table+"."+col.Name] = read
 			slog.Warn("psqldef can't read the expression of a generated column, so it leaves the column as it is",
 				"table", table, "column", col.Name, "expression", col.GeneratedExpr)
 		}
 		cache.columns[table] = exported
 	}
+	return nil
 }
 
 // canParse reports whether a statement can be read in the current parser mode

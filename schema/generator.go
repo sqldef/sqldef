@@ -498,7 +498,13 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
-			exclusionDDLs = append(exclusionDDLs, exDDLs...)
+			if settings := g.takeLateDependents(func(late lateDependent) bool {
+				return g.isLateDependentOf(late, desired.tableName, Index{name: desired.exclusion.constraintName})
+			}); len(settings) > 0 {
+				settledIndexDDLs = append(append(settledIndexDDLs, exDDLs...), settings...)
+			} else {
+				exclusionDDLs = append(exclusionDDLs, exDDLs...)
+			}
 		case *AddPolicy:
 			policyDDLs, err := g.generateDDLsForCreatePolicy(desired.tableName, desired.policy, "CREATE POLICY", ddl.Statement())
 			if err != nil {

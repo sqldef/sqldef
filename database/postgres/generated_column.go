@@ -321,6 +321,25 @@ func (d *PostgresDatabase) generatedColumnLimits(table QualifiedName, column str
 	`, name, column).Scan(&limits.OtherReaders, &limits.PartitionDependents, &limits.PartitionIndexes, &limits.OwnsSequence, &limits.InRowType, &limits.Unvalidated)
 }
 
+func (d *PostgresDatabase) columnsReadByGeneratedColumn(schema, table, column string) ([]string, error) {
+	var names []string
+	err := d.db.QueryRow(`
+		SELECT ARRAY(
+			SELECT DISTINCT r.attname::text
+			FROM pg_namespace n
+			JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = $2
+			JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = $3
+			JOIN pg_attrdef def ON def.adrelid = c.oid AND def.adnum = a.attnum
+			JOIN pg_depend d ON d.classid = 'pg_attrdef'::regclass AND d.objid = def.oid AND d.refclassid = 'pg_class'::regclass AND d.refobjid = c.oid
+				OR d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.objsubid = a.attnum AND d.refclassid = 'pg_class'::regclass AND d.refobjid = c.oid
+			JOIN pg_attribute r ON r.attrelid = c.oid AND r.attnum = d.refobjsubid AND r.attnum > 0 AND r.attnum <> a.attnum
+			WHERE n.nspname = $1
+			ORDER BY 1
+		)
+	`, schema, table, column).Scan(pq.Array(&names))
+	return names, err
+}
+
 func (d *PostgresDatabase) queryNames(query string, args ...any) ([]QualifiedName, error) {
 	rows, err := d.db.Query(query, args...)
 	if err != nil {
