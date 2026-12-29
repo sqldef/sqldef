@@ -1105,3 +1105,25 @@ RecreateGeneratedColumnReferencedByCommentedConstraint:
     ALTER TABLE public.items ADD COLUMN code text COLLATE "C" GENERATED ALWAYS AS (lower(name)) STORED UNIQUE;
     ALTER TABLE public.refs ADD CONSTRAINT refs_fkey FOREIGN KEY (code) REFERENCES public.items (code);
     COMMENT ON CONSTRAINT refs_fkey ON public.refs IS 'by key';
+
+RecreateGeneratedColumnWithCommentedInlineCheck:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (
+      price integer,
+      total integer GENERATED ALWAYS AS (price * 2) STORED CONSTRAINT items_total_check CHECK (total > 1)
+    );
+    COMMENT ON CONSTRAINT items_total_check ON items IS 'more than one';
+  desired: |
+    CREATE TABLE items (
+      price integer,
+      total bigint GENERATED ALWAYS AS (price * 2) STORED
+    );
+  up: |
+    ALTER TABLE public.items DROP COLUMN total;
+    ALTER TABLE public.items ADD COLUMN total bigint GENERATED ALWAYS AS (price * 2) STORED;
+  down: |
+    ALTER TABLE public.items DROP COLUMN total;
+    ALTER TABLE public.items ADD COLUMN total integer GENERATED ALWAYS AS (price * 2) STORED;
+    ALTER TABLE public.items ADD CONSTRAINT items_total_check CHECK (total > 1);
+    COMMENT ON CONSTRAINT items_total_check ON public.items IS 'more than one';

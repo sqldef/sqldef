@@ -264,6 +264,22 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table) ([]statem
 				continue
 			}
 			change := g.postgresGeneratedColumnChange(current, desired, currentColumn, desiredColumn)
+			if change != generatedColumnUnchanged && g.config.PostgresGeneratedColumnLimits != nil {
+				limits, err := g.config.PostgresGeneratedColumnLimits(current.name, currentColumn.name.Name)
+				if err != nil {
+					return nil, err
+				}
+				if change == generatedColumnSetExpression && limits.NoVirtualSetExpression && desiredColumn.generated.generatedType == GeneratedTypeVirtual {
+					change = generatedColumnRecreate
+				}
+				// PostgreSQL drops the column of both tables at once, while the schema has two of them
+				if change != generatedColumnSetExpression && slices.ContainsFunc(limits.Relatives, func(relative QualifiedName) bool { return g.findTableByName(g.currentTables, relative) != nil }) {
+					slog.Warn("psqldef leaves a generated column as it is, as another table inherits it or has it inherited",
+						"table", current.name.RawString(), "column", currentColumn.name.Name)
+					g.heldBackColumns[desiredColumn] = currentColumn
+					continue
+				}
+			}
 			releases = append(releases, release{change, currentColumn, desiredColumn})
 		}
 	}
@@ -355,7 +371,11 @@ func (g *Generator) releaseUnreadDependents(currentTable, desiredTable *Table, c
 			continue
 		}
 		var statement statement = rawStatement(dependent.Statement)
-		if slices.Contains(g.releasedDependents, statement) {
+		released := &g.releasedDependents
+		if dependent.Late {
+			released = &g.releasedLateDependents
+		}
+		if slices.Contains(*released, statement) {
 			// Another column that is created again has it too
 			continue
 		}
@@ -375,7 +395,7 @@ func (g *Generator) releaseUnreadDependents(currentTable, desiredTable *Table, c
 			slog.Warn("A column is dropped and created again with another type, which loses what this statement created", "statement", dependent.Statement)
 			continue
 		}
-		g.releasedDependents = append(g.releasedDependents, statement)
+		*released = append(*released, statement)
 	}
 	return nil
 }
@@ -658,6 +678,9 @@ func (g *Generator) dropChecksForSetExpression(currentTable, desiredTable *Table
 func (g *Generator) forgetColumn(table *Table, column *Column) {
 	isColumn := func(name Ident) bool { return g.identsEqual(name, column.name) }
 	delete(table.columns, column.name.Name)
+	if column.check != nil {
+		g.forgetComments("OBJECT_CONSTRAINT", table.name, column.check.constraintName)
+	}
 	for name, other := range util.CanonicalMapIter(table.columns) {
 		if other.check != nil && g.exprReadsColumn(other.check.definition, column.name) {
 			unchecked := *other

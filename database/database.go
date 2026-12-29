@@ -103,6 +103,9 @@ type GeneratorConfig struct {
 	// False in offline mode and when the server version cannot be determined.
 	PostgresSetExpression bool
 
+	// PostgreSQL-specific: returns what restricts the changes to a generated column. Nil in offline mode.
+	PostgresGeneratedColumnLimits func(table QualifiedName, column string) (PostgresGeneratedColumnLimits, error)
+
 	// PostgreSQL-specific: returns what PostgreSQL drops along with a column and psqldef does not
 	// create again itself. Nil in offline mode.
 	PostgresColumnDependents func(table QualifiedName, column string) ([]PostgresColumnDependent, error)
@@ -117,12 +120,21 @@ type GeneratorConfig struct {
 	PostgresUnreadableGeneratedColumns map[string]bool
 }
 
+type PostgresGeneratedColumnLimits struct {
+	// NoVirtualSetExpression is set where PostgreSQL has no SET EXPRESSION for a virtual column
+	NoVirtualSetExpression bool
+	// Relatives are the tables that inherit the column from the table or the other way around,
+	// partitions aside
+	Relatives []QualifiedName
+}
+
 // PostgresColumnDependent is a statement that brings back what is dropped with a column
 type PostgresColumnDependent struct {
 	Statement string
 	Grantee   string   // of a privilege on a column that psqldef may manage
 	Columns   []string // of the table, that the statement reads
 	OfType    bool     // The statement only suits the type that the column has
+	Late      bool     // The statement needs what is created after the columns
 
 	// The object that the statement changes, if psqldef creates it: a trigger, a policy or an index
 	ObjectType  string

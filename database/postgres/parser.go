@@ -43,6 +43,8 @@ const (
 type PostgresParser struct {
 	parser database.GenericParser
 	mode   PsqldefParserMode
+	// keepsCasts keeps the casts that are dropped where expressions are compared without PostgreSQL
+	keepsCasts bool
 }
 
 func NewParser() PostgresParser {
@@ -90,6 +92,9 @@ func (p PostgresParser) Parse(sql string) ([]database.DDLStatement, error) {
 		// This is expected during the migration period as the generic parser
 		// may not support all PostgreSQL features yet.
 		slog.Warn("Generic parser failed on full SQL, using pgquery fallback", "error", err.Error())
+		if statements, ok := p.parseEachStatement(sql); ok {
+			return statements, nil
+		}
 		return p.parsePgquery(sql)
 	}
 
@@ -100,11 +105,6 @@ func (p PostgresParser) Parse(sql string) ([]database.DDLStatement, error) {
 func (p PostgresParser) parsePgquery(sql string) ([]database.DDLStatement, error) {
 	result, err := go_pgquery.Parse(sql)
 	if err != nil {
-		if p.mode == PsqldefParserModeAuto {
-			if statements, ok := p.parseEachStatement(sql); ok {
-				return statements, nil
-			}
-		}
 		return nil, err
 	}
 
@@ -170,8 +170,8 @@ func (p PostgresParser) parsePgquery(sql string) ([]database.DDLStatement, error
 	return statements, nil
 }
 
-// parseEachStatement parses statements where neither parser takes all of them, such as one with a
-// VIRTUAL generated column, which pgquery does not know, next to one that only pgquery does
+// parseEachStatement parses statements with pgquery only where the generic parser does not take them,
+// so that one of them does not change how the others are read, nor needs pgquery to take them all
 func (p PostgresParser) parseEachStatement(sql string) ([]database.DDLStatement, bool) {
 	scanned, err := go_pgquery.Scan(sql)
 	if err != nil {
@@ -967,7 +967,7 @@ func (p PostgresParser) parseExpr(stmt *pgquery.Node) (parser.Expr, error) {
 		if err != nil {
 			return nil, err
 		}
-		if shouldDeleteTypeCast(node.TypeCast.Arg, columnType) {
+		if !p.keepsCasts && shouldDeleteTypeCast(node.TypeCast.Arg, columnType) {
 			// Like the generic parser, keep the cast dropped from a string literal
 			if val, ok := expr.(*parser.SQLVal); ok && val.Type == parser.StrVal {
 				val.DroppedCast = p.castType(node.TypeCast.TypeName, columnType)
@@ -1512,7 +1512,9 @@ func (p PostgresParser) parseColumnDef(columnDef *pgquery.ColumnDef, tableName p
 		case pgquery.ConstrType_CONSTR_ATTR_IMMEDIATE:
 			foreignKey.ConstraintOptions.InitiallyDeferred = false
 		case pgquery.ConstrType_CONSTR_GENERATED:
-			expr, err := p.parseExpr(constraint.RawExpr)
+			withCasts := p
+			withCasts.keepsCasts = true
+			expr, err := withCasts.parseExpr(constraint.RawExpr)
 			if err != nil {
 				return nil, nil, err
 			}

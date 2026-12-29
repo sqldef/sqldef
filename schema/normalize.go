@@ -2186,9 +2186,16 @@ func normalizeComparisonExpr(e *parser.ComparisonExpr, mode GeneratorMode, recur
 	left := recur(e.Left, mode)
 	right := recur(e.Right, mode)
 	op := normalizeOperator(e.Operator, mode)
-	if e.Escape != nil && !forComparison {
-		// Only the keyword LIKE takes an ESCAPE
-		op = e.Operator
+	escape := recur(e.Escape, mode)
+	if e.Escape != nil && mode == GeneratorModePostgres {
+		if forComparison {
+			// PostgreSQL stores x LIKE y ESCAPE z as x ~~ like_escape(y, z)
+			right = &parser.FuncExpr{Name: parser.NewIdent("like_escape", false), Exprs: parser.SelectExprs{&parser.AliasedExpr{Expr: right}, &parser.AliasedExpr{Expr: escape}}}
+			escape = nil
+		} else {
+			// Only the keyword LIKE takes an ESCAPE
+			op = e.Operator
+		}
 	}
 	anyFlag := e.Any
 	allFlag := e.All
@@ -2285,7 +2292,7 @@ func normalizeComparisonExpr(e *parser.ComparisonExpr, mode GeneratorMode, recur
 		Operator: op,
 		Left:     left,
 		Right:    right,
-		Escape:   recur(e.Escape, mode),
+		Escape:   escape,
 		All:      allFlag,
 		Any:      anyFlag,
 	}

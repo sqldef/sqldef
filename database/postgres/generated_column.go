@@ -102,6 +102,46 @@ func isInvalidExpression(err error) bool {
 	return class == "22" || class == "3F" || class == "42"
 }
 
+// generatedColumnLimits returns what restricts the changes to a generated column
+func (d *PostgresDatabase) generatedColumnLimits(table QualifiedName, column string) (database.PostgresGeneratedColumnLimits, error) {
+	var limits database.PostgresGeneratedColumnLimits
+	name := pq.QuoteIdentifier(table.Schema.Name) + "." + pq.QuoteIdentifier(table.Name.Name)
+	if err := d.db.QueryRow(`
+		WITH RECURSIVE tables AS (
+			SELECT $1::regclass::oid AS oid
+			UNION
+			SELECT i.inhrelid
+			FROM pg_inherits i
+			JOIN tables t ON t.oid = i.inhparent
+		)
+		SELECT EXISTS (SELECT 1 FROM pg_constraint c JOIN tables t ON t.oid = c.conrelid WHERE c.contype = 'c')
+			OR EXISTS (SELECT 1 FROM pg_publication_rel p JOIN tables t ON t.oid = p.prrelid)
+	`, name).Scan(&limits.NoVirtualSetExpression); err != nil {
+		return limits, err
+	}
+	rows, err := d.db.Query(`
+		SELECT n.nspname, c.relname
+		FROM pg_inherits i
+		JOIN pg_class c ON c.oid = CASE WHEN i.inhrelid = $1::regclass THEN i.inhparent ELSE i.inhrelid END AND NOT c.relispartition
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = $2 AND NOT a.attisdropped
+		WHERE $1::regclass IN (i.inhrelid, i.inhparent)
+		ORDER BY 1, 2
+	`, name, column)
+	if err != nil {
+		return limits, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var schema, relative string
+		if err := rows.Scan(&schema, &relative); err != nil {
+			return limits, err
+		}
+		limits.Relatives = append(limits.Relatives, QualifiedName{Schema: NewIdentWithQuoteDetected(schema), Name: NewIdentWithQuoteDetected(relative)})
+	}
+	return limits, rows.Err()
+}
+
 // columnDependents returns what PostgreSQL drops along with a column and the schema that psqldef reads
 // does not have
 func (d *PostgresDatabase) columnDependents(table QualifiedName, column string) ([]database.PostgresColumnDependent, error) {
@@ -146,13 +186,21 @@ func (d *PostgresDatabase) columnDependents(table QualifiedName, column string) 
 			JOIN pg_statistic_ext s ON d.classid = 'pg_statistic_ext'::regclass AND s.oid = d.objid
 			JOIN pg_namespace n ON n.oid = s.stxnamespace
 		), statements (rank, depth, classid, objid, statement, grantee, of_type, object_type, object_table, object_name) AS (
-			SELECT 1, depth, 'pg_constraint'::regclass, oid, format('ALTER TABLE %s ADD CONSTRAINT %I %s', conrelid::regclass, conname, pg_get_constraintdef(oid)), '', false, '', 0::oid, ''
+			SELECT CASE WHEN contype = 'f' THEN 9 ELSE 1 END, depth, 'pg_constraint'::regclass, oid, format('ALTER TABLE %s ADD CONSTRAINT %I %s', conrelid::regclass, conname, pg_get_constraintdef(oid)), '', false, '', 0::oid, ''
 			FROM constraints
 			WHERE depth > 0 AND conparentid = 0 AND coninhcount = 0
 			UNION ALL
 			SELECT 2, depth, 'pg_class'::regclass, indexrelid, pg_get_indexdef(indexrelid), '', false, '', 0, ''
 			FROM indexes
 			WHERE depth > 0 AND conoid IS NULL AND NOT EXISTS (SELECT 1 FROM pg_inherits h WHERE h.inhrelid = indexrelid)
+			UNION ALL
+			SELECT 3, depth, 'pg_constraint'::regclass, oid, format('COMMENT ON CONSTRAINT %I ON %s IS %L', conname, conrelid::regclass, obj_description(oid, 'pg_constraint')), '', false, '', 0, ''
+			FROM constraints
+			WHERE depth > 0 AND contype <> 'f' AND obj_description(oid, 'pg_constraint') IS NOT NULL
+			UNION ALL
+			SELECT 3, depth, 'pg_class'::regclass, indexrelid, format('COMMENT ON INDEX %s IS %L', indexrelid::regclass, obj_description(indexrelid, 'pg_class')), '', false, '', 0, ''
+			FROM indexes
+			WHERE depth > 0 AND obj_description(indexrelid, 'pg_class') IS NOT NULL
 			UNION ALL
 			SELECT 3, 0, 'pg_statistic_ext'::regclass, oid, pg_get_statisticsobjdef(oid), '', false, '', 0, ''
 			FROM statistics
@@ -192,7 +240,11 @@ func (d *PostgresDatabase) columnDependents(table QualifiedName, column string) 
 			FROM columns
 			WHERE depth > 0 AND col_description(oid, attnum) IS NOT NULL
 			UNION ALL
-			SELECT 9, i.depth, 'pg_class'::regclass, i.indexrelid, format('ALTER TABLE %s %s %I', i.indrelid::regclass, mark.name, i.relname), '', false,
+			SELECT 10, depth, 'pg_constraint'::regclass, oid, format('COMMENT ON CONSTRAINT %I ON %s IS %L', conname, conrelid::regclass, obj_description(oid, 'pg_constraint')), '', false, '', 0, ''
+			FROM constraints
+			WHERE depth > 0 AND contype = 'f' AND obj_description(oid, 'pg_constraint') IS NOT NULL
+			UNION ALL
+			SELECT 10, i.depth, 'pg_class'::regclass, i.indexrelid, format('ALTER TABLE %s %s %I', i.indrelid::regclass, mark.name, i.relname), '', false,
 				CASE WHEN i.depth = 0 THEN 'index' ELSE '' END, i.indrelid, i.relname::text
 			FROM indexes i, (VALUES ('REPLICA IDENTITY USING INDEX'), ('CLUSTER ON')) mark (name)
 			WHERE CASE mark.name WHEN 'CLUSTER ON' THEN i.indisclustered ELSE i.indisreplident END
@@ -208,7 +260,7 @@ func (d *PostgresDatabase) columnDependents(table QualifiedName, column string) 
 			JOIN pg_policy p ON d.classid = 'pg_policy'::regclass AND p.oid = d.objid
 			WHERE obj_description(p.oid, 'pg_policy') IS NOT NULL
 		)
-		SELECT s.statement, s.grantee, s.of_type, s.object_type, COALESCE(n.nspname, ''), COALESCE(o.relname, ''), s.object_name, ARRAY(
+		SELECT s.statement, s.grantee, s.of_type, s.rank >= 9, s.object_type, COALESCE(n.nspname, ''), COALESCE(o.relname, ''), s.object_name, ARRAY(
 			SELECT DISTINCT a.attname::text
 			FROM pg_depend d
 			JOIN tables t ON t.oid = d.refobjid
@@ -231,7 +283,7 @@ func (d *PostgresDatabase) columnDependents(table QualifiedName, column string) 
 	for rows.Next() {
 		var dependent database.PostgresColumnDependent
 		var schema, name string
-		if err := rows.Scan(&dependent.Statement, &dependent.Grantee, &dependent.OfType, &dependent.ObjectType, &schema, &name, &dependent.ObjectName, pq.Array(&dependent.Columns)); err != nil {
+		if err := rows.Scan(&dependent.Statement, &dependent.Grantee, &dependent.OfType, &dependent.Late, &dependent.ObjectType, &schema, &name, &dependent.ObjectName, pq.Array(&dependent.Columns)); err != nil {
 			return nil, err
 		}
 		dependent.ObjectTable = QualifiedName{Schema: NewIdentWithQuoteDetected(schema), Name: NewIdentWithQuoteDetected(name)}

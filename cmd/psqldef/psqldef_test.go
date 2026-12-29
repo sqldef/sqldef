@@ -3034,16 +3034,24 @@ CREATE TRIGGER items_total AFTER UPDATE ON items FOR EACH ROW WHEN (NEW.total > 
 	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "integer GENERATED ALWAYS AS (price * 2)")+`
 ALTER TABLE items DISABLE TRIGGER items_total;
 CREATE INDEX items_1_total ON items_1 (total);
+COMMENT ON INDEX items_1_total IS 'an index';
+ALTER TABLE items_1 ADD CONSTRAINT items_1_key UNIQUE (total);
+CREATE TABLE refs (total bigint);
+ALTER TABLE refs ADD CONSTRAINT refs_fkey FOREIGN KEY (total) REFERENCES items_1 (total);
 ALTER TABLE items_1 ADD CONSTRAINT items_1_check CHECK (total >= 0);
+COMMENT ON CONSTRAINT items_1_check ON items_1 IS 'a check';
 CREATE STATISTICS items_stats ON price, total FROM items;
 GRANT SELECT (total) ON items TO PUBLIC;
 COMMENT ON COLUMN items_1.total IS 'it''s the total';
 `)
-	desired := fmt.Sprintf(schema, "bigint GENERATED ALWAYS AS (price * 3)")
+	desired := fmt.Sprintf(schema, "bigint GENERATED ALWAYS AS (price * 3)") + "CREATE TABLE refs (total bigint, CONSTRAINT refs_fkey FOREIGN KEY (total) REFERENCES items_1 (total));\n"
 	output := assertApplyOutputWithConfig(t, desired, database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true})
 	for _, statement := range []string{
 		"ALTER TABLE items_1 ADD CONSTRAINT items_1_check CHECK ((total >= 0));",
 		"CREATE INDEX items_1_total ON public.items_1 USING btree (total);",
+		"COMMENT ON INDEX items_1_total IS 'an index';",
+		"ALTER TABLE items_1 ADD CONSTRAINT items_1_key UNIQUE (total);",
+		"COMMENT ON CONSTRAINT items_1_check ON items_1 IS 'a check';",
 		"CREATE STATISTICS public.items_stats ON price, total FROM items;",
 		"GRANT SELECT (total) ON TABLE items TO PUBLIC;",
 		"COMMENT ON COLUMN items_1.total IS 'it''s the total';",
@@ -3104,6 +3112,46 @@ CREATE TRIGGER items_price AFTER UPDATE ON items FOR EACH ROW EXECUTE FUNCTION l
 `
 	mustPgExec(testDatabaseName, schema)
 	assertApplyOutputWithEnableDrop(t, schema+"CREATE TRIGGER items_price AFTER UPDATE ON items_1 FOR EACH ROW EXECUTE FUNCTION log_price();\n", nothingModified)
+}
+
+func TestPsqldefPgqueryReadsOnlyStatementsThatNeedIt(t *testing.T) {
+	resetTestDatabase()
+	t.Setenv("PSQLDEF_PARSER", "")
+	// pgquery reads neither the default nor the partition as the generic parser does
+	schema := `CREATE SEQUENCE s;
+CREATE TABLE logs (d date) PARTITION BY RANGE (d);
+CREATE TABLE logs_2020 PARTITION OF logs FOR VALUES FROM ('2020-01-01') TO ('2021-01-01');
+CREATE TABLE counters (x integer DEFAULT nextval('s'));
+CREATE TABLE docs (
+  j jsonb,
+  n integer,
+  t text%s
+);
+`
+	generated := `,
+  a text GENERATED ALWAYS AS (j -> 'a' ->> 'b') STORED,
+  b text GENERATED ALWAYS AS (CASE WHEN j @> '{}' THEN (-5)::text ELSE (n + 1)::text END) STORED,
+  c text GENERATED ALWAYS AS (CASE WHEN j @> '{}' THEN 5::text ELSE t END) STORED`
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, generated))
+	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, generated), nothingModified)
+	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, ""), wrapWithTransaction(`ALTER TABLE "public"."docs" DROP COLUMN "c";
+ALTER TABLE "public"."docs" DROP COLUMN "b";
+ALTER TABLE "public"."docs" DROP COLUMN "a";
+`))
+	assertApplyOutputWithConfig(t, fmt.Sprintf(schema, generated), database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true})
+	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, generated), nothingModified)
+}
+
+func TestPsqldefLeavesInheritedGeneratedColumn(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, `
+		CREATE TABLE items (price integer, total integer GENERATED ALWAYS AS (price * 2) STORED);
+		CREATE TABLE old_items () INHERITS (items);
+	`)
+	schema := `CREATE TABLE items (price integer, total bigint GENERATED ALWAYS AS (price * 3) STORED);
+CREATE TABLE old_items (price integer, total bigint GENERATED ALWAYS AS (price * 3) STORED);
+`
+	assertApplyOutputWithEnableDrop(t, schema, nothingModified)
 }
 
 func TestPsqldefTimestampConstantsInServerTimeZone(t *testing.T) {

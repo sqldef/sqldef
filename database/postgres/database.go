@@ -80,6 +80,7 @@ func (d *PostgresDatabase) SetGeneratorConfig(config database.GeneratorConfig) {
 			"date_part_is_extract_alias", config.PostgresDatePartIsExtractAlias,
 		)
 	}
+	config.PostgresGeneratedColumnLimits = d.generatedColumnLimits
 	config.PostgresColumnDependents = d.columnDependents
 	config.PostgresIsSameGenerationExpression = d.isSameGenerationExpression
 	d.generatorConfig = config

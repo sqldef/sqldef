@@ -119,8 +119,9 @@ type Generator struct {
 	releasedForeignKeys []statement
 
 	// releasedDependents bring back what the schema does not have and PostgreSQL drops with a column to
-	// recreate, from generateDDLs on
-	releasedDependents []statement
+	// recreate. The late ones need the indexes, the constraints, the triggers or the policies.
+	releasedDependents     []statement
+	releasedLateDependents []statement
 	// sameGenerationExpressions caches whether desired generated columns have their current expressions
 	sameGenerationExpressions map[*Generated]bool
 	// heldBackColumns are the current columns, by the desired ones, that keep their generation
@@ -595,6 +596,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	ddls = append(ddls, createExtensionDDLs...)
 	ddls = append(ddls, createSchemaDDLs...)
 	ddls = append(ddls, interDDLs...)
+	ddls = append(ddls, g.releasedDependents...)
 	ddls = append(ddls, viewDDLs...)
 	ddls = append(ddls, viewTriggerDDLs...)
 	ddls = append(ddls, metadataDDLs...)
@@ -607,7 +609,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	ddls = append(ddls, g.releasedForeignKeys...)
 	ddls = append(ddls, exclusionDDLs...)
 	ddls = append(ddls, constraintCommentDDLs...)
-	ddls = append(ddls, g.releasedDependents...)
+	ddls = append(ddls, g.releasedLateDependents...)
 
 	// Clean up obsoleted triggers BEFORE dropping tables
 	// Triggers must be dropped before their associated tables to avoid "relation does not exist" errors
