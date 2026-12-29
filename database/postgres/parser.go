@@ -975,9 +975,10 @@ func (p PostgresParser) parseExpr(stmt *pgquery.Node) (parser.Expr, error) {
 		}, nil
 	case *pgquery.Node_ColumnRef:
 		field := node.ColumnRef.Fields[len(node.ColumnRef.Fields)-1] // Ignore table name for easy comparison
-		return &parser.ColName{
-			Name: database.NewIdentWithQuoteDetected(field.Node.(*pgquery.Node_String_).String_.Sval),
-		}, nil
+		name := database.NewIdentWithQuoteDetected(field.Node.(*pgquery.Node_String_).String_.Sval)
+		// Without quotes, it would be the function
+		name.Quoted = name.Quoted || parser.IsPostgresValueKeyword(name.Name)
+		return &parser.ColName{Name: name}, nil
 	case *pgquery.Node_FuncCall:
 		var exprs parser.SelectExprs
 

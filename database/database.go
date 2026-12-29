@@ -118,6 +118,9 @@ type GeneratorConfig struct {
 	// PostgreSQL-specific: the generated columns, as schema.table.column, whose expression psqldef
 	// can't read. They are exported as regular columns and left as they are.
 	PostgresUnreadableGeneratedColumns map[string]bool
+	// PostgresForeignKeyCopies has the copies of foreign keys for the partitions of the tables they are
+	// between, as schema.table.constraint, which PostgreSQL adds and drops along with the foreign keys
+	PostgresForeignKeyCopies map[string]bool
 	// PostgresPartitionTriggers has the copies of triggers of partitioned tables on their partitions,
 	// as schema.table.trigger, which the export leaves out, with the table that each comes from
 	PostgresPartitionTriggers map[string]QualifiedName

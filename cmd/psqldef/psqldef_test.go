@@ -3604,6 +3604,65 @@ CREATE TRIGGER items_touch AFTER UPDATE ON items FOR EACH ROW WHEN (abs(NEW."Tot
 	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, "bigint"), nothingModified)
 }
 
+func TestPsqldefLeavesColumnThatLeftAndOtherColumnsRead(t *testing.T) {
+	resetTestDatabase()
+	schema := `CREATE TABLE items (
+  id integer PRIMARY KEY,
+  price %s,
+  owner integer GENERATED ALWAYS AS (price * 2) STORED,
+  total integer GENERATED ALWAYS AS (price + 1) STORED
+);
+CREATE SEQUENCE numbers;
+`
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "integer")+"ALTER SEQUENCE numbers OWNED BY items.owner;\n")
+	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, "bigint"), nothingModified)
+}
+
+func TestPsqldefPgqueryReadsColumnNamedUser(t *testing.T) {
+	resetTestDatabase()
+	schema := `CREATE TABLE owners (id integer PRIMARY KEY);
+CREATE TABLE items (
+  owner_id integer REFERENCES owners ON DELETE CASCADE,
+  "user" text,
+  g boolean GENERATED ALWAYS AS ("user" = 'x') STORED
+);
+`
+	mustPgExec(testDatabaseName, schema)
+	t.Setenv("PSQLDEF_PARSER", "")
+	assertApplyOutputWithEnableDrop(t, schema, nothingModified)
+}
+
+func TestPsqldefSetExpressionReferencedInPartitionedTable(t *testing.T) {
+	if strings.HasPrefix(mustGetServerVersion(), "13.") {
+		t.Skip("PostgreSQL 13 has no generated columns in partitions")
+	}
+	schema := `CREATE TABLE items (id integer, price integer, total integer GENERATED ALWAYS AS (price * %d) STORED, UNIQUE (id, total)) PARTITION BY LIST (id);
+CREATE TABLE items_1 PARTITION OF items FOR VALUES IN (1);
+CREATE TABLE refs (id integer, total integer, %sFOREIGN KEY (id, total) REFERENCES items (id, total));
+`
+	for _, name := range []string{"", "CONSTRAINT refs_items "} {
+		resetTestDatabase()
+		mustPgExec(testDatabaseName, fmt.Sprintf(schema, 2, name))
+		config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+		assertApplyOutputWithConfig(t, fmt.Sprintf(schema, 3, name), config)
+		assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, 3, name), config))
+	}
+}
+
+func TestPsqldefLeavesGeneratedColumnWithFunctionOfView(t *testing.T) {
+	if version, _, _ := strings.Cut(mustGetServerVersion(), "."); version >= "17" {
+		t.Skip("PostgreSQL 17 has SET EXPRESSION, which leaves the views")
+	}
+	resetTestDatabase()
+	schema := `CREATE TABLE items (price integer, total integer GENERATED ALWAYS AS (price * 2) STORED);
+CREATE VIEW totals AS SELECT total FROM items;
+CREATE VIEW all_totals AS SELECT total FROM totals;
+CREATE FUNCTION get_totals() RETURNS SETOF all_totals LANGUAGE sql STABLE AS $$ SELECT total FROM items $$;
+`
+	mustPgExec(testDatabaseName, schema)
+	assertApplyOutputWithEnableDrop(t, strings.Replace(schema, "price * 2", "price * 3", 1), nothingModified)
+}
+
 func TestPsqldefLeavesInheritedGeneratedColumn(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, `

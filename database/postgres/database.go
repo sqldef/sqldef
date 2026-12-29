@@ -42,6 +42,7 @@ type PostgresDatabase struct {
 	// unreadableGeneratedColumns is what the last export set, shared with the generator config
 	unreadableGeneratedColumns map[string]bool
 	partitionTriggers          map[string]database.QualifiedName // likewise
+	foreignKeyCopies           map[string]bool                   // likewise
 }
 
 func NewDatabase(config database.Config) (database.Database, error) {
@@ -56,6 +57,7 @@ func NewDatabase(config database.Config) (database.Database, error) {
 		config:                     config,
 		unreadableGeneratedColumns: map[string]bool{},
 		partitionTriggers:          map[string]database.QualifiedName{},
+		foreignKeyCopies:           map[string]bool{},
 	}, nil
 }
 
@@ -66,6 +68,7 @@ func (d *PostgresDatabase) SetGeneratorConfig(config database.GeneratorConfig) {
 	config.PostgresDefaultOperatorClasses = d.defaultOpclasses
 	config.PostgresUnreadableGeneratedColumns = d.unreadableGeneratedColumns
 	config.PostgresPartitionTriggers = d.partitionTriggers
+	config.PostgresForeignKeyCopies = d.foreignKeyCopies
 	config.PostgresDatePartIsExtractAlias = false
 	config.PostgresSetExpression = false
 	var serverVersionNum int
@@ -2147,7 +2150,8 @@ func (d *PostgresDatabase) getForeignDefsForTables(tableNames []string) (map[str
 		c.condeferrable AS deferrable,
 		c.condeferred AS initially_deferred,
 		%s AS period,
-		c.confmatchtype = 'f' AS match_full
+		c.confmatchtype = 'f' AS match_full,
+		c.conparentid <> 0 AS is_copy
 	FROM pg_constraint      AS c
 	INNER JOIN pg_namespace AS nc ON nc.oid = c.connamespace
 	INNER JOIN pg_class     AS r1 ON r1.oid = c.conrelid
@@ -2183,14 +2187,18 @@ func (d *PostgresDatabase) getForeignDefsForTables(tableNames []string) (map[str
 		deferrable, initiallyDeferred, period, matchFull                                                                   bool
 	}
 
+	clear(d.foreignKeyCopies)
 	constraints := make(map[identifier]constraint)
 
 	for rows.Next() {
 		var constraintSchema, tableSchema, constraintName, tableName, columnName, foreignTableSchema, foreignTableName, foreignColumnName, foreignUpdateRule, foreignDeleteRule string
-		var deferrable, initiallyDeferred, period, matchFull bool
-		err = rows.Scan(&constraintSchema, &tableSchema, &constraintName, &tableName, &columnName, &foreignTableSchema, &foreignTableName, &foreignColumnName, &foreignUpdateRule, &foreignDeleteRule, &deferrable, &initiallyDeferred, &period, &matchFull)
+		var deferrable, initiallyDeferred, period, matchFull, isCopy bool
+		err = rows.Scan(&constraintSchema, &tableSchema, &constraintName, &tableName, &columnName, &foreignTableSchema, &foreignTableName, &foreignColumnName, &foreignUpdateRule, &foreignDeleteRule, &deferrable, &initiallyDeferred, &period, &matchFull, &isCopy)
 		if err != nil {
 			return nil, err
+		}
+		if isCopy {
+			d.foreignKeyCopies[tableSchema+"."+tableName+"."+constraintName] = true
 		}
 		key := identifier{
 			constraintSchema: constraintSchema,

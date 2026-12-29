@@ -204,15 +204,37 @@ func (d *PostgresDatabase) generatedColumnLimits(table QualifiedName, column str
 			SELECT i.inhrelid
 			FROM pg_inherits i
 			JOIN columns c ON c.oid = i.inhparent
+		), views AS (
+			SELECT r.ev_class AS oid
+			FROM columns c
+			JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = $2 AND NOT a.attisdropped
+			JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.refclassid = 'pg_class'::regclass AND d.refobjid = a.attrelid AND d.refobjsubid = a.attnum
+			JOIN pg_rewrite r ON r.oid = d.objid AND r.rulename = '_RETURN'
+			UNION
+			SELECT r.ev_class
+			FROM views v
+			JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.refclassid = 'pg_class'::regclass AND d.refobjid = v.oid
+			JOIN pg_rewrite r ON r.oid = d.objid AND r.rulename = '_RETURN'
+		), read AS (
+			SELECT 'pg_class'::regclass AS classid, a.attrelid AS objid, a.attnum::int AS objsubid
+			FROM columns c
+			JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = $2 AND NOT a.attisdropped
+			UNION ALL
+			SELECT 'pg_class'::regclass, oid, NULL FROM views
+			UNION ALL
+			SELECT 'pg_type'::regclass, t.oid, NULL
+			FROM views v
+			JOIN pg_type row ON row.typrelid = v.oid
+			JOIN pg_type t ON t.oid IN (row.oid, row.typarray)
 		)
 		SELECT EXISTS (
 			SELECT 1
-			FROM columns c
-			JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = $2 AND NOT a.attisdropped
-			JOIN pg_depend d ON d.refclassid = 'pg_class'::regclass AND d.refobjid = a.attrelid AND d.refobjsubid = a.attnum
-			WHERE d.deptype = 'n' AND d.classid NOT IN ('pg_class'::regclass, 'pg_rewrite'::regclass, 'pg_constraint'::regclass,
+			FROM read r
+			JOIN pg_depend d ON d.refclassid = r.classid AND d.refobjid = r.objid AND d.refobjsubid = COALESCE(r.objsubid, d.refobjsubid)
+			WHERE d.deptype = 'n' AND r.classid = 'pg_type'::regclass
+				OR d.deptype = 'n' AND d.classid NOT IN ('pg_class'::regclass, 'pg_rewrite'::regclass, 'pg_constraint'::regclass,
 				'pg_trigger'::regclass, 'pg_policy'::regclass, 'pg_statistic_ext'::regclass, 'pg_attrdef'::regclass)
-				OR d.classid = 'pg_rewrite'::regclass AND EXISTS (SELECT 1 FROM pg_rewrite r WHERE r.oid = d.objid AND r.rulename <> '_RETURN')
+				OR d.classid = 'pg_rewrite'::regclass AND EXISTS (SELECT 1 FROM pg_rewrite rule WHERE rule.oid = d.objid AND rule.rulename <> '_RETURN')
 		), EXISTS (
 			SELECT 1
 			FROM columns c
