@@ -59,6 +59,10 @@ func (d *PostgresDatabase) SetGeneratorConfig(config database.GeneratorConfig) {
 		d.defaultOpclasses = map[string]bool{}
 	}
 	config.PostgresDefaultOperatorClasses = d.defaultOpclasses
+	config.PostgresIsSameMaterializedView = d.isSameMaterializedView
+	config.PostgresViewDependents = d.viewDependents
+	config.PostgresIsUnpopulated = d.isUnpopulated
+	config.PostgresViewAttributes = d.viewAttributes
 	config.PostgresDatePartIsExtractAlias = false
 	var serverVersionNum int
 	if err := d.db.QueryRow("SHOW server_version_num").Scan(&serverVersionNum); err != nil {
@@ -566,11 +570,6 @@ func (d *PostgresDatabase) partitionChildTables() ([]string, error) {
 	return ddls, nil
 }
 
-var (
-	suffixSemicolon = regexp.MustCompile(`;$`)
-	spaces          = regexp.MustCompile(`[ ]+`)
-)
-
 func (d *PostgresDatabase) views() ([]string, error) {
 	if d.config.SkipView {
 		return []string{}, nil
@@ -695,10 +694,7 @@ func (d *PostgresDatabase) materializedViews() ([]string, error) {
 		if d.config.TargetSchema != nil && !slices.Contains(d.config.TargetSchema, schema) {
 			continue
 		}
-		definition = strings.TrimSpace(definition)
-		definition = strings.ReplaceAll(definition, "\n", " ")
-		definition = suffixSemicolon.ReplaceAllString(definition, "")
-		definition = spaces.ReplaceAllString(definition, " ")
+		definition = strings.TrimSuffix(strings.TrimSpace(definition), ";")
 		ddls = append(
 			ddls, fmt.Sprintf(
 				"CREATE MATERIALIZED VIEW %s.%s AS %s;", d.quoteIdentifierIfNeeded(schema), d.quoteIdentifierIfNeeded(name), definition,

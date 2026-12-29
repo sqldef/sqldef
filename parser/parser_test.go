@@ -1,6 +1,7 @@
 package parser
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -2784,12 +2785,187 @@ func TestReplaceViewName(t *testing.T) {
 	}
 }
 
+func TestMaterializedViewQuery(t *testing.T) {
+	for _, tc := range []struct{ sql, expected string }{
+		{`CREATE MATERIALIZED VIEW v AS SELECT 1 AS "with no data"`, `SELECT 1 AS "with no data"`},
+		{`CREATE MATERIALIZED VIEW s."as" AS WITH a AS (SELECT 'x  y') SELECT * FROM a WITH NO DATA`, `WITH a AS (SELECT 'x  y') SELECT * FROM a`},
+		{"CREATE /* AS */ MATERIALIZED VIEW IF NOT EXISTS v AS\n-- c\nSELECT 1 -- d\nWITH DATA", "-- c\nSELECT 1"},
+	} {
+		if got := MaterializedViewQuery(tc.sql, ParserModePostgres); got != tc.expected {
+			t.Errorf("MaterializedViewQuery(%q) = %q, want %q", tc.sql, got, tc.expected)
+		}
+	}
+}
+
+func TestNameAt(t *testing.T) {
+	const sql = `SELECT "B", 'b'::s.NewE`
+	for _, tc := range []struct {
+		at, name string
+		literal  bool
+		replaced string
+	}{
+		{`s.`, "newe", false, `SELECT "B", 'b'::s.x`},
+		{`'b'`, "b", true, `SELECT "B", x::s.NewE`},
+		{`"B"`, "B", false, `SELECT x, 'b'::s.NewE`},
+	} {
+		name, literal, index := NameAt(sql, ParserModePostgres, strings.Index(sql, tc.at))
+		if name != tc.name || literal != tc.literal {
+			t.Errorf("NameAt(%q) = %q, %v, want %q, %v", tc.at, name, literal, tc.name, tc.literal)
+		}
+		if got := ReplaceToken(sql, ParserModePostgres, index, "x"); got != tc.replaced {
+			t.Errorf("ReplaceToken(%q) = %q, want %q", tc.at, got, tc.replaced)
+		}
+	}
+}
+
+func TestMaterializedViewQueryWithHashOperator(t *testing.T) {
+	query := "SELECT j #>> '{a}', a # 1, j #- '{b}'\nFROM t"
+	if got := MaterializedViewQuery("CREATE MATERIALIZED VIEW mv AS "+query+" WITH NO DATA", ParserModePostgres); got != query {
+		t.Errorf("got %s, want %s", got, query)
+	}
+}
+
+func TestReplaceQualifiers(t *testing.T) {
+	sql := `SELECT "S".t.id, s.t.id, x.t, 's.t', s.t(1) FROM s . T, s.u, "S".t`
+	expected := `SELECT "S".t.id, tmp.t.id, x.t, 'tmp.t', s.t(1) FROM tmp . T, s.u, "S".t`
+	got := ReplaceQualifiers(sql, ParserModePostgres, "tmp", func(schema, name string) bool { return schema == "s" && name == "t" })
+	if got != expected {
+		t.Errorf("got %s, want %s", got, expected)
+	}
+}
+
+func TestIsUsedAsAlias(t *testing.T) {
+	for sql, expected := range map[string]bool{
+		"SELECT s.t.id FROM s.t":       false,
+		"SELECT s.t FROM s.t AS s":     true,
+		"SELECT s.t FROM public.s":     true,
+		"SELECT 's' FROM s.t":          false,
+		`SELECT "S".t FROM s.t AS "S"`: false,
+	} {
+		if got := IsUsedAsAlias(sql, ParserModePostgres, "s"); got != expected {
+			t.Errorf("%s: got %t", sql, got)
+		}
+	}
+}
+
+func TestStorageOptions(t *testing.T) {
+	for sql, expected := range map[string][]string{
+		"CREATE VIEW v AS SELECT security_barrier FROM t WHERE x = 'fillfactor'":                                    nil,
+		"CREATE VIEW v (security_barrier) WITH (security_invoker) AS SELECT 1":                                      {"security_invoker"},
+		"CREATE MATERIALIZED VIEW v WITH (toast.autovacuum_enabled = false, FillFactor = 50) AS SELECT 1":           {"toast.autovacuum_enabled", "fillfactor"},
+		"CREATE VIEW v AS WITH fillfactor (tablespace) AS (SELECT 1) SELECT tablespace FROM fillfactor":             nil,
+		"CREATE INDEX i ON tablespace USING btree (fillfactor) WITH (deduplicate_items = off) WHERE tablespace = 1": {"deduplicate_items"},
+		"CREATE INDEX i ON t (lower(x)) INCLUDE (y) TABLESPACE fast":                                                {"tablespace"},
+	} {
+		if got := StorageOptions(sql, ParserModePostgres); !slices.Equal(got, expected) {
+			t.Errorf("%s: got %q, want %q", sql, got, expected)
+		}
+	}
+}
+
+func TestWithIndexOption(t *testing.T) {
+	for sql, expected := range map[string]string{
+		"CREATE INDEX i ON t (x)":                                    "CREATE INDEX i ON t (x) WITH (o = '1')",
+		"CREATE INDEX i ON t (lower(x)) -- c":                        "CREATE INDEX i ON t (lower(x)) WITH (o = '1') -- c",
+		"CREATE INDEX i ON t (x) INCLUDE (y) WHERE x > 1":            "CREATE INDEX i ON t (x) INCLUDE (y) WITH (o = '1') WHERE x > 1",
+		"CREATE INDEX i ON tablespace (x) TABLESPACE s WHERE x > 1":  "CREATE INDEX i ON tablespace (x) WITH (o = '1') TABLESPACE s WHERE x > 1",
+		"CREATE INDEX i ON t (x) WITH (fillfactor = 50) WHERE x > 1": "CREATE INDEX i ON t (x) WITH (o = '1', fillfactor = 50) WHERE x > 1",
+	} {
+		if got := WithIndexOption(sql, "o = '1'", ParserModePostgres); got != expected {
+			t.Errorf("got %s, want %s", got, expected)
+		}
+	}
+}
+
+func TestReplaceCurrentTime(t *testing.T) {
+	sql := `SELECT now(), 'now'::timestamptz, 'Today 10:00'::timestamp, 'nowhere'`
+	expected := `SELECT now(), '2001-01-01 01:01:01'::timestamptz, '2001-01-01 10:00'::timestamp, 'nowhere'`
+	if got := ReplaceCurrentTime(sql, ParserModePostgres, "2001-01-01", "01:01:01"); got != expected {
+		t.Errorf("got %s, want %s", got, expected)
+	}
+}
+
+func TestStripCommentLines(t *testing.T) {
+	for _, tc := range []struct {
+		mode          ParserMode
+		sql, expected string
+	}{
+		{ParserModePostgres, "-- it's; a\nSELECT 'a\n-- b' -- c\n--d\n;", "\nSELECT 'a\n-- b' -- c\n\n;"},
+		{ParserModePostgres, "SELECT $$\n-- a;\n$$, E'\\'\n-- b', \"\n-- c\"\n-- d", "SELECT $$\n-- a;\n$$, E'\\'\n-- b', \"\n-- c\"\n"},
+		{ParserModePostgres, "/* it's\n-- a;\n*/ SELECT 1\n-- b", "/* it's\n\n*/ SELECT 1\n"},
+		{ParserModePostgres, "SELECT 'a\n-- b", "SELECT 'a\n"},
+		{ParserModeMysql, "SELECT 'a\\'\n-- b', `c\n-- d`\n-- e", "SELECT 'a\\'\n-- b', `c\n-- d`\n"},
+		{ParserModeMysql, "/*!50003 CREATE\n-- a;\nVIEW */ v\n-- b", "/*!50003 CREATE\n\nVIEW */ v\n"},
+		{ParserModeMssql, "SELECT [it's], N'a\n-- b'\n-- c", "SELECT [it's], N'a\n-- b'\n"},
+	} {
+		if got := StripCommentLines(tc.sql, tc.mode); got != tc.expected {
+			t.Errorf("StripCommentLines(%q) = %q, want %q", tc.sql, got, tc.expected)
+		}
+	}
+}
+
+func TestDifferInQuotes(t *testing.T) {
+	for _, tc := range []struct {
+		a, b     string
+		expected bool
+	}{
+		{`SELECT "Id" FROM t`, `select "Id" from T`, false},
+		{`SELECT "Id" FROM t`, `SELECT Id FROM t`, true},
+		{`SELECT id AS Total FROM t`, `SELECT id AS "Total" FROM t`, true},
+		{`SELECT "id" FROM t`, `SELECT ID FROM t`, false},
+		{`SELECT "Id" FROM t`, `SELECT a FROM t`, false},
+		{`SELECT 'Id' FROM t`, `SELECT id FROM t`, false},
+		{`SELECT count(*) AS "Count" FROM t`, `SELECT count(*) FROM t`, false},
+		{`SELECT "Date"::date AS d FROM t`, `SELECT id::text::date AS d FROM t`, false},
+		{`SELECT "myFunc"(1)`, `SELECT myFunc(1)`, true},
+		{`SELECT 'a'::"Tier"`, `SELECT 'a'::Tier`, true},
+		{`SELECT "Group", count(*) FROM t GROUP BY "Group"`, `SELECT "Kind", count(*) FROM t GROUP BY "Kind"`, false},
+		{`SELECT status = 'a'::"Status" FROM t`, `SELECT status = 'b' FROM t`, false},
+		{`SELECT "Date"::date AS d FROM t`, `SELECT Date::date AS d FROM t`, true},
+		{`SELECT x /*! AS x */ FROM t`, `SELECT x FROM t`, false},
+	} {
+		if got := DifferInQuotes(tc.a, tc.b, ParserModePostgres); got != tc.expected {
+			t.Errorf("DifferInQuotes(%q, %q) = %v, want %v", tc.a, tc.b, got, tc.expected)
+		}
+	}
+}
+
 func TestQuoteStringEscapes(t *testing.T) {
 	for _, tc := range []struct{ in, want string }{
 		{"'a'\nb\\c\x00", `'''a''\nb\\c\0'`},
 	} {
 		if got := QuoteString(tc.in, true); got != tc.want {
 			t.Errorf("QuoteString(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestEndsTransaction(t *testing.T) {
+	for sql, expected := range map[string]bool{
+		"INSERT INTO t VALUES ('a; commit')": false,
+		"DO $$ BEGIN PERFORM 1; END $$":      false,
+		"SELECT CASE WHEN a THEN 1 END":      false,
+		"SELECT 1; /* c */ Commit; BEGIN":    true,
+		"END":                                true,
+		"CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1; END":      false,
+		"CREATE FUNCTION f() RETURNS int BEGIN ATOMIC SELECT 1; END; END": true,
+		"SAVEPOINT s; ROLLBACK WORK TO s; ROLLBACK TO SAVEPOINT s":        false,
+		"PREPARE p AS SELECT 1":   false,
+		"PREPARE TRANSACTION 'p'": true,
+	} {
+		if got := EndsTransaction(sql, ParserModePostgres); got != expected {
+			t.Errorf("EndsTransaction(%q) = %v, want %v", sql, got, expected)
+		}
+	}
+}
+
+func TestWithoutConcurrently(t *testing.T) {
+	for sql, expected := range map[string]string{
+		"CREATE UNIQUE INDEX concurrently i ON t (a)": "CREATE UNIQUE INDEX i ON t (a)",
+		`CREATE INDEX "concurrently" ON t (a)`:        `CREATE INDEX "concurrently" ON t (a)`,
+	} {
+		if got := WithoutConcurrently(sql, ParserModePostgres); got != expected {
+			t.Errorf("WithoutConcurrently(%q) = %q, want %q", sql, got, expected)
 		}
 	}
 }

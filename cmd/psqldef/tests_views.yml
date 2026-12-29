@@ -2721,3 +2721,700 @@ ChangeViewByRegroupingAndOr:
     CREATE OR REPLACE VIEW v AS SELECT id FROM t WHERE x AND a <> 1 OR b <> 2;
   down: |
     CREATE OR REPLACE VIEW v AS SELECT id FROM t WHERE x AND (a, b) <> (1, 2);
+
+ChangeMaterializedViewDefinition:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id bigint, a int);
+    CREATE MATERIALIZED VIEW mv AS SELECT id, a FROM t;
+    CREATE UNIQUE INDEX mv_id_idx ON mv USING btree (id);
+  desired: |
+    CREATE TABLE t (id bigint, a int);
+    CREATE MATERIALIZED VIEW mv AS SELECT id, a FROM t WHERE a > 1;
+    CREATE UNIQUE INDEX mv_id_idx ON mv USING btree (id);
+  up: |
+    DROP MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mv AS SELECT id, a FROM t WHERE a > 1;
+    CREATE UNIQUE INDEX mv_id_idx ON public.mv USING btree (id);
+  down: |
+    DROP MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mv AS SELECT id, a FROM t;
+    CREATE UNIQUE INDEX mv_id_idx ON public.mv USING btree (id);
+
+ChangeMaterializedViewDefinitionIsHeldBackWithoutEnableDrop:
+  legacy_ignore_quotes: false
+  enable_drop: false
+  current: |
+    CREATE TABLE t (id bigint, a int);
+    CREATE MATERIALIZED VIEW mv AS SELECT id, a FROM t;
+    CREATE UNIQUE INDEX mv_id_idx ON mv USING btree (id);
+  desired: |
+    CREATE TABLE t (id bigint, a int);
+    CREATE MATERIALIZED VIEW mv AS SELECT id, a FROM t WHERE a > 1;
+    CREATE UNIQUE INDEX mv_id_idx ON mv USING btree (id);
+  up: |
+    -- Skipped: DROP MATERIALIZED VIEW public.mv;
+    -- Skipped: CREATE MATERIALIZED VIEW mv AS SELECT id, a FROM t WHERE a > 1;
+  down: ""
+
+ChangeMaterializedViewDefinitionRecreatesDependents:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id bigint, a int);
+    CREATE MATERIALIZED VIEW mv AS SELECT id, a FROM t;
+    CREATE VIEW v AS SELECT id FROM mv;
+    CREATE MATERIALIZED VIEW mw AS SELECT id FROM v;
+    CREATE INDEX mw_id_idx ON mw USING btree (id);
+  desired: |
+    CREATE TABLE t (id bigint, a int);
+    CREATE MATERIALIZED VIEW mv AS SELECT id, a FROM t WHERE a > 1;
+    CREATE VIEW v AS SELECT id FROM mv;
+    CREATE MATERIALIZED VIEW mw AS SELECT id FROM v;
+    CREATE INDEX mw_id_idx ON mw USING btree (id);
+  up: |
+    DROP MATERIALIZED VIEW public.mw;
+    DROP VIEW public.v;
+    DROP MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mv AS SELECT id, a FROM t WHERE a > 1;
+    CREATE VIEW v AS SELECT id FROM mv;
+    CREATE MATERIALIZED VIEW mw AS SELECT id FROM v;
+    CREATE INDEX mw_id_idx ON public.mw USING btree (id);
+  down: |
+    DROP MATERIALIZED VIEW public.mw;
+    DROP VIEW public.v;
+    DROP MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mv AS SELECT id, a FROM t;
+    CREATE VIEW v AS SELECT id FROM mv;
+    CREATE MATERIALIZED VIEW mw AS SELECT id FROM v;
+    CREATE INDEX mw_id_idx ON public.mw USING btree (id);
+
+ChangeViewToMaterializedView:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id bigint);
+    CREATE VIEW v AS SELECT id FROM t;
+  desired: |
+    CREATE TABLE t (id bigint);
+    CREATE MATERIALIZED VIEW v AS SELECT id FROM t;
+  up: |
+    DROP VIEW public.v;
+    CREATE MATERIALIZED VIEW v AS SELECT id FROM t;
+  down: |
+    DROP MATERIALIZED VIEW public.v;
+    CREATE VIEW v AS SELECT id FROM t;
+
+ChangeMaterializedViewGroupByFromInputToOutputColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (a int);
+    CREATE MATERIALIZED VIEW mv AS SELECT a % 2 AS a, count(*) AS c FROM t GROUP BY a;
+  desired: |
+    CREATE TABLE t (a int);
+    CREATE MATERIALIZED VIEW mv AS SELECT a % 2 AS a, count(*) AS c FROM t GROUP BY 1;
+  up: |
+    DROP MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mv AS SELECT a % 2 AS a, count(*) AS c FROM t GROUP BY 1;
+  down: |
+    DROP MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mv AS SELECT a % 2 AS a, count(*) AS c FROM t GROUP BY a;
+
+MaterializedViewWithStarOverTableWithColumnAddedInTheMiddle:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (a int, c int);
+    CREATE MATERIALIZED VIEW mv AS SELECT * FROM t;
+  desired: |
+    CREATE TABLE t (a int, b int, c int);
+    CREATE MATERIALIZED VIEW mv AS SELECT * FROM t;
+
+MaterializedViewsWithStars:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE users (id bigint, name text, tags text[]);
+    CREATE TABLE posts (id bigint, user_id bigint, title text);
+    CREATE VIEW v AS SELECT id, name FROM users;
+    CREATE MATERIALIZED VIEW over_view AS SELECT * FROM v;
+    CREATE MATERIALIZED VIEW over_join AS SELECT u.*, p.title FROM users u JOIN posts p ON p.user_id = u.id;
+    CREATE MATERIALIZED VIEW over_using AS SELECT * FROM users JOIN posts USING (id);
+    CREATE MATERIALIZED VIEW over_natural_join AS SELECT * FROM v NATURAL JOIN posts;
+    CREATE MATERIALIZED VIEW over_function AS SELECT * FROM users u, unnest(u.tags) AS tag;
+    CREATE MATERIALIZED VIEW over_ctes AS WITH a(x, y) AS (SELECT id, name FROM users), b AS (SELECT * FROM a WHERE x > 1) SELECT * FROM b;
+    CREATE MATERIALIZED VIEW over_recursive_cte AS WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT r.n + 1 FROM r WHERE r.n < 5) SELECT * FROM r;
+    CREATE MATERIALIZED VIEW in_exists AS SELECT id FROM users WHERE NOT EXISTS (SELECT * FROM posts WHERE user_id = users.id);
+
+MaterializedViewsWithRepeatedRelationNames:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE users (id bigint, name text);
+    CREATE TABLE posts (id bigint, user_id bigint);
+    CREATE MATERIALIZED VIEW in_where AS SELECT id FROM users WHERE id IN (SELECT users.id FROM users JOIN posts ON posts.user_id = users.id);
+    CREATE MATERIALIZED VIEW in_from AS SELECT x.id FROM (SELECT id FROM users) x JOIN users ON users.id = x.id;
+    CREATE MATERIALIZED VIEW in_with AS WITH a AS (SELECT id FROM users) SELECT a.id FROM a JOIN users ON users.id = a.id;
+    CREATE MATERIALIZED VIEW aliased AS SELECT id FROM users u WHERE EXISTS (SELECT 1 FROM posts p WHERE p.user_id = u.id AND EXISTS (SELECT 1 FROM posts p JOIN users u ON u.id = p.user_id));
+
+MaterializedViewsWithOutputColumnReferences:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE events (id bigint, day date, created_at timestamp, name text);
+    CREATE MATERIALIZED VIEW by_name AS SELECT date_trunc('day', created_at) AS d, count(*) AS c FROM events GROUP BY d ORDER BY c DESC;
+    CREATE MATERIALIZED VIEW by_position AS SELECT date_trunc('month', day), count(*) FROM events GROUP BY 1 ORDER BY 2 DESC, 1;
+    CREATE MATERIALIZED VIEW by_shadowed_name AS SELECT lower(name) AS name FROM events ORDER BY name;
+    CREATE MATERIALIZED VIEW by_distinct_on AS SELECT DISTINCT ON (n) lower(name) AS n, id FROM events ORDER BY n, id;
+    CREATE MATERIALIZED VIEW by_union AS SELECT id AS z FROM events UNION ALL SELECT id FROM events ORDER BY z;
+
+MaterializedViewsWithConstantsPostgresqlRewrites:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE t (id bigint, n int, name varchar(20), created_at timestamp, tz timestamptz, j jsonb);
+    CREATE MATERIALIZED VIEW timestamps AS SELECT id FROM t WHERE created_at BETWEEN '2024-01-01' AND '2024-02-01 09:30' AND tz >= '2024-07-01' AND tz < '2024-07-02 00:00:00+09';
+    CREATE MATERIALIZED VIEW intervals AS SELECT created_at + '90 minutes' AS later FROM t;
+    CREATE MATERIALIZED VIEW jsonbs AS SELECT COALESCE(j, '{"bb":[1,2],"a":"x"}') AS j FROM t;
+    CREATE MATERIALIZED VIEW null_columns AS SELECT CASE WHEN n > 1 THEN 'a' WHEN n IS NULL THEN NULL ELSE 'b' END AS k, NULL AS x FROM t;
+    CREATE MATERIALIZED VIEW union_nulls AS SELECT id, name FROM t UNION ALL SELECT id, NULL FROM t UNION ALL SELECT NULL, NULL;
+
+MaterializedViewsWithListsPostgresqlRewrites:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE t (id bigint, n int, created_at timestamp, day date);
+    CREATE MATERIALIZED VIEW columns AS SELECT id FROM t WHERE id IN (n, 1) OR n NOT IN (id, 3, 4) OR date(created_at) IN (day, day + 1);
+    CREATE MATERIALIZED VIEW joined AS SELECT a.id FROM t a JOIN t b ON b.id = a.id AND b.n IN (1, 2) AND b.id NOT IN (a.id, a.n);
+    CREATE MATERIALIZED VIEW subquery AS SELECT id FROM t WHERE id NOT IN (SELECT n FROM t WHERE n IS NOT NULL);
+
+MaterializedViewWithScalarSubqueryInList:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE t (id bigint);
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE id IN ((SELECT 1), 2);
+
+ChangeMaterializedViewColumnQualifier:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id bigint, u_id bigint);
+    CREATE TABLE u (id bigint);
+    CREATE MATERIALIZED VIEW mv AS SELECT t.id FROM t JOIN u ON u.id = t.u_id;
+  desired: |
+    CREATE TABLE t (id bigint, u_id bigint);
+    CREATE TABLE u (id bigint);
+    CREATE MATERIALIZED VIEW mv AS SELECT u.id FROM t JOIN u ON u.id = t.u_id;
+  up: |
+    DROP MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mv AS SELECT u.id FROM t JOIN u ON u.id = t.u_id;
+  down: |
+    DROP MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mv AS SELECT t.id FROM t JOIN u ON u.id = t.u_id;
+
+ChangeMaterializedViewLiteralType:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE MATERIALIZED VIEW mv AS SELECT '1'::varchar AS x;
+  desired: |
+    CREATE MATERIALIZED VIEW mv AS SELECT '1'::text AS x;
+  up: |
+    DROP MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mv AS SELECT '1'::text AS x;
+  down: |
+    DROP MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mv AS SELECT '1'::varchar AS x;
+
+ChangeMaterializedViewToReadAddedColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id bigint);
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WITH NO DATA;
+  desired: |
+    CREATE TABLE t (id bigint, a int);
+    CREATE MATERIALIZED VIEW mv AS SELECT id, a FROM t WITH NO DATA;
+
+MaterializedViewWithListOfVarcharsAsExported:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id bigint, s varchar(10));
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE s IN ('a', 'b');
+  desired: |
+    CREATE TABLE t (id bigint, s varchar(10));
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE s::text = ANY (ARRAY['a'::character varying, 'b'::character varying]::text[]);
+  up: ""
+  down: ""
+
+RenameTableAndColumnReadByMaterializedView:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id bigint, a int);
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE a > 1;
+  desired: |
+    CREATE TABLE t2 ( -- @renamed from=t
+      id bigint,
+      b int -- @renamed from=a
+    );
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t2 WHERE b > 1;
+  up: |
+    ALTER TABLE public.t RENAME TO t2;
+    ALTER TABLE public.t2 RENAME COLUMN a TO b;
+  down: |
+    CREATE TABLE t (id bigint, a int);
+    DROP MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE a > 1;
+    DROP TABLE public.t2;
+
+AddColumnToTableNamedLikeCTEOfMaterializedView:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id bigint);
+    CREATE MATERIALIZED VIEW mv AS WITH t AS (SELECT 1 AS x) SELECT * FROM t;
+  desired: |
+    CREATE TABLE t (id bigint, b int);
+    CREATE MATERIALIZED VIEW mv AS WITH t AS (SELECT 1 AS x) SELECT * FROM t;
+  up: |
+    ALTER TABLE public.t ADD COLUMN b integer;
+  down: |
+    ALTER TABLE public.t DROP COLUMN b;
+
+MaterializedViewWithSpacesInLiteral:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE MATERIALIZED VIEW mv AS SELECT 'x  y' AS a;
+  desired: |
+    CREATE MATERIALIZED VIEW mv AS SELECT 'x y' AS a;
+  up: |
+    DROP MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mv AS SELECT 'x y' AS a;
+  down: |
+    DROP MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mv AS SELECT 'x  y' AS a;
+
+AddColumnToTableNamedLikeCTEInSubqueryOfMaterializedView:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id bigint);
+    CREATE MATERIALIZED VIEW mv AS SELECT * FROM (WITH t AS (SELECT 1 AS x) SELECT * FROM t) s;
+  desired: |
+    CREATE TABLE t (id bigint, b int);
+    CREATE MATERIALIZED VIEW mv AS SELECT * FROM (WITH t AS (SELECT 1 AS x) SELECT * FROM t) s;
+  up: |
+    ALTER TABLE public.t ADD COLUMN b integer;
+  down: |
+    ALTER TABLE public.t DROP COLUMN b;
+
+RenameTypeNamedByMaterializedView:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE olde AS ENUM ('a');
+    CREATE MATERIALIZED VIEW mv AS SELECT 'a'::olde AS a;
+  desired: |
+    CREATE TYPE newe /* @renamed from=olde */ AS ENUM ('a');
+    CREATE MATERIALIZED VIEW mv AS SELECT 'a'::newe AS a;
+
+MaterializedViewsWithIgnoredQuotes:
+  current: |
+    CREATE TABLE t ("Id" int);
+    CREATE MATERIALIZED VIEW mv AS SELECT "Id", count(*) AS c FROM t GROUP BY 1 ORDER BY 2 DESC;
+    CREATE MATERIALIZED VIEW aliased AS SELECT "Id" AS "Total" FROM t;
+  desired: |
+    CREATE TABLE t (Id int);
+    CREATE MATERIALIZED VIEW mv AS SELECT Id, count(*) AS c FROM t GROUP BY 1 ORDER BY 2 DESC;
+    CREATE MATERIALIZED VIEW aliased AS SELECT "Id" AS Total FROM t;
+  up: ""
+  down: ""
+
+RenameAndDropColumnsReadByMaterializedView:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id bigint, a int, s int);
+    CREATE MATERIALIZED VIEW mv AS SELECT id, a AS x, s FROM t;
+  desired: |
+    CREATE TABLE t (
+      id bigint,
+      b int -- @renamed from=a
+    );
+    CREATE MATERIALIZED VIEW mv AS SELECT id, b AS x FROM t;
+
+RenameColumnAndDropTableReadByMaterializedView:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id bigint, a int);
+    CREATE TABLE o (id bigint);
+    CREATE MATERIALIZED VIEW mv AS SELECT t.id FROM t JOIN o ON o.id = t.id;
+  desired: |
+    CREATE TABLE t (
+      id bigint,
+      b int -- @renamed from=a
+    );
+    CREATE MATERIALIZED VIEW mv AS SELECT id, b FROM t;
+
+ChangeTypeAndDropColumnReadByMaterializedView:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id bigint, a int, old int);
+    CREATE MATERIALIZED VIEW mv AS SELECT id, old FROM t;
+  desired: |
+    CREATE TABLE t (id bigint, a text);
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE a = 'x';
+
+ReplaceViewOverHeldBackMaterializedView:
+  legacy_ignore_quotes: false
+  enable_drop: false
+  current: |
+    CREATE TABLE t (id bigint, a int);
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t;
+    CREATE VIEW v AS SELECT id FROM mv;
+  desired: |
+    CREATE TABLE t (id bigint, a int);
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE a > 1;
+    CREATE VIEW v AS SELECT id, 1 AS c FROM mv;
+    CREATE VIEW w AS SELECT c FROM v;
+  up: |
+    -- Skipped: DROP MATERIALIZED VIEW public.mv;
+    -- Skipped: CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE a > 1;
+    CREATE OR REPLACE VIEW v AS SELECT id, 1 AS c FROM mv;
+    CREATE VIEW w AS SELECT c FROM v;
+  down: |
+    -- Skipped: DROP VIEW public.w;
+    -- Skipped: DROP VIEW public.v;
+    -- Skipped: CREATE VIEW v AS SELECT id FROM mv;
+
+ChangeMaterializedViewReadByAnotherThatFollowsRename:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id bigint, a int);
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t;
+    CREATE MATERIALIZED VIEW mx AS SELECT id FROM mv;
+  desired: |
+    CREATE TABLE t (
+      id bigint,
+      b int -- @renamed from=a
+    );
+    CREATE MATERIALIZED VIEW mx AS SELECT id, b FROM t;
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE id > 1;
+
+RenameColumnToNameThatMaterializedViewReadsElsewhere:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE a (id bigint, old text);
+    CREATE TABLE b (id bigint, name text);
+    CREATE MATERIALIZED VIEW mv AS SELECT id, name AS n FROM b;
+  desired: |
+    CREATE TABLE a (
+      id bigint,
+      name text -- @renamed from=old
+    );
+    CREATE TABLE b (id bigint, name text);
+    CREATE MATERIALIZED VIEW mv AS SELECT id, name AS n FROM b;
+  up: |
+    ALTER TABLE public.a RENAME COLUMN old TO name;
+  down: |
+    ALTER TABLE public.a ADD COLUMN old text;
+    ALTER TABLE public.a DROP COLUMN name;
+
+RenameColumnThatMaterializedViewOutputs:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id bigint, a int);
+    CREATE MATERIALIZED VIEW mv AS SELECT id, a FROM t;
+    CREATE MATERIALIZED VIEW aliased AS SELECT id, a AS a FROM t;
+    CREATE MATERIALIZED VIEW casted AS SELECT id, a::text FROM t;
+    CREATE INDEX i ON mv USING btree (a);
+  desired: |
+    CREATE TABLE t (
+      id bigint,
+      b int -- @renamed from=a
+    );
+    CREATE MATERIALIZED VIEW mv AS SELECT id, b FROM t;
+    CREATE MATERIALIZED VIEW aliased AS SELECT id, b AS b FROM t;
+    CREATE MATERIALIZED VIEW casted AS SELECT id, b::text FROM t;
+    CREATE INDEX i ON mv USING btree (b);
+
+ViewsWithCommentLikeLineInLiteral:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE MATERIALIZED VIEW mv AS SELECT 'a
+    -- b; c' AS x, $$d
+    -- e;$$ AS y;
+    -- it's a comment;
+    CREATE VIEW v AS SELECT 'a
+    -- b; c' AS x;
+
+ChangeCommentLikeLineInLiteralOfMaterializedView:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE MATERIALIZED VIEW mv AS SELECT 'a -- b' AS x;
+  desired: |
+    CREATE MATERIALIZED VIEW mv AS SELECT 'a
+    -- b' AS x;
+  up: |
+    DROP MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mv AS SELECT 'a
+    -- b' AS x;
+  down: |
+    DROP MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mv AS SELECT 'a -- b' AS x;
+
+FunctionWithCommentLines:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE FUNCTION f() RETURNS int LANGUAGE plpgsql AS $$
+    -- it's a comment;
+    BEGIN
+      RETURN 1;
+    END;
+    $$;
+
+RenameColumnToNameThatMaterializedViewReadsInJoin:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE a (id bigint PRIMARY KEY, title text, note text);
+    CREATE TABLE b (id bigint, name text);
+    CREATE MATERIALIZED VIEW mv AS SELECT a.title AS t, b.name FROM a JOIN b ON b.id = a.id;
+    CREATE MATERIALIZED VIEW grouped AS SELECT a.id, a.title AS t, count(b.name) FROM public.a JOIN b USING (id) GROUP BY a.id;
+    CREATE MATERIALIZED VIEW changed AS SELECT a.title AS t, b.name FROM a JOIN b ON b.id = a.id;
+  desired: |
+    CREATE TABLE a2 ( -- @renamed from=a
+      id bigint PRIMARY KEY,
+      name text, -- @renamed from=title
+      note text
+    );
+    CREATE TABLE b (id bigint, name text);
+    CREATE MATERIALIZED VIEW mv AS SELECT a2.name AS t, b.name FROM a2 JOIN b ON b.id = a2.id;
+    CREATE MATERIALIZED VIEW grouped AS SELECT a2.id, a2.name AS t, count(b.name) FROM public.a2 JOIN b USING (id) GROUP BY a2.id;
+    CREATE MATERIALIZED VIEW changed AS SELECT a2.name AS t, a2.name FROM a2 JOIN b ON b.id = a2.id;
+  up: |
+    ALTER TABLE public.a RENAME TO a2;
+    ALTER TABLE public.a2 RENAME COLUMN title TO name;
+    DROP MATERIALIZED VIEW public.changed;
+    CREATE MATERIALIZED VIEW changed AS SELECT a2.name AS t, a2.name FROM a2 JOIN b ON b.id = a2.id;
+  down: |
+    CREATE TABLE a (id bigint PRIMARY KEY, title text, note text);
+    DROP MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mv AS SELECT a.title AS t, b.name FROM a JOIN b ON b.id = a.id;
+    DROP MATERIALIZED VIEW public.grouped;
+    CREATE MATERIALIZED VIEW grouped AS SELECT a.id, a.title AS t, count(b.name) FROM public.a JOIN b USING (id) GROUP BY a.id;
+    DROP MATERIALIZED VIEW public.changed;
+    CREATE MATERIALIZED VIEW changed AS SELECT a.title AS t, b.name FROM a JOIN b ON b.id = a.id;
+    DROP TABLE public.a2;
+
+RenameTypeAndEnumValueToNamesThatMaterializedViewReads:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'ok');
+    CREATE TABLE t (id bigint, feeling mood, note text);
+    CREATE MATERIALIZED VIEW mv AS SELECT feeling, note = 'unhappy' AS n FROM t WHERE feeling = 'sad'::public.mood;
+  desired: |
+    CREATE TYPE feeling AS ENUM ( -- @renamed from=mood
+      'unhappy', -- @renamed from=sad
+      'ok'
+    );
+    CREATE TABLE t (id bigint, feeling feeling, note text);
+    CREATE MATERIALIZED VIEW mv AS SELECT feeling, note = 'unhappy' AS n FROM t WHERE feeling = 'unhappy'::public.feeling;
+
+RenameEnumValuesOfSeveralTypesToNameThatMaterializedViewReads:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE mood AS ENUM ('sad', 'x');
+    CREATE TYPE grade AS ENUM ('minor', 'x');
+    CREATE TABLE t (id bigint, m mood, l grade);
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE m = 'sad' AND l <> 'minor';
+  desired: |
+    CREATE TYPE mood AS ENUM (
+      'low', -- @renamed from=sad
+      'x'
+    );
+    CREATE TYPE grade AS ENUM (
+      'low', -- @renamed from=minor
+      'x'
+    );
+    CREATE TABLE t (id bigint, m mood, l grade);
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE m = 'low' AND l <> 'low';
+  up: |
+    ALTER TYPE public.mood RENAME VALUE 'sad' TO 'low';
+    ALTER TYPE public.grade RENAME VALUE 'minor' TO 'low';
+  down: |
+    ALTER TYPE public.mood ADD VALUE 'sad';
+    ALTER TYPE public.grade ADD VALUE 'minor';
+    DROP MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE m = 'sad' AND l <> 'minor';
+
+RenameTableWithNameThatMaterializedViewReadsInAnotherSchema:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE SCHEMA s;
+    CREATE TABLE s.a (id bigint, x int);
+    CREATE TABLE public.a (id bigint, x int);
+    CREATE MATERIALIZED VIEW mv AS SELECT o.id FROM s.a o JOIN a y USING (id);
+  desired: |
+    CREATE SCHEMA s;
+    CREATE TABLE s.a2 ( -- @renamed from=a
+      id bigint,
+      x int
+    );
+    CREATE TABLE public.a (id bigint, x int);
+    CREATE MATERIALIZED VIEW mv AS SELECT o.id FROM s.a2 o JOIN a y USING (id);
+  up: |
+    ALTER TABLE s.a RENAME TO a2;
+  down: |
+    CREATE TABLE s.a (id bigint, x int);
+    DROP MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mv AS SELECT o.id FROM s.a o JOIN a y USING (id);
+    DROP TABLE s.a2;
+
+RenameColumnsOfTablesOfTheSameNameReadByMaterializedView:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE SCHEMA s;
+    CREATE TABLE public.t (id bigint, a int);
+    CREATE TABLE s.t (id bigint, a int);
+    CREATE MATERIALIZED VIEW mv AS SELECT x.a AS xa, y.a AS ya FROM public.t x JOIN s.t y USING (id);
+  desired: |
+    CREATE SCHEMA s;
+    CREATE TABLE public.t (
+      id bigint,
+      b int -- @renamed from=a
+    );
+    CREATE TABLE s.t (
+      id bigint,
+      b int -- @renamed from=a
+    );
+    CREATE MATERIALIZED VIEW mv AS SELECT x.b AS xa, y.b AS ya FROM public.t x JOIN s.t y USING (id);
+  up: |
+    ALTER TABLE public.t RENAME COLUMN a TO b;
+    ALTER TABLE s.t RENAME COLUMN a TO b;
+  down: |
+    ALTER TABLE public.t ADD COLUMN a integer;
+    ALTER TABLE s.t ADD COLUMN a integer;
+    DROP MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mv AS SELECT x.a AS xa, y.a AS ya FROM public.t x JOIN s.t y USING (id);
+    ALTER TABLE public.t DROP COLUMN b;
+    ALTER TABLE s.t DROP COLUMN b;
+
+MaterializedViewWithCurrentTimeInLiteral:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE t (id bigint, ts timestamptz, note text);
+    CREATE MATERIALIZED VIEW mv AS SELECT id, note = 'now' AS n FROM t WHERE ts > 'now'::timestamptz - interval '1 day' AND ts > 'yesterday';
+
+ChangeMaterializedViewWithCurrentTimeInLiteral:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id bigint, ts timestamptz, note text);
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE ts > 'now'::timestamptz AND note = 'now';
+  desired: |
+    CREATE TABLE t (id bigint, ts timestamptz, note text);
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE ts > 'now'::timestamptz AND note = 'today';
+  up: |
+    DROP MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE ts > 'now'::timestamptz AND note = 'today';
+  down: |
+    DROP MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE ts > 'now'::timestamptz AND note = 'now';
+
+CreateMaterializedViewWithNoDataReadByAnother:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE t (id bigint);
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WITH NO DATA;
+    CREATE VIEW v AS SELECT id FROM mv;
+    CREATE MATERIALIZED VIEW mx AS SELECT id FROM v WITH NO DATA;
+    CREATE MATERIALIZED VIEW my AS SELECT id FROM mx;
+    CREATE MATERIALIZED VIEW mz AS SELECT id FROM my WITH NO DATA;
+
+ChangeMaterializedViewAndAddWhatDependsOnIt:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id bigint);
+    CREATE MATERIALIZED VIEW status AS SELECT id FROM t;
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t;
+  desired: |
+    CREATE TABLE t (id bigint);
+    CREATE FUNCTION f() RETURNS SETOF mv LANGUAGE sql AS 'SELECT * FROM mv';
+    CREATE POLICY p ON t USING (id IN (SELECT id FROM mv));
+    CREATE POLICY q ON t USING (id IN (SELECT id FROM status));
+    CREATE MATERIALIZED VIEW status AS SELECT id FROM t WHERE id > 1;
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE id > 1;
+
+ChangeMaterializedViewToReadOneWithNoData:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id bigint);
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WITH NO DATA;
+    CREATE VIEW v AS SELECT id FROM mv;
+    CREATE MATERIALIZED VIEW mx AS SELECT id FROM t;
+  desired: |
+    CREATE TABLE t (id bigint);
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WITH NO DATA;
+    CREATE VIEW v AS SELECT id FROM mv;
+    CREATE MATERIALIZED VIEW mx AS SELECT id FROM v;
+    CREATE MATERIALIZED VIEW my AS SELECT id FROM mv;
+  up: |
+    DROP MATERIALIZED VIEW public.mx;
+    REFRESH MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mx AS SELECT id FROM v;
+    CREATE MATERIALIZED VIEW my AS SELECT id FROM mv;
+  down: |
+    DROP MATERIALIZED VIEW public.mx;
+    CREATE MATERIALIZED VIEW mx AS SELECT id FROM t;
+    DROP MATERIALIZED VIEW public.my;
+
+ChangeMaterializedViewWithNoDataReadByAnother:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE t (id bigint);
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t;
+    CREATE MATERIALIZED VIEW mx AS SELECT id FROM mv;
+  desired: |
+    CREATE TABLE t (id bigint);
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE id > 1 WITH NO DATA;
+    CREATE MATERIALIZED VIEW mx AS SELECT id FROM mv;
+  up: |
+    DROP MATERIALIZED VIEW public.mx;
+    DROP MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE id > 1 WITH NO DATA;
+    REFRESH MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mx AS SELECT id FROM mv;
+  down: |
+    DROP MATERIALIZED VIEW public.mx;
+    DROP MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t;
+    CREATE MATERIALIZED VIEW mx AS SELECT id FROM mv;
+
+ChangeMaterializedViewToNameAddedEnumValues:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TYPE e AS ENUM ('a');
+    CREATE TABLE t (id bigint, k e);
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE k = 'a';
+  desired: |
+    CREATE TYPE e AS ENUM ('a', 'it''s', 'c');
+    CREATE TABLE t (id bigint, k e DEFAULT 'c');
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE k = 'it''s';
+  up: |
+    ALTER TYPE public.e ADD VALUE 'it''s';
+    ALTER TYPE public.e ADD VALUE 'c';
+    ALTER TABLE public.t ALTER COLUMN k SET DEFAULT 'c';
+    DROP MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE k = 'it''s';
+  down: |
+    ALTER TABLE public.t ALTER COLUMN k DROP DEFAULT;
+    DROP MATERIALIZED VIEW public.mv;
+    CREATE MATERIALIZED VIEW mv AS SELECT id FROM t WHERE k = 'a';
+
+AddColumnsReadThroughStarsOfMaterializedViews:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE a (id bigint);
+    CREATE TABLE b (id bigint);
+    CREATE MATERIALIZED VIEW joined AS SELECT a.*, b.id AS b_id FROM a JOIN b ON b.id = a.id;
+    CREATE MATERIALIZED VIEW nested AS WITH x AS (SELECT * FROM a) SELECT * FROM x;
+    CREATE MATERIALIZED VIEW counted AS SELECT count(*) FROM a;
+  desired: |
+    CREATE TABLE a (id bigint, z int);
+    CREATE TABLE b (id bigint);
+    CREATE MATERIALIZED VIEW joined AS SELECT a.*, b.id AS b_id FROM a JOIN b ON b.id = a.id;
+    CREATE MATERIALIZED VIEW nested AS WITH x AS (SELECT * FROM a) SELECT * FROM x;
+    CREATE MATERIALIZED VIEW counted AS SELECT count(*) FROM a;
+    CREATE INDEX i ON joined (z);
+
+DropColumnReadByMaterializedViewWithIgnoredQuotes:
+  current: |
+    CREATE TABLE t ("Id" int, old int);
+    CREATE MATERIALIZED VIEW mv AS SELECT "Id", old FROM t;
+  desired: |
+    CREATE TABLE t ("Id" int);
+    CREATE MATERIALIZED VIEW mv AS SELECT "Id" FROM t;

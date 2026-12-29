@@ -665,6 +665,9 @@ func (p PostgresParser) parseResTarget(stmt *pgquery.ResTarget) (parser.SelectEx
 }
 
 func (p PostgresParser) parseExpr(stmt *pgquery.Node) (parser.Expr, error) {
+	if stmt == nil {
+		return nil, errors.New("an expression lacks an operand, such as the left one of -x")
+	}
 	switch node := stmt.Node.(type) {
 	case *pgquery.Node_AArrayExpr:
 		var elements parser.Exprs
@@ -785,9 +788,11 @@ func (p PostgresParser) parseExpr(stmt *pgquery.Node) (parser.Expr, error) {
 		}, nil
 	case *pgquery.Node_ColumnRef:
 		field := node.ColumnRef.Fields[len(node.ColumnRef.Fields)-1] // Ignore table name for easy comparison
-		return &parser.ColName{
-			Name: database.NewIdentWithQuoteDetected(field.Node.(*pgquery.Node_String_).String_.Sval),
-		}, nil
+		name, ok := field.Node.(*pgquery.Node_String_)
+		if !ok {
+			return nil, fmt.Errorf("a reference to a whole row is not supported: %#v", field)
+		}
+		return &parser.ColName{Name: database.NewIdentWithQuoteDetected(name.String_.Sval)}, nil
 	case *pgquery.Node_FuncCall:
 		var exprs parser.SelectExprs
 

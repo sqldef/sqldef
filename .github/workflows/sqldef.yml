@@ -114,10 +114,17 @@ jobs:
         if: matrix.pg_flavor == 'pgvector'
       - run: echo "PSQLDEF_PARSER=generic" >> $GITHUB_ENV
         if: matrix.target == 'psqldef'
+      - run: mkdir coverage-commands
       - run: make test-${{ matrix.target }}
         id: test
         env:
           GOTESTFLAGS: -count=1 -coverprofile=coverage.out -coverpkg=./...
+          # The commands that the tests run write their coverage here
+          SQLDEF_COVERDIR: ${{ github.workspace }}/coverage-commands
+      - name: Add the coverage of the commands
+        run: |
+          go tool covdata textfmt -i=coverage-commands -o coverage-commands.out
+          tail -n +2 coverage-commands.out >> coverage.out
 
       - name: Generate coverage artifact name
         id: coverage-name

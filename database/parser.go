@@ -1,7 +1,6 @@
 package database
 
 import (
-	"regexp"
 	"strings"
 	"unicode"
 
@@ -51,9 +50,7 @@ func (p GenericParser) Parse(sql string) ([]DDLStatement, error) {
 
 // splitDDLs keeps the Statement each DDL was parsed into while finding where the DDL ends.
 func (p GenericParser) splitDDLs(str string) ([]DDLStatement, error) {
-	re := regexp.MustCompilePOSIX("^--.*")
-	str = re.ReplaceAllString(str, "")
-
+	str = parser.StripCommentLines(str, p.mode)
 	ddls := strings.Split(str, ";")
 	var result []DDLStatement
 

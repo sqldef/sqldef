@@ -54,6 +54,8 @@ type Config struct {
 	TrustServerCert   bool   // Trust server certificate
 }
 
+var ErrInvalidQuery = errors.New("the query is not valid in the current schema")
+
 type GeneratorConfig struct {
 	TargetTables            []string
 	SkipTables              []string
@@ -97,6 +99,100 @@ type GeneratorConfig struct {
 	// PostgreSQL's version numbering and semantics.
 	// False in offline mode and when the server version cannot be determined.
 	PostgresDatePartIsExtractAlias bool
+
+	// PostgreSQL-specific: whether the materialized view in the database has the definition that
+	// PostgreSQL would store for the query in the current schema with the changes.
+	// The error is ErrInvalidQuery if that schema has no objects that the query reads.
+	// Nil in offline mode.
+	PostgresIsSameMaterializedView func(view QualifiedName, query string, changes SchemaChanges) (same bool, stored StoredQuery, err error)
+
+	// PostgreSQL-specific: returns the objects that depend on a view, or an error if the view cannot be
+	// dropped and created for another reason.
+	// Nil in offline mode.
+	PostgresViewDependents func(view QualifiedName) ([]ViewDependent, error)
+
+	// PostgreSQL-specific: whether a materialized view exists without data.
+	// Nil in offline mode.
+	PostgresIsUnpopulated func(view QualifiedName) bool
+
+	// PostgreSQL-specific: returns what a view has besides its definition.
+	// Nil in offline mode.
+	PostgresViewAttributes func(view QualifiedName) (ViewAttributes, error)
+
+	// PostgreSQL-specific: is told which views this run drops and creates again to change a
+	// materialized view.
+	PostgresOnRecreatedView func(view QualifiedName)
+
+	// PostgreSQL-specific: why to leave the existing materialized views as they are. Empty to change them.
+	PostgresKeepMaterializedViews string
+
+	// PostgreSQL-specific: the views whose new definitions psqldef could not read, and so has to leave as they are.
+	PostgresUnreadableViews []QualifiedName
+}
+
+// StoredQuery is what PostgreSQL makes of the query of a view
+type StoredQuery struct {
+	Definition string
+	Columns    []string
+}
+
+// ViewDependent is an object that keeps PostgreSQL from dropping a view
+type ViewDependent struct {
+	View        QualifiedName // Empty unless it is a view
+	Description string
+}
+
+type ViewAttributes struct {
+	Owner      string
+	Options    map[string]string
+	Tablespace string // Empty for the default one
+	Grants     []ViewGrant
+	// OwnerLacks are the privileges that the owner does not have
+	OwnerLacks []string
+	// TakesFromOwner is whether the role of the connection lacks privileges on what it creates
+	TakesFromOwner bool
+	// DefaultGrantees are the roles that get privileges on every new view
+	DefaultGrantees []string
+	Indexes         []string // The statements that create the indexes
+	Parts           []ViewPart
+}
+
+// ViewPart is a comment, an extended statistics object, a rule or a comment on one of these, a column default or a column privilege
+type ViewPart struct {
+	Statement string
+	IsComment bool
+	Columns   []string // The columns of the view that it needs
+	Grantee   string   // The role that it grants a privilege to, if any
+	Index     string   // The index of the view that it needs, if any
+	Option    string   // The storage option of the index that it sets, if any, or tablespace
+	AnyKind   bool     // Whether both a view and a materialized view can have it
+}
+
+// IsAssignment reports whether the statement is only what WITH (...) has for the option
+func (p ViewPart) IsAssignment() bool { return p.Option != "" && p.Option != "tablespace" }
+
+type ViewGrant struct {
+	Grantee         string
+	Privileges      []string
+	WithGrantOption bool
+}
+
+// SchemaChanges are the changes of a run that decide what the query of a view stands for
+type SchemaChanges struct {
+	// Tables are the changed tables that the view reads
+	Tables []TableChange
+	// OldTypeNames and OldEnumValues are the current names of the renamed ones, several if types of
+	// several schemas or values of several enums get the same name
+	OldTypeNames  map[string][]string
+	OldEnumValues map[string][]string
+}
+
+type TableChange struct {
+	Table          QualifiedName // The current name
+	NewName        string        // Empty unless renamed
+	RenamedColumns map[string]string
+	AddedColumns   []string
+	DroppedColumns []string
 }
 
 type ManageObjectRule struct {
@@ -302,12 +398,12 @@ func isDryRun(d Database) bool {
 	return isDryRun
 }
 
-// isCommentedOut reports whether a DDL consists only of "--" comment lines
+// IsCommentedOut reports whether a DDL consists only of "--" comment lines
 // (e.g. a statement commented out as "-- Skipped: ..."), and therefore must
 // not be executed. A multi-line statement counts only if every non-empty line
 // is a comment, so partially commented text is still executed (and fails)
 // rather than being silently ignored.
-func isCommentedOut(s string) bool {
+func IsCommentedOut(s string) bool {
 	if !strings.HasPrefix(s, "-- ") {
 		return false
 	}
@@ -321,6 +417,11 @@ func isCommentedOut(s string) bool {
 }
 
 func RunDDLs(d Database, ddls []string, beforeApply string, ddlSuffix string, logger Logger) error {
+	return RunCheckedDDLs(d, ddls, beforeApply, ddlSuffix, logger, nil)
+}
+
+// RunCheckedDDLs is RunDDLs with a check before every commit, which rolls the transaction back if it fails
+func RunCheckedDDLs(d Database, ddls []string, beforeApply string, ddlSuffix string, logger Logger, check func(*sql.Tx) error) (err error) {
 	if isDryRun(d) {
 		logger.Println("-- dry run --")
 	} else {
@@ -337,12 +438,23 @@ func RunDDLs(d Database, ddls []string, beforeApply string, ddlSuffix string, lo
 	defer conn.Close()
 
 	runner := ddlRunner{conn: conn, txQueries: d.GetTransactionQueries(), ddlSuffix: ddlSuffix, logger: logger}
+	if !isDryRun(d) {
+		runner.check = check
+	}
+	defer func() {
+		if err != nil && runner.committed {
+			err = PartlyAppliedError{err, !runner.failedOutside}
+		}
+	}()
 
 	if err := d.SetupSession(context.Background(), conn); err != nil {
 		return err
 	}
 
-	if len(beforeApply) > 0 {
+	runBeforeApply := func() error {
+		if len(beforeApply) == 0 {
+			return nil
+		}
 		if err := runner.begin(); err != nil {
 			return err
 		}
@@ -351,6 +463,13 @@ func RunDDLs(d Database, ddls []string, beforeApply string, ddlSuffix string, lo
 			runner.rollback()
 			return err
 		}
+		if parser.EndsTransaction(beforeApply, parser.ParserModePostgres) {
+			runner.committed = true
+		}
+		return nil
+	}
+	if err := runBeforeApply(); err != nil {
+		return err
 	}
 
 	// A statement is executed in the order it was generated: a later statement may depend on
@@ -361,11 +480,39 @@ func RunDDLs(d Database, ddls []string, beforeApply string, ddlSuffix string, lo
 	batcher, _ := d.(DDLBatcher)
 	// The statements before this index run one at a time, as the server ran none of them in a batch
 	sequentialUntil := 0
+	transactionStart := 0
+	commitsEnumValues := false
+	// PostgreSQL lets no statement use a value of an enum in the transaction that adds it, so the open
+	// transaction, which is rolled back, runs again with a commit after such additions
+	retry := func(err error) bool {
+		var state interface{ SQLState() string }
+		if commitsEnumValues || transactionStart == 0 && runner.committed || !errors.As(err, &state) || state.SQLState() != "55P04" || !slices.ContainsFunc(ddls[transactionStart:], enumValueAddition.MatchString) {
+			return false
+		}
+		commitsEnumValues = true
+		return true
+	}
+	// restart returns the index of the statement before the next one
+	restart := func() (int, error) {
+		sequentialUntil = 0
+		if transactionStart > 0 {
+			return transactionStart - 1, nil
+		}
+		return -1, runBeforeApply()
+	}
 	for i := 0; i < len(ddls); i++ {
 		ddl := ddls[i]
+		if commitsEnumValues && i > 0 && enumValueAddition.MatchString(ddls[i-1]) && !enumValueAddition.MatchString(ddl) {
+			if err := runner.commit(); err != nil {
+				return err
+			}
+		}
+		if runner.transaction == nil {
+			transactionStart = i
+		}
 		// A statement the generator commented out is only printed, so it must not decide
 		// whether the transaction around it stays open.
-		if isCommentedOut(ddl) {
+		if IsCommentedOut(ddl) {
 			logger.Printf("%s;\n", ddl)
 			continue
 		}
@@ -376,11 +523,17 @@ func RunDDLs(d Database, ddls []string, beforeApply string, ddlSuffix string, lo
 			}
 			if batcher != nil && i >= sequentialUntil {
 				end := i + 1
-				for end < len(ddls) && (isCommentedOut(ddls[end]) || TransactionSupported(ddls[end])) {
+				for end < len(ddls) && !(commitsEnumValues && enumValueAddition.MatchString(ddls[end-1])) && (IsCommentedOut(ddls[end]) || TransactionSupported(ddls[end])) {
 					end++
 				}
 				err := runner.execBatch(batcher, ddls[i:end])
 				if !errors.Is(err, ErrDDLsNotRun) {
+					if retry(err) {
+						if i, err = restart(); err != nil {
+							return err
+						}
+						continue
+					}
 					if err != nil {
 						return err
 					}
@@ -394,7 +547,12 @@ func RunDDLs(d Database, ddls []string, beforeApply string, ddlSuffix string, lo
 		}
 
 		if err := runner.exec(ddl); err != nil {
-			return err
+			if !retry(err) {
+				return err
+			}
+			if i, err = restart(); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -403,12 +561,24 @@ func RunDDLs(d Database, ddls []string, beforeApply string, ddlSuffix string, lo
 
 // ddlRunner executes DDLs on one connection, keeping at most one open transaction.
 type ddlRunner struct {
-	conn        *sql.Conn
-	txQueries   TransactionQueries
-	ddlSuffix   string
-	logger      Logger
-	transaction *sql.Tx
+	conn          *sql.Conn
+	txQueries     TransactionQueries
+	ddlSuffix     string
+	logger        Logger
+	transaction   *sql.Tx
+	committed     bool
+	failedOutside bool // Whether a statement failed outside a transaction
+	check         func(*sql.Tx) error
 }
+
+// PartlyAppliedError is the error of a run that has committed some of its statements
+type PartlyAppliedError struct {
+	error
+	// RolledBack is whether the statement that failed left nothing behind, unlike CREATE INDEX CONCURRENTLY
+	RolledBack bool
+}
+
+func (e PartlyAppliedError) Unwrap() error { return e.error }
 
 func (r *ddlRunner) begin() error {
 	if r.transaction != nil {
@@ -427,11 +597,18 @@ func (r *ddlRunner) commit() error {
 	if r.transaction == nil {
 		return nil
 	}
+	if r.check != nil {
+		if err := r.check(r.transaction); err != nil {
+			r.rollback()
+			return err
+		}
+	}
 	transaction := r.transaction
 	r.transaction = nil
 	if err := transaction.Commit(); err != nil {
 		return err
 	}
+	r.committed = true
 	r.logger.Printf("%s;\n", r.txQueries.Commit)
 	return nil
 }
@@ -450,7 +627,7 @@ func (r *ddlRunner) rollback() {
 func (r *ddlRunner) execBatch(batcher DDLBatcher, ddls []string) error {
 	var statements []string
 	for _, ddl := range ddls {
-		if !isCommentedOut(ddl) {
+		if !IsCommentedOut(ddl) {
 			statements = append(statements, ddl)
 		}
 	}
@@ -465,7 +642,7 @@ func (r *ddlRunner) execBatch(batcher DDLBatcher, ddls []string) error {
 			break
 		}
 		r.logger.Printf("%s;\n", ddl)
-		if !isCommentedOut(ddl) {
+		if !IsCommentedOut(ddl) {
 			r.logger.Print(r.ddlSuffix)
 			printed++
 		}
@@ -485,6 +662,9 @@ func (r *ddlRunner) exec(ddl string) error {
 		_, err = r.transaction.Exec(ddl)
 	} else {
 		_, err = r.conn.ExecContext(context.Background(), ddl)
+		// One that fails may leave something behind, such as an invalid index
+		r.committed = true
+		r.failedOutside = err != nil
 	}
 	if err != nil {
 		r.rollback()
@@ -497,6 +677,8 @@ func (r *ddlRunner) exec(ddl string) error {
 // transaction. The keyword is matched where the syntax puts it: looking for it anywhere in the
 // statement would also find it in an identifier, a string literal or a comment.
 var nonTransactionalDDL = regexp.MustCompile(`(?i)^\s*(?:CREATE(?:\s+UNIQUE)?\s+INDEX|DROP\s+INDEX)\s+(?:CONCURRENTLY|ASYNC)\b`)
+
+var enumValueAddition = regexp.MustCompile(`(?s)^ALTER TYPE .+ ADD VALUE '(.*)'$`)
 
 func TransactionSupported(ddl string) bool {
 	return !nonTransactionalDDL.MatchString(ddl)
