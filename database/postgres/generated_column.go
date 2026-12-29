@@ -126,7 +126,8 @@ func (d *PostgresDatabase) generatedColumnLimits(table QualifiedName, column str
 	`, name, column).Scan(&limits.NoVirtualSetExpression, &limits.PartitionExpressions); err != nil {
 		return limits, err
 	}
-	rows, err := d.db.Query(`
+	var err error
+	if limits.Relatives, err = d.queryNames(`
 		SELECT n.nspname, c.relname
 		FROM pg_inherits i
 		JOIN pg_class c ON c.oid = CASE WHEN i.inhrelid = $1::regclass THEN i.inhparent ELSE i.inhrelid END AND NOT c.relispartition
@@ -134,19 +135,60 @@ func (d *PostgresDatabase) generatedColumnLimits(table QualifiedName, column str
 		JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = $2 AND NOT a.attisdropped
 		WHERE $1::regclass IN (i.inhrelid, i.inhparent)
 		ORDER BY 1, 2
-	`, name, column)
-	if err != nil {
+	`, name, column); err != nil {
 		return limits, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var schema, relative string
-		if err := rows.Scan(&schema, &relative); err != nil {
-			return limits, err
-		}
-		limits.Relatives = append(limits.Relatives, QualifiedName{Schema: NewIdentWithQuoteDetected(schema), Name: NewIdentWithQuoteDetected(relative)})
+	limits.Readers, err = d.queryNames(`
+		WITH RECURSIVE columns AS (
+			SELECT $1::regclass::oid AS oid
+			UNION
+			SELECT i.inhrelid
+			FROM pg_inherits i
+			JOIN columns c ON c.oid = i.inhparent
+		), attributes AS (
+			SELECT a.attrelid, a.attnum
+			FROM columns c
+			JOIN pg_attribute a ON a.attrelid = c.oid AND a.attname = $2 AND NOT a.attisdropped
+		), views AS (
+			SELECT r.ev_class AS oid
+			FROM attributes a
+			JOIN pg_depend d ON d.refclassid = 'pg_class'::regclass AND d.refobjid = a.attrelid AND d.refobjsubid = a.attnum
+			JOIN pg_rewrite r ON d.classid = 'pg_rewrite'::regclass AND r.oid = d.objid
+			UNION
+			SELECT r.ev_class
+			FROM views v
+			JOIN pg_depend d ON d.refclassid = 'pg_class'::regclass AND d.refobjid = v.oid
+			JOIN pg_rewrite r ON d.classid = 'pg_rewrite'::regclass AND r.oid = d.objid
+		)
+		SELECT n.nspname, c.relname
+		FROM pg_class c
+		JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE c.oid IN (SELECT oid FROM views) OR EXISTS (
+			SELECT 1
+			FROM pg_constraint f
+			JOIN attributes a ON a.attrelid = f.confrelid AND a.attnum = ANY (f.confkey)
+			WHERE f.contype = 'f' AND f.conparentid = 0 AND f.conrelid = c.oid
+		)
+		ORDER BY 1, 2
+	`, name, column)
+	return limits, err
+}
+
+func (d *PostgresDatabase) queryNames(query string, args ...any) ([]QualifiedName, error) {
+	rows, err := d.db.Query(query, args...)
+	if err != nil {
+		return nil, err
 	}
-	return limits, rows.Err()
+	defer rows.Close()
+	var names []QualifiedName
+	for rows.Next() {
+		var schema, name string
+		if err := rows.Scan(&schema, &name); err != nil {
+			return nil, err
+		}
+		names = append(names, QualifiedName{Schema: NewIdentWithQuoteDetected(schema), Name: NewIdentWithQuoteDetected(name)})
+	}
+	return names, rows.Err()
 }
 
 // columnDependents returns what PostgreSQL drops along with a column and the schema that psqldef reads

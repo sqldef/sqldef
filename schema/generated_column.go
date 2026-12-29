@@ -289,18 +289,25 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table) ([]statem
 				if change == generatedColumnSetExpression && limits.NoVirtualSetExpression && desiredColumn.generated.generatedType == GeneratedTypeVirtual {
 					change = generatedColumnRecreate
 				}
+				reason := ""
 				if limits.PartitionExpressions && desiredColumn.generated != nil {
-					if g.haveSameGenerationExpression(current, desired, currentColumn, desiredColumn) {
-						// The partitions keep their expressions through a change of the type
+					reason = "a partition has an expression of its own for it"
+				} else if change == generatedColumnRecreate && slices.ContainsFunc(limits.Readers, func(reader QualifiedName) bool { return !g.managesRelation(reader) }) {
+					reason = "a table or view that psqldef doesn't manage reads it"
+				}
+				if reason != "" {
+					if currentColumn.generated != nil && desiredColumn.generated != nil && currentColumn.generated.generatedType == desiredColumn.generated.generatedType &&
+						g.haveSameGenerationExpression(current, desired, currentColumn, desiredColumn) {
+						// ALTER COLUMN TYPE changes the type alone in place
 						continue
 					}
-					slog.Warn("psqldef leaves a generated column as it is, as a partition has an expression of its own for it",
+					slog.Warn("psqldef leaves a generated column as it is, as "+reason,
 						"table", current.name.RawString(), "column", currentColumn.name.Name)
 					g.heldBackColumns[desiredColumn] = currentColumn
 					continue
 				}
-				// PostgreSQL drops the column of both tables at once, while the schema has two of them
-				if change != generatedColumnSetExpression && slices.ContainsFunc(limits.Relatives, func(relative QualifiedName) bool { return g.findTableByName(g.currentTables, relative) != nil }) {
+				// PostgreSQL changes the column of both tables at once, while the schema has two of them
+				if slices.ContainsFunc(limits.Relatives, func(relative QualifiedName) bool { return g.findTableByName(g.currentTables, relative) != nil }) {
 					slog.Warn("psqldef leaves a generated column as it is, as another table inherits it or has it inherited",
 						"table", current.name.RawString(), "column", currentColumn.name.Name)
 					g.heldBackColumns[desiredColumn] = currentColumn
@@ -649,6 +656,10 @@ func (g *Generator) releaseForeignKeysTo(table *Table, column Ident, keep func(*
 		})
 	}
 	return ddls
+}
+
+func (g *Generator) managesRelation(name QualifiedName) bool {
+	return g.findTableByName(g.currentTables, name) != nil || g.findPartitionOfByName(g.currentPartitionOfs, name) != nil || g.findViewByName(g.currentViews, name) != nil
 }
 
 // desiredTableOf returns the desired table that a current one becomes, or nil

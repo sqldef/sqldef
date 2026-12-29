@@ -3181,6 +3181,56 @@ ALTER TABLE "public"."docs" DROP COLUMN "a";
 	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, generated), nothingModified)
 }
 
+func TestPsqldefLeavesGeneratedColumnOfOneExpressionInherited(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, `
+		CREATE TABLE items (price integer, total integer GENERATED ALWAYS AS (price * 2) STORED);
+		CREATE TABLE old_items () INHERITS (items);
+	`)
+	assertApplyOutputWithEnableDrop(t, `CREATE TABLE items (price integer, total integer GENERATED ALWAYS AS (price * 3) STORED);
+CREATE TABLE old_items (price integer, total integer GENERATED ALWAYS AS (price * 2) STORED);
+`, nothingModified)
+}
+
+func TestPsqldefLeavesGeneratedColumnReadFromSkippedTable(t *testing.T) {
+	resetTestDatabase()
+	schema := "CREATE TABLE items (price integer, total %s STORED UNIQUE);\n"
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "integer GENERATED ALWAYS AS (price * 2)")+"CREATE TABLE refs (total integer REFERENCES items (total));\n")
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true, SkipTables: []string{`public\.refs`}}
+	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "bigint GENERATED ALWAYS AS (price * 3)"), config))
+	assert.Equal(t, wrapWithTransaction(`ALTER TABLE "public"."items" ALTER COLUMN "total" TYPE bigint;`+"\n"),
+		assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "bigint GENERATED ALWAYS AS (price * 2)"), config))
+}
+
+func TestPsqldefRenameWithReferencesToSkippedTable(t *testing.T) {
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true, SkipTables: []string{`public\.items`}}
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, "CREATE TABLE items (id integer PRIMARY KEY);\nCREATE TABLE refs (item integer REFERENCES items, other integer CONSTRAINT refs_other REFERENCES items (id));\n")
+	output := assertApplyOutputWithConfig(t, `CREATE TABLE new_refs ( -- @renamed from=refs
+  new_item integer REFERENCES items, -- @renamed from=item
+  other integer,
+  CONSTRAINT refs_other FOREIGN KEY (other) REFERENCES items (id)
+);
+`, config)
+	assert.Equal(t, wrapWithTransaction(`ALTER TABLE "public"."refs" RENAME TO "new_refs";
+ALTER TABLE "public"."new_refs" RENAME COLUMN "item" TO "new_item";
+`), output)
+}
+
+func TestPsqldefChangeReferencesToTableOfPastRename(t *testing.T) {
+	resetTestDatabase()
+	schema := `CREATE TABLE users (id integer PRIMARY KEY);
+CREATE TABLE accounts ( -- @renamed from=users
+  id integer PRIMARY KEY
+);
+CREATE TABLE refs (id integer, CONSTRAINT refs_id FOREIGN KEY (id) REFERENCES %s (id));
+`
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "accounts"))
+	assertApplyOutputWithEnableDrop(t, fmt.Sprintf(schema, "users"), wrapWithTransaction(`ALTER TABLE "public"."refs" DROP CONSTRAINT "refs_id";
+ALTER TABLE "public"."refs" ADD CONSTRAINT "refs_id" FOREIGN KEY ("id") REFERENCES "public"."users" ("id");
+`))
+}
+
 func TestPsqldefLeavesInheritedGeneratedColumn(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, `

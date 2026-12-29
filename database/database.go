@@ -128,6 +128,9 @@ type PostgresGeneratedColumnLimits struct {
 	// Relatives are the tables that inherit the column from the table or the other way around,
 	// partitions aside
 	Relatives []QualifiedName
+	// Readers are the tables with a foreign key to the column and the views that read it, which
+	// PostgreSQL does not drop the column with
+	Readers []QualifiedName
 }
 
 // PostgresColumnDependent is a statement that brings back what is dropped with a column

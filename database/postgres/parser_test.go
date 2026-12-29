@@ -944,7 +944,7 @@ func TestPgqueryKeepsPrecedence(t *testing.T) {
 		"NOT (a > 5 AND b > 5)":      "not (a > 5 and b > 5)",
 		"(a > 5 OR b > 5) AND a < 9": "(a > 5 or b > 5) and a < 9",
 		"(a > 5 AND b > 5) IS NULL":  "(a > 5 and b > 5) is null",
-		"a NOT IN (1, 2)":            "a <> ALL (ARRAY[1, 2])",
+		"a NOT IN (1, 2)":            "a not in (1, 2)",
 		"~(a | b)":                   "~(a | b)",
 		"-(-a)":                      "-(-a)",
 		"a ILIKE b || '%'":           "a ~~* (b || '%')",

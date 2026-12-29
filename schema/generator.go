@@ -142,7 +142,10 @@ type Generator struct {
 
 	// foreignKeysToSkippedTables are the current foreign keys, by the table that has them, that the
 	// filters leave out along with the table they reference, while the desired table may declare them
-	foreignKeysToSkippedTables map[string][]ForeignKey
+	foreignKeysToSkippedTables []*AddForeignKey
+
+	// renamedTables are the names of the tables that this run renames, before and after
+	renamedTables [][2]QualifiedName
 
 	desiredPartitionOfs []*CreatePartitionOf
 	currentPartitionOfs []*CreatePartitionOf
@@ -302,7 +305,8 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	// Build index-to-table mapping before any tables are dropped
 	generator.buildIndexToTableMap()
 	generator.sequenceUsers = sequenceUsers
-	generator.foreignKeysToSkippedTables = foreignKeysToSkippedTables
+	generator.renamedTables = generator.findRenamedTables()
+	generator.foreignKeysToSkippedTables = util.TransformSlice(foreignKeysToSkippedTables, generator.withRenamedForeignKey)
 	for _, user := range collectSequenceUsers(desiredDDLs, mode) {
 		if user.serial && generator.findSequenceByName(generator.desiredSequences, user.sequence) != nil {
 			return nil, fmt.Errorf("CREATE SEQUENCE %s declares the sequence that the serial column %s.%s creates", user.sequence.RawString(), user.table.RawString(), user.column.Name)
@@ -1838,7 +1842,12 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 	}
 
 	// Examine each foreign key
-	currentForeignKeys := slices.Concat(currentTable.foreignKeys, g.foreignKeysToSkippedTables[currentTable.name.RawString()])
+	currentForeignKeys := slices.Clone(currentTable.foreignKeys)
+	for _, add := range g.foreignKeysToSkippedTables {
+		if g.qualifiedNamesEqual(add.tableName, desired.table.name) {
+			currentForeignKeys = append(currentForeignKeys, add.foreignKey)
+		}
+	}
 	for _, desiredForeignKey := range desired.table.foreignKeys {
 		// Auto-generate constraint name if not specified
 		constraintName := desiredForeignKey.constraintName
@@ -6116,11 +6125,23 @@ func (g *Generator) isPartitionTrigger(trigger *Trigger) bool {
 
 // sameTable reports whether two names are those of one table, which this run may rename
 func (g *Generator) sameTable(a, b QualifiedName) bool {
-	renames := func(from, to QualifiedName) bool {
-		desired := g.findTableByName(g.desiredTables, to)
-		return desired != nil && !desired.renamedFrom.IsEmpty() && g.qualifiedNamesEqual(g.normalizeOldObjectName(desired.renamedFrom, to), from)
+	return g.qualifiedNamesEqual(a, b) || slices.ContainsFunc(g.renamedTables, func(names [2]QualifiedName) bool {
+		return g.qualifiedNamesEqual(names[0], a) && g.qualifiedNamesEqual(names[1], b) ||
+			g.qualifiedNamesEqual(names[0], b) && g.qualifiedNamesEqual(names[1], a)
+	})
+}
+
+func (g *Generator) findRenamedTables() [][2]QualifiedName {
+	var renamed [][2]QualifiedName
+	for _, desired := range g.desiredTables {
+		if desired.renamedFrom.IsEmpty() || g.findTableByName(g.currentTables, desired.name) != nil {
+			continue
+		}
+		if from := g.normalizeOldObjectName(desired.renamedFrom, desired.name); g.findTableByName(g.currentTables, from) != nil {
+			renamed = append(renamed, [2]QualifiedName{from, desired.name})
+		}
 	}
-	return g.qualifiedNamesEqual(a, b) || renames(a, b) || renames(b, a)
+	return renamed
 }
 
 // findType finds a type by matching both schema and name with quote-aware comparison.
@@ -8480,15 +8501,38 @@ func createdObjectNames(ddls []DDL, config database.GeneratorConfig) map[string]
 	return names
 }
 
-func collectForeignKeysToSkippedTables(ddls []DDL, config database.GeneratorConfig) map[string][]ForeignKey {
-	foreignKeys := map[string][]ForeignKey{}
+func collectForeignKeysToSkippedTables(ddls []DDL, config database.GeneratorConfig) []*AddForeignKey {
+	var foreignKeys []*AddForeignKey
 	for _, ddl := range ddls {
 		if add, ok := ddl.(*AddForeignKey); ok && skipTables([]string{add.foreignKey.referenceTableName.RawString()}, config) {
-			table := add.tableName.RawString()
-			foreignKeys[table] = append(foreignKeys[table], add.foreignKey)
+			foreignKeys = append(foreignKeys, add)
 		}
 	}
 	return foreignKeys
+}
+
+// withRenamedForeignKey returns a current foreign key as PostgreSQL has it once this run has renamed
+// its table and columns
+func (g *Generator) withRenamedForeignKey(add *AddForeignKey) *AddForeignKey {
+	current := g.findTableByName(g.currentTables, add.tableName)
+	if current == nil {
+		return add
+	}
+	desired := g.desiredTableOf(current)
+	if desired == nil {
+		return add
+	}
+	renamed := *add
+	renamed.tableName = desired.name
+	renamed.foreignKey.indexColumns = util.TransformSlice(add.foreignKey.indexColumns, func(name Ident) Ident {
+		for _, column := range desired.columns {
+			if was := g.renamedColumn(current, column); was != nil && g.identsEqual(was.name, name) {
+				return column.name
+			}
+		}
+		return name
+	})
+	return &renamed
 }
 
 func FilterTables(ddls []DDL, config database.GeneratorConfig) []DDL {
