@@ -130,6 +130,25 @@ func TestPsqldefEnumRecreationWithObjectsThatPostgresRebuilds(t *testing.T) {
 	assert.Equal(t, nothingModified, out)
 }
 
+// pgquery reads the whole schema file if the generic parser cannot read one statement
+func TestPsqldefEnumRecreationWithCastsThatPgqueryDrops(t *testing.T) {
+	t.Setenv("PSQLDEF_PARSER", "")
+	const unreadable = "CREATE TABLE z (a int) USING heap;"
+	for name, table := range map[string]string{
+		"Default": "CREATE TABLE t (m mood DEFAULT 'ok'::varchar(1)::mood);",
+		"Check":   "CREATE TABLE t (m mood, CONSTRAINT c CHECK (m::text::varchar(1) = 'o'));",
+	} {
+		t.Run(name, func(t *testing.T) {
+			resetTestDatabase()
+			mustPgExec(testDatabaseName, "CREATE TYPE mood AS ENUM ('sad', 'ok', 'o');"+table+unreadable)
+			out, warnings := applyEnumSchema(t, "CREATE TYPE mood AS ENUM ('ok', 'o');"+table+unreadable, database.GeneratorConfig{})
+			assert.Contains(t, out, "-- Skipped: CREATE TYPE")
+			assert.Contains(t, warnings, "using pgquery fallback")
+			assert.Contains(t, warnings, "may not be able to create again unchanged")
+		})
+	}
+}
+
 func TestPsqldefEnumRecreationWithSearchPath(t *testing.T) {
 	resetTestDatabase()
 	const table = "CREATE TABLE t (label text DEFAULT ('ok'::public.mood)::text); "
@@ -147,17 +166,19 @@ func TestPsqldefEnumRecreationInSecondRun(t *testing.T) {
 	const after = "CREATE TYPE mood AS ENUM ('ok');"
 	const table = "CREATE TABLE q (id bigint); CREATE TABLE people (id bigint, mood mood); CREATE UNIQUE INDEX people_ok ON people (id) WHERE mood = 'ok';"
 	tests := map[string]struct{ current, desired, first string }{
-		"ConcurrentIndexOfOtherTable": {before + table, after + table + "CREATE INDEX CONCURRENTLY q_id ON q (id);", "CREATE INDEX CONCURRENTLY q_id"},
-		"UnnamedIndexOfSameName":      {before + "CREATE TABLE a (id bigint, m mood); CREATE INDEX a_id_idx ON a (id) WHERE m = 'ok';", after + "CREATE TABLE a (id bigint, m mood); CREATE INDEX ON a (id); CREATE INDEX a_id_idx ON a (id) WHERE m = 'ok';", "CREATE INDEX ON public.a (id);"},
-		"UnnamedIndexOfOtherTable":    {before + "CREATE TABLE a (id bigint, m mood); CREATE INDEX b_id_key ON a (id) WHERE m = 'ok';", after + "CREATE TABLE b (id bigint UNIQUE); CREATE TABLE a (id bigint, m mood); CREATE INDEX b_id_key ON a (id) WHERE m = 'ok';", "CREATE TABLE b"},
-		"PrimaryKeyOfPartition":       {before + "CREATE TABLE p (id bigint NOT NULL) PARTITION BY RANGE (id); CREATE TABLE p_1 PARTITION OF p FOR VALUES FROM (0) TO (9); CREATE TABLE a (id bigint, m mood); CREATE INDEX p_1_pkey ON a (id) WHERE m = 'ok';", after + "CREATE TABLE p (id bigint NOT NULL, CONSTRAINT pk PRIMARY KEY (id)); CREATE TABLE p_1 PARTITION OF p FOR VALUES FROM (0) TO (9); CREATE TABLE a (id bigint, m mood); CREATE INDEX p_1_pkey ON a (id) WHERE m = 'ok';", "PRIMARY KEY"},
-		"IndexOfAddedPartition":       {before + "CREATE TABLE p (id bigint PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE a (id bigint, m mood); CREATE INDEX p_2_pkey ON a (id) WHERE m = 'ok';", after + "CREATE TABLE p (id bigint PRIMARY KEY); CREATE TABLE p_2 PARTITION OF p FOR VALUES FROM (0) TO (9); CREATE TABLE a (id bigint, m mood); CREATE INDEX p_2_pkey ON a (id) WHERE m = 'ok';", "PARTITION OF p"},
-		"UniqueColumnOfTable":         {before + "CREATE TABLE b (n int); CREATE TABLE a (id bigint, m mood); CREATE INDEX b_id_key ON a (id) WHERE m = 'ok';", after + "CREATE TABLE b (n int, id bigint UNIQUE); CREATE TABLE a (id bigint, m mood); CREATE INDEX b_id_key ON a (id) WHERE m = 'ok';", "ADD COLUMN id"},
-		"PrimaryKeyOfOtherTable":      {before + "CREATE TABLE a (id bigint, m mood); CREATE INDEX b_pkey ON a (id) WHERE m = 'ok';", after + "CREATE TABLE b (id bigint, PRIMARY KEY (id)); CREATE TABLE a (id bigint, m mood); CREATE INDEX b_pkey ON a (id) WHERE m = 'ok';", "CREATE TABLE b"},
-		"UnnamedForeignKeyOfTable":    {before + "CREATE TABLE b (id bigint PRIMARY KEY); CREATE TABLE a (id bigint, m mood, CONSTRAINT a_id_fkey CHECK (m = 'ok' OR id > 1));", after + "CREATE TABLE b (id bigint PRIMARY KEY); CREATE TABLE a (id bigint, m mood, CONSTRAINT a_id_fkey CHECK (m = 'ok' OR id > 1), FOREIGN KEY (id) REFERENCES b (id));", "FOREIGN KEY"},
-		"ConcurrentIndexOfTable":      {before + "CREATE TABLE a (id bigint, m mood); CREATE INDEX a_ok ON a (id) WHERE m = 'ok';", after + "CREATE TABLE a (id bigint, m mood); CREATE INDEX a_ok ON a (id) WHERE m = 'ok'; CREATE INDEX CONCURRENTLY a_id ON a ((id + 1));", "CREATE INDEX CONCURRENTLY a_id"},
-		"UnnamedCheckOfSameName":      {before + "CREATE TABLE a (id bigint, m mood, CONSTRAINT a_id_check CHECK (m = 'ok' OR id > 1));", after + "CREATE TABLE a (id bigint CHECK (id > 0), m mood, CONSTRAINT a_id_check CHECK (m = 'ok' OR id > 1));", "ADD CHECK (id > 0);"},
-		"ObsoleteTableRename":         {before + "CREATE TABLE old (mood mood); CREATE TABLE people (mood mood);", after + "CREATE TABLE people /* @renamed from=old */ (mood mood);", "DROP TABLE public.old;"},
+		"ConcurrentIndexOfOtherTable":    {before + table, after + table + "CREATE INDEX CONCURRENTLY q_id ON q (id);", "CREATE INDEX CONCURRENTLY q_id"},
+		"UnnamedIndexOfSameName":         {before + "CREATE TABLE a (id bigint, m mood); CREATE INDEX a_id_idx ON a (id) WHERE m = 'ok';", after + "CREATE TABLE a (id bigint, m mood); CREATE INDEX ON a (id); CREATE INDEX a_id_idx ON a (id) WHERE m = 'ok';", "CREATE INDEX ON public.a (id);"},
+		"UnnamedIndexOfOtherTable":       {before + "CREATE TABLE a (id bigint, m mood); CREATE INDEX b_id_key ON a (id) WHERE m = 'ok';", after + "CREATE TABLE b (id bigint UNIQUE); CREATE TABLE a (id bigint, m mood); CREATE INDEX b_id_key ON a (id) WHERE m = 'ok';", "CREATE TABLE b"},
+		"PrimaryKeyOfPartition":          {before + "CREATE TABLE p (id bigint NOT NULL) PARTITION BY RANGE (id); CREATE TABLE p_1 PARTITION OF p FOR VALUES FROM (0) TO (9); CREATE TABLE a (id bigint, m mood); CREATE INDEX p_1_pkey ON a (id) WHERE m = 'ok';", after + "CREATE TABLE p (id bigint NOT NULL, CONSTRAINT pk PRIMARY KEY (id)); CREATE TABLE p_1 PARTITION OF p FOR VALUES FROM (0) TO (9); CREATE TABLE a (id bigint, m mood); CREATE INDEX p_1_pkey ON a (id) WHERE m = 'ok';", "PRIMARY KEY"},
+		"IndexOfAddedPartition":          {before + "CREATE TABLE p (id bigint PRIMARY KEY) PARTITION BY RANGE (id); CREATE TABLE a (id bigint, m mood); CREATE INDEX p_2_pkey ON a (id) WHERE m = 'ok';", after + "CREATE TABLE p (id bigint PRIMARY KEY); CREATE TABLE p_2 PARTITION OF p FOR VALUES FROM (0) TO (9); CREATE TABLE a (id bigint, m mood); CREATE INDEX p_2_pkey ON a (id) WHERE m = 'ok';", "PARTITION OF p"},
+		"UnnamedIndexOfCapitalizedTable": {before + "CREATE TABLE people (id bigint, m mood); CREATE INDEX people_id_idx ON people (id) WHERE m = 'ok';", after + "CREATE TABLE People (id bigint, m mood); CREATE INDEX ON People (id); CREATE INDEX people_id_idx ON People (id) WHERE m = 'ok';", "CREATE INDEX ON"},
+		"NotNullOfPrimaryKey":            {before + "CREATE TABLE a (m mood, CONSTRAINT a_id_not_null CHECK (m = 'ok'));", after + "CREATE TABLE a (m mood, id bigint PRIMARY KEY, CONSTRAINT a_id_not_null CHECK (m = 'ok'));", "ADD COLUMN id"},
+		"UniqueColumnOfTable":            {before + "CREATE TABLE b (n int); CREATE TABLE a (id bigint, m mood); CREATE INDEX b_id_key ON a (id) WHERE m = 'ok';", after + "CREATE TABLE b (n int, id bigint UNIQUE); CREATE TABLE a (id bigint, m mood); CREATE INDEX b_id_key ON a (id) WHERE m = 'ok';", "ADD COLUMN id"},
+		"PrimaryKeyOfOtherTable":         {before + "CREATE TABLE a (id bigint, m mood); CREATE INDEX b_pkey ON a (id) WHERE m = 'ok';", after + "CREATE TABLE b (id bigint, PRIMARY KEY (id)); CREATE TABLE a (id bigint, m mood); CREATE INDEX b_pkey ON a (id) WHERE m = 'ok';", "CREATE TABLE b"},
+		"UnnamedForeignKeyOfTable":       {before + "CREATE TABLE b (id bigint PRIMARY KEY); CREATE TABLE a (id bigint, m mood, CONSTRAINT a_id_fkey CHECK (m = 'ok' OR id > 1));", after + "CREATE TABLE b (id bigint PRIMARY KEY); CREATE TABLE a (id bigint, m mood, CONSTRAINT a_id_fkey CHECK (m = 'ok' OR id > 1), FOREIGN KEY (id) REFERENCES b (id));", "FOREIGN KEY"},
+		"ConcurrentIndexOfTable":         {before + "CREATE TABLE a (id bigint, m mood); CREATE INDEX a_ok ON a (id) WHERE m = 'ok';", after + "CREATE TABLE a (id bigint, m mood); CREATE INDEX a_ok ON a (id) WHERE m = 'ok'; CREATE INDEX CONCURRENTLY a_id ON a ((id + 1));", "CREATE INDEX CONCURRENTLY a_id"},
+		"UnnamedCheckOfSameName":         {before + "CREATE TABLE a (id bigint, m mood, CONSTRAINT a_id_check CHECK (m = 'ok' OR id > 1));", after + "CREATE TABLE a (id bigint CHECK (id > 0), m mood, CONSTRAINT a_id_check CHECK (m = 'ok' OR id > 1));", "ADD CHECK (id > 0);"},
+		"ObsoleteTableRename":            {before + "CREATE TABLE old (mood mood); CREATE TABLE people (mood mood);", after + "CREATE TABLE people /* @renamed from=old */ (mood mood);", "DROP TABLE public.old;"},
 	}
 	for name, test := range tests {
 		t.Run(name, func(t *testing.T) {

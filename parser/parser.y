@@ -5272,11 +5272,11 @@ character_cast_opt:
   /* empty */ %prec EMPTY_EXPR { $$ = nil }
 | TYPECAST BPCHAR '(' INTEGRAL ')' character_cast_opt
   {
-    $$ = lastCast(&ConvertType{Type: "character", Length: NewIntVal($4)}, $6)
+    $$ = LastCast(&ConvertType{Type: "character", Length: NewIntVal($4)}, $6)
   }
 | TYPECAST BPCHAR character_cast_opt
   {
-    $$ = lastCast(&ConvertType{Type: $2}, $3)
+    $$ = LastCast(&ConvertType{Type: $2}, $3)
   }
 | TYPECAST ID '.' keyword_convert_type array_opt character_cast_opt
   {
@@ -5284,7 +5284,7 @@ character_cast_opt:
     if err != nil {
       return abortParse(yylex, err.Error())
     }
-    $$ = lastCast(arrayCastType(t, $5), $6)
+    $$ = LastCast(arrayCastType(t, $5), $6)
   }
 | TYPECAST column_type array_opt character_cast_opt
   {
@@ -5311,7 +5311,7 @@ character_cast_opt:
     if $2.Timezone {
       t.TimeZone = " with time zone"
     }
-    $$ = lastCast(t, $4)
+    $$ = LastCast(t, $4)
   }
 
 numeric_type:

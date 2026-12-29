@@ -902,8 +902,8 @@ RemoveEnumValueWithDependentObjects:
     ALTER TABLE public.people ALTER COLUMN label DROP DEFAULT;
     ALTER TABLE public.people DROP CONSTRAINT label_check;
     ALTER TABLE public.people DROP CONSTRAINT mood_check;
-    DROP INDEX public.people_ok;
     DROP INDEX public.people_is_ok;
+    DROP INDEX public.people_ok;
     ALTER TYPE public.mood RENAME TO mood_sqldef_old;
     CREATE TYPE public.mood AS ENUM ('ok', 'happy');
     ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;
@@ -2015,10 +2015,10 @@ RemoveEnumValueWithUnnamedIndexesOfSameDefinition:
     CREATE INDEX ON people (id) WHERE mood = 'ok';
     CREATE INDEX ON people (id) WHERE mood = 'ok';
   up: |
+    DROP INDEX public.people_id;
+    DROP INDEX public.people_id_idx;
     DROP INDEX public.people_id_idx1;
     DROP INDEX public.people_id_idx2;
-    DROP INDEX public.people_id_idx;
-    DROP INDEX public.people_id;
     ALTER TYPE public.mood RENAME TO mood_sqldef_old;
     CREATE TYPE public.mood AS ENUM ('ok');
     ALTER TABLE public.people ALTER COLUMN mood TYPE public.mood USING mood::text::public.mood;

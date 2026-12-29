@@ -352,10 +352,10 @@ func (r *enumRecreation) takesName(dependent enumDependent) bool {
 		return false
 	}
 	// PostgreSQL joins the name of the table, the columns and a label, and shortens the first two
-	name := strings.TrimRight(dependent.name.Name, "0123456789")
+	name := strings.ToLower(strings.TrimRight(dependent.name.Name, "0123456789"))
 	couldBeOf := func(table QualifiedName, labels []string) bool {
 		const minLen = 26 // of the name of a table that PostgreSQL shortens, with the longest label
-		return strings.HasPrefix(name, clipIdentifier(table.Name.Name, minLen)) &&
+		return strings.HasPrefix(name, clipIdentifier(strings.ToLower(table.Name.Name), minLen)) &&
 			slices.ContainsFunc(labels, func(label string) bool { return strings.HasSuffix(name, "_"+label) })
 	}
 	for _, desired := range r.desiredTables {
@@ -447,7 +447,7 @@ func (r *enumRecreation) generatedNameLabels(current, desired *Table) []string {
 		if existing.name.IsEmpty() && strings.HasSuffix(column.typeName, "serial") || existing.identity == nil && column.identity != nil {
 			labels = append(labels, "seq")
 		}
-		if column.notNull != nil && *column.notNull && (existing.notNull == nil || !*existing.notNull) {
+		if isNotNull(desired, column) && !isNotNull(current, existing) {
 			labels = append(labels, "not_null")
 		}
 	}
@@ -482,6 +482,16 @@ func (r *enumRecreation) generatedNameLabels(current, desired *Table) []string {
 		}
 	}
 	return labels
+}
+
+// isNotNull reports whether a column is NOT NULL, also without saying so
+func isNotNull(table *Table, column *Column) bool {
+	primaryKey := table.PrimaryKey()
+	return column.notNull != nil && *column.notNull || column.identity != nil || column.keyOption == ColumnKeyPrimary ||
+		strings.HasSuffix(column.typeName, "serial") ||
+		primaryKey != nil && slices.ContainsFunc(primaryKey.columns, func(part IndexColumn) bool {
+			return strings.EqualFold(part.ColumnName(), column.name.Name)
+		})
 }
 
 func tableChecks(table *Table) []*CheckDefinition {
@@ -552,8 +562,12 @@ func (r *enumRecreation) desiredObstacle(table *Table) string {
 			continue
 		}
 		if hasType(column) {
-			switch plainDefault(column).expression.(type) {
-			case *parser.SQLVal, *parser.NullVal:
+			switch value := plainDefault(column).expression.(type) {
+			case *parser.SQLVal:
+				if value.DroppedCast == nil || value.DroppedCast.Dropped == nil {
+					continue
+				}
+			case *parser.NullVal:
 				continue
 			}
 		}
@@ -814,7 +828,9 @@ func (r *enumRecreation) findDependents() []enumDependent {
 				dependents = append(dependents, enumDependent{table: table, kind: enumDependentCheck, name: check.constraintName})
 			}
 		}
-		for _, index := range table.indexes {
+		// The database does not order the indexes
+		indexes := slices.SortedFunc(slices.Values(table.indexes), func(a, b Index) int { return strings.Compare(a.name.Name, b.name.Name) })
+		for _, index := range indexes {
 			if r.concernsIndex(table.name, index) {
 				dependents = append(dependents, enumDependent{table: table, kind: enumDependentIndex, name: index.name, constraint: index.constraint})
 			}
