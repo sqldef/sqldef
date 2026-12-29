@@ -100,6 +100,8 @@ type GeneratorConfig struct {
 
 	// PostgreSQL-specific: the SET and RESET statements of --before-apply, among which may be a SET ROLE.
 	PostgresSettings []string
+	// PostgreSQL-specific: whether --before-apply has other statements.
+	PostgresUpdatesBefore bool
 
 	// PostgreSQL-specific: tells why the database cannot create an enum type again, or "", and what
 	// access to give to the new type.

@@ -33,9 +33,12 @@ func (d *PostgresDatabase) prepareTypeRecreation(recreation database.PostgresTyp
 	if err != nil || obstacle != "" {
 		return access, obstacle, err
 	}
-	obstacle, err = removedValueObstacle(tx, recreation)
-	if err != nil || obstacle != "" {
-		return access, obstacle, err
+	// Other statements of --before-apply may update the rows, so that the transaction has to tell
+	if !d.generatorConfig.PostgresUpdatesBefore {
+		obstacle, err = removedValueObstacle(tx, recreation)
+		if err != nil || obstacle != "" {
+			return access, obstacle, err
+		}
 	}
 	access, err = typeAccess(tx, recreation.Type)
 	return access, "", err
@@ -157,7 +160,7 @@ SELECT reason FROM (
 		OR c.oid <> root.oid AND (c.reloptions IS DISTINCT FROM root.reloptions OR obj_description(c.oid, 'pg_class') IS NOT NULL))
 	UNION ALL
 	SELECT 9, pg_describe_object('pg_statistic_ext'::regclass, s.oid, 0) || ' has a statistics target, which PostgreSQL resets.'
-	FROM pg_statistic_ext s JOIN col ON col.changes AND s.stxrelid = col.relid AND s.stxstattarget >= 0
+	FROM pg_statistic_ext s JOIN col ON col.changes AND s.stxrelid = col.relid AND (to_jsonb(s)->>'stxstattarget')::int >= 0
 	WHERE EXISTS (SELECT 1 FROM pg_depend d WHERE d.classid = 'pg_statistic_ext'::regclass AND d.objid = s.oid
 		AND d.refclassid = 'pg_class'::regclass AND d.refobjid = col.relid AND d.refobjsubid = col.attnum)
 ) AS obstacle(priority, reason)

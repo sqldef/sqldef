@@ -14,8 +14,19 @@ func TestPostgresSettings(t *testing.T) {
 		"SET ROLE a; SELECT 'b":                                                       {"SET ROLE a"},
 		"UPDATE t SET a = 1; DO $$ BEGIN SET ROLE x; END $$":                          nil,
 	} {
-		if got := PostgresSettings(sql); !slices.Equal(got, want) {
+		if got, _ := PostgresSettings(sql); !slices.Equal(got, want) {
 			t.Errorf("PostgresSettings(%q) = %q, want %q", sql, got, want)
+		}
+	}
+
+	for sql, want := range map[string]bool{
+		"":                                     false,
+		"SET ROLE a; /* b */; RESET ROLE; ":    false,
+		"SET ROLE a; UPDATE t SET a = 1":       true,
+		"SELECT f(a := 1); SET lock_timeout=1": true,
+	} {
+		if _, others := PostgresSettings(sql); others != want {
+			t.Errorf("PostgresSettings(%q) reports others: %v, want %v", sql, others, want)
 		}
 	}
 }

@@ -170,6 +170,19 @@ func TestPsqldefEnumRecreationKeepsAccessAndStatistics(t *testing.T) {
 	}
 }
 
+func TestPsqldefEnumRecreationAfterUpdatingRows(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, enumTestSchema+"INSERT INTO people VALUES (1, 'sad');")
+	tu.WriteFile("schema.sql", enumTestDesired)
+	defer tu.MustExecute(t, "rm", "-f", "schema.sql")
+
+	args := psqldefArgs(testDatabaseName, "--enable-drop", "--file", "schema.sql")
+	assert.Contains(t, tu.MustExecute(t, "./psqldef", append(args, "--dry-run")...), "-- Skipped: CREATE TYPE")
+	out := tu.MustExecute(t, "./psqldef", append(args, "--before-apply", "UPDATE people SET mood = 'ok' WHERE mood = 'sad'")...)
+	assert.NotContains(t, out, "Skipped")
+	assert.Equal(t, nothingModified, tu.MustExecute(t, "./psqldef", args...))
+}
+
 func TestPsqldefEnumRecreationByOtherRole(t *testing.T) {
 	const access = "SELECT pg_get_userbyid(typowner), (SELECT array_agg(a::text ORDER BY a::text) FROM unnest(typacl) a) FROM pg_type WHERE typname = 'mood'"
 	tests := map[string]struct {
