@@ -3966,6 +3966,35 @@ func TestPsqldefRecreateTwoGeneratedColumnsOfConstraint(t *testing.T) {
 	}
 }
 
+func TestPsqldefLeavesConstraintsThatCompareGeneratedColumnItLeaves(t *testing.T) {
+	schema := `CREATE TABLE items (id integer, h integer, total %s GENERATED ALWAYS AS (id * 2) STORED, CONSTRAINT differs CHECK (h <> total));
+CREATE INDEX items_differ ON items (h) WHERE h <> total;
+CREATE POLICY differing ON items USING (h <> total);
+CREATE VIEW differing_items AS SELECT id FROM items WHERE h <> total;
+`
+	for _, enableDrop := range []bool{false, true} {
+		resetTestDatabase()
+		mustPgExec(testDatabaseName, fmt.Sprintf(schema, "integer")+"CREATE RULE read AS ON UPDATE TO items DO ALSO SELECT NEW.total;\n")
+		output := assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "numeric"), database.GeneratorConfig{EnableDrop: enableDrop, LegacyIgnoreQuotes: true})
+		for _, name := range []string{"differs", "items_differ", "differing"} {
+			assert.NotContains(t, output, name)
+		}
+	}
+}
+
+func TestPsqldefChangesColumnThatGeneratedColumnItLeavesReads(t *testing.T) {
+	resetTestDatabase()
+	schema := "CREATE TABLE items (id %s, name text%s, total integer GENERATED ALWAYS AS (id * 2 + length(name)) STORED);\n"
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "integer", "")+"CREATE RULE read AS ON UPDATE TO items DO ALSO SELECT NEW.total;\n")
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	desired := fmt.Sprintf(schema, "bigint NOT NULL DEFAULT 5", " NOT NULL")
+	output := assertApplyOutputWithConfig(t, desired, config)
+	assert.Contains(t, output, `ALTER COLUMN "id" SET NOT NULL`)
+	assert.Contains(t, output, `ALTER COLUMN "id" SET DEFAULT 5`)
+	assert.NotContains(t, output, "bigint")
+	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, desired, config))
+}
+
 func TestPsqldefRecreateGeneratedColumnWithCopiesOnPartitions(t *testing.T) {
 	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
 	schema := `CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;

@@ -760,14 +760,9 @@ func (g *Generator) releaseUnreadDependents(currentTable, desiredTable *Table, c
 		}
 		if dependent.ObjectType == "constraint" {
 			// Its definition may cast constants to a type that the column had, which another run would undo
-			isString := func(column *Column) bool {
-				return !column.array && isUnsizedStringCastType(&parser.ConvertType{Type: column.typeName})
-			}
 			losesCasts := func(desired *Column) bool {
 				current := g.currentColumn(currentTable, desired)
-				return current != nil && slices.Contains(dependent.Columns, current.name.Name) && !g.haveSameColumnType(current, desired) &&
-					(current.array || desired.array || !isWiderInteger(desired.typeName, current.typeName) && !isWiderInteger(current.typeName, desired.typeName)) &&
-					!(isString(current) && isString(desired))
+				return current != nil && slices.Contains(dependent.Columns, current.name.Name) && !g.haveSameColumnType(current, desired) && !areIntegersOrStrings(current, desired)
 			}
 			if (!strings.Contains(dependent.Statement, "::") || !slices.ContainsFunc(getSortedColumns(desiredTable.columns), losesCasts)) && !renamed && !slices.ContainsFunc(dependent.Columns, func(name string) bool { return renamedColumns[name] }) {
 				g.restoreConstraint(currentTable, desiredTable, restoredConstraint{name: dependent.ObjectName, definition: dependent.Statement})
@@ -807,6 +802,14 @@ func (g *Generator) releaseUnreadDependents(currentTable, desiredTable *Table, c
 		g.releasedLateDependents = append(g.releasedLateDependents, late)
 	}
 	return nil
+}
+
+// areIntegersOrStrings reports whether two columns are both integers or both strings, which take the same constants
+func areIntegersOrStrings(a, b *Column) bool {
+	isString := func(column *Column) bool {
+		return isUnsizedStringCastType(&parser.ConvertType{Type: column.typeName})
+	}
+	return !a.array && !b.array && (isWiderInteger(a.typeName, b.typeName) || isWiderInteger(b.typeName, a.typeName) || isString(a) && isString(b))
 }
 
 // restoreConstraint has the constraint of the schema that is the same as one of the database take its definition
@@ -1408,10 +1411,36 @@ func (g *Generator) exprReadsColumn(expr parser.Expr, column Ident) bool {
 	return reads
 }
 
+// keepHeldBackColumns gives the desired columns what they keep, so that what reads them is compared with the types
+// that they have
+func (g *Generator) keepHeldBackColumns() {
+	for desired, current := range g.heldBackColumns {
+		*desired = keepHeldBackColumn(*current, *desired)
+	}
+	g.orderColumnsAsStored()
+	if len(g.heldBackColumns) > 0 {
+		g.resolveDesiredExpressionTypes()
+	}
+}
+
 // keepHeldBackColumn returns a desired column as the current one that it keeps, under its own name
 func keepHeldBackColumn(current, desired Column) Column {
 	slog.Debug("Keeping a column whose recreation is held back", "column", desired.name.Name)
 	kept := current
+	// The constraints of the column are compared with those of the table
+	kept.keyOption = desired.keyOption
+	kept.references, kept.referenceDeferrable, kept.referenceInitiallyDeferred = desired.references, desired.referenceDeferrable, desired.referenceInitiallyDeferred
+	if current.generated == nil && desired.generated == nil {
+		// Only its type can't change, as a generated column reads it
+		kept.notNull = desired.notNull
+		kept.statisticsTarget = desired.statisticsTarget
+		if areIntegersOrStrings(&current, &desired) || current.typeName == desired.typeName {
+			kept.defaultDef = desired.defaultDef
+			kept.identity, kept.sequence = desired.identity, desired.sequence
+		} else if !reflect.DeepEqual(current.defaultDef, desired.defaultDef) {
+			slog.Warn("psqldef keeps the default of a column along with its type", "column", desired.name.Name)
+		}
+	}
 	kept.name = desired.name
 	kept.renamedFrom = desired.renamedFrom
 	kept.position = desired.position

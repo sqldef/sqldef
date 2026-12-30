@@ -781,24 +781,27 @@ func (g *Generator) resolveExpressionTypes() {
 	g.typedViewDefinitions = map[parser.SelectStatement]typedForms[parser.SelectStatement]{}
 	g.exprTypes = map[parser.Expr]exprType{}
 	g.viewColumnTypes = map[parser.SelectStatement][]relationColumn{}
-	desired := g.newTypeContext(g.desiredTypes, g.desiredDomains, g.desiredFunctions)
+	g.resolveDesiredExpressionTypes()
 	current := g.newTypeContext(g.currentTypes, g.currentDomains, g.currentFunctions)
-	desired.setRelations(g.desiredTables, g.desiredViews)
 	current.setRelations(g.currentTables, g.currentViews)
-	for _, tc := range []*typeContext{desired, current} {
-		for _, table := range tc.tables {
-			g.resolveTableExpressionTypes(tc, table)
-		}
-		domains := g.desiredDomains
-		if tc == current {
-			domains = g.currentDomains
-		}
-		for _, domain := range domains {
-			g.resolveDomainExpressionTypes(tc, domain)
-		}
-		for _, view := range tc.views {
-			tc.viewColumns(view)
-		}
+	g.resolveContextExpressionTypes(current, g.currentDomains)
+}
+
+func (g *Generator) resolveDesiredExpressionTypes() {
+	desired := g.newTypeContext(g.desiredTypes, g.desiredDomains, g.desiredFunctions)
+	desired.setRelations(g.desiredTables, g.desiredViews)
+	g.resolveContextExpressionTypes(desired, g.desiredDomains)
+}
+
+func (g *Generator) resolveContextExpressionTypes(tc *typeContext, domains []*Domain) {
+	for _, table := range tc.tables {
+		g.resolveTableExpressionTypes(tc, table)
+	}
+	for _, domain := range domains {
+		g.resolveDomainExpressionTypes(tc, domain)
+	}
+	for _, view := range tc.views {
+		tc.viewColumns(view)
 	}
 }
 

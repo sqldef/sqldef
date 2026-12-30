@@ -380,7 +380,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 		if interDDLs, err = g.releasePostgresGeneratedColumns(desiredDDLs); err != nil {
 			return nil, err
 		}
-		g.orderColumnsAsStored()
+		g.keepHeldBackColumns()
 	}
 
 	// Incrementally examine desiredDDLs
@@ -1262,9 +1262,6 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 	for _, desiredColumnPtr := range desiredColumns {
 		// deep copy to avoid modifying the original
 		desiredColumn := *desiredColumnPtr
-		if kept, ok := g.heldBackColumns[desiredColumnPtr]; ok {
-			desiredColumn = keepHeldBackColumn(*kept, desiredColumn)
-		}
 
 		if !desiredColumn.renamedFrom.IsEmpty() {
 			// Check for conflict: can't rename a column if the old name still exists
