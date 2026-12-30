@@ -4308,3 +4308,38 @@ ChangeReferenceToTableWithUpperCasePrimaryKey:
   down: |
     ALTER TABLE "public"."users" ADD FOREIGN KEY ("owner") REFERENCES "public"."accounts" ("id");
     ALTER TABLE "public"."users" DROP CONSTRAINT "users_owner_fkey1";
+
+SwapReferenceWithForeignKeyAddedByAlterTable:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int PRIMARY KEY
+    );
+    CREATE TABLE members (
+      id int PRIMARY KEY
+    );
+    CREATE TABLE users (
+      owner int REFERENCES members
+    );
+    ALTER TABLE users ADD CONSTRAINT users_owner FOREIGN KEY (owner) REFERENCES accounts;
+  desired: |
+    CREATE TABLE accounts (
+      id int PRIMARY KEY
+    );
+    CREATE TABLE members (
+      id int PRIMARY KEY
+    );
+    CREATE TABLE users (
+      owner int REFERENCES accounts ON DELETE CASCADE
+    );
+    ALTER TABLE users ADD CONSTRAINT users_owner FOREIGN KEY (owner) REFERENCES members;
+  up: |
+    ALTER TABLE public.users DROP CONSTRAINT users_owner;
+    ALTER TABLE users ADD CONSTRAINT users_owner FOREIGN KEY (owner) REFERENCES members;
+    ALTER TABLE public.users ADD FOREIGN KEY (owner) REFERENCES public.accounts (id) ON DELETE CASCADE;
+    ALTER TABLE public.users DROP CONSTRAINT users_owner_fkey;
+  down: |
+    ALTER TABLE public.users DROP CONSTRAINT users_owner;
+    ALTER TABLE users ADD CONSTRAINT users_owner FOREIGN KEY (owner) REFERENCES accounts;
+    ALTER TABLE public.users ADD FOREIGN KEY (owner) REFERENCES public.members (id);
+    ALTER TABLE public.users DROP CONSTRAINT users_owner_fkey1;

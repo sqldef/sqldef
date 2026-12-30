@@ -1053,7 +1053,7 @@ AddColumnWithReferenceWithoutColumnsToSameTable:
   down: |
     ALTER TABLE categories DROP COLUMN `parent_id`;
 
-AddColumnWithInlineReferenceToOtherDatabase:
+AddReferencesWithoutColumnsToOtherDatabase:
   legacy_ignore_quotes: false
   current: |
     CREATE TABLE accounts (
@@ -1068,9 +1068,29 @@ AddColumnWithInlineReferenceToOtherDatabase:
     );
     CREATE TABLE users (
       id int,
-      account_id int REFERENCES billing.accounts
+      account_id int REFERENCES billing.accounts,
+      FOREIGN KEY (id) REFERENCES billing.accounts
     );
   up: |
     ALTER TABLE users ADD COLUMN account_id int AFTER id;
   down: |
     ALTER TABLE users DROP COLUMN `account_id`;
+
+InlineReferenceWithConnectedDatabase:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      id int REFERENCES accounts
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      id int REFERENCES mysqldef_test.accounts
+    );
+  up: ""
+  down: ""

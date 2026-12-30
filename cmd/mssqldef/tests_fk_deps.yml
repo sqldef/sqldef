@@ -730,3 +730,28 @@ MoveForeignKeyBetweenTablesWithChangedPrimaryKeys:
       owner int,
       CONSTRAINT users_owner FOREIGN KEY (owner) REFERENCES members (code)
     );
+
+SwapReferenceWithForeignKeyAddedByAlterTable:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE members (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      owner int REFERENCES members
+    );
+    ALTER TABLE users ADD CONSTRAINT users_owner FOREIGN KEY (owner) REFERENCES accounts;
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE members (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      owner int REFERENCES accounts ON DELETE CASCADE
+    );
+    ALTER TABLE users ADD CONSTRAINT users_owner FOREIGN KEY (owner) REFERENCES members;

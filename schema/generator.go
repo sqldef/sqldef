@@ -138,7 +138,7 @@ type Generator struct {
 	recreatedForeignKeys map[string]bool
 	// Foreign keys added to an existing table, by tableKey
 	addedForeignKeys map[string][]ForeignKey
-	// Desired foreign keys that FilterForeignKeys left out
+	// Desired foreign keys that FilterForeignKeys and resolveInlineReferences left out
 	filteredForeignKeys []*AddForeignKey
 
 	generatedForeignKeyNames []Ident
@@ -235,7 +235,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 
 	folder := &Generator{dialect: newDialect(mode, config, defaultSchema), config: config}
 	if mode == GeneratorModeMysql {
-		folder.resolveInlineReferences(desiredDDLs, currentDDLs)
+		filteredForeignKeys = append(filteredForeignKeys, folder.resolveInlineReferences(desiredDDLs, currentDDLs)...)
 		folder.resolveInlineReferences(currentDDLs, nil)
 	}
 	desiredDDLs = SortTablesByDependencies(desiredDDLs, defaultSchema, mode, config.LegacyIgnoreQuotes, config.MysqlLowerCaseTableNames)
@@ -661,6 +661,10 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 				fkExpectedToExist = g.findMatchingDesiredForeignKey(desiredTable.foreignKeys, foreignKey) != nil
 			}
 
+			fkExpectedToExist = fkExpectedToExist || slices.ContainsFunc(g.filteredForeignKeys, func(filtered *AddForeignKey) bool {
+				return g.qualifiedNamesEqual(filtered.tableName, currentTable.name) && g.foreignKeysMatchByColumns(filtered.foreignKey, foreignKey)
+			})
+
 			if fkExpectedToExist {
 				continue // Foreign key is expected to exist.
 			}
@@ -674,10 +678,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 				isDropped := slices.ContainsFunc(g.droppedTableNames, func(name QualifiedName) bool {
 					return g.qualifiedNamesEqual(name, foreignKey.referenceTableName)
 				})
-				isDeclared := slices.ContainsFunc(g.filteredForeignKeys, func(filtered *AddForeignKey) bool {
-					return g.qualifiedNamesEqual(filtered.tableName, currentTable.name) && g.foreignKeysMatchByColumns(filtered.foreignKey, foreignKey)
-				})
-				if isDropped || isDeclared || !slices.ContainsFunc(g.addedForeignKeys[g.tableKey(currentTable.name)], isReplacement) {
+				if isDropped || !slices.ContainsFunc(g.addedForeignKeys[g.tableKey(currentTable.name)], isReplacement) {
 					continue
 				}
 			}
@@ -1078,7 +1079,7 @@ func (g *Generator) alterTable(table QualifiedName, actions ...alterTableAction)
 }
 
 func (g *Generator) addInputForeignKey(input *AddForeignKey) statement {
-	if g.mode == GeneratorModeMysql && input.foreignKey.withoutColumns && !input.foreignKey.otherDatabase {
+	if g.mode == GeneratorModeMysql && input.foreignKey.withoutColumns && input.foreignKey.referenceDatabase == "" {
 		// MySQL requires the referenced columns here
 		return g.alterTable(input.tableName, addForeignKeyAction{foreignKey: input.foreignKey})
 	}
@@ -1812,10 +1813,11 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 	}
 
 	if g.mode == GeneratorModeSQLite3 {
-		g.warnChangedInlineReferences(currentTable, desired.table)
+		g.warnChangedForeignKeys(&currentTable, &desired.table)
 	}
 
 	// Examine each foreign key
+	desiredTable := g.findTableByName(g.desiredTables, desired.table.name) // Has those added by ALTER TABLE as well
 	for _, desiredForeignKey := range desired.table.foreignKeys {
 		if g.mode == GeneratorModeSQLite3 && desiredForeignKey.inline && g.findColumnByName(currentTable.columns, desiredForeignKey.indexColumns[0]) == nil {
 			continue // Added with its column
@@ -1831,7 +1833,7 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 			// databases auto-generate names (e.g., MySQL's "books_ibfk_1", PostgreSQL's
 			// "table_column_fkey", or MSSQL's "FK__posts__user_id__...") but the user's
 			// schema doesn't specify a name.
-			matchedCurrentFK = g.findForeignKeyByColumns(&currentTable, desired.table.foreignKeys, desiredForeignKey)
+			matchedCurrentFK = g.findForeignKeyByColumns(&currentTable, desiredTable.foreignKeys, desiredForeignKey)
 			if matchedCurrentFK != nil {
 				// Use the existing constraint name from the current state
 				constraintName = matchedCurrentFK.constraintName
@@ -1840,7 +1842,7 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 			// If no matching FK found in current state, generate a deterministic name.
 			// PostgreSQL names it when the FK is added without one.
 			if constraintName.IsEmpty() {
-				constraintName = g.generateForeignKeyName(&currentTable, &desired.table, desiredForeignKey)
+				constraintName = g.generateForeignKeyName(&currentTable, desiredTable, desiredForeignKey)
 			}
 		}
 
@@ -5824,17 +5826,21 @@ func (g *Generator) findForeignKeyByColumns(currentTable *Table, desiredForeignK
 		if !g.foreignKeysMatchByColumns(*current, desired) {
 			continue
 		}
+		var declared *ForeignKey // under the name of the current one
+		if !current.constraintName.IsEmpty() {
+			declared = g.findForeignKeyByName(desiredForeignKeys, current.constraintName)
+		}
+		if declared != nil && !g.areSameForeignKeys(*current, *declared) {
+			continue // Going to change
+		}
 		if g.areSameForeignKeys(*current, desired) {
 			return current
 		}
-		if candidate != nil || g.recreatedForeignKeys[g.foreignKeyKey(currentTable.name, current.constraintName)] {
+		if candidate != nil || declared != nil || g.recreatedForeignKeys[g.foreignKeyKey(currentTable.name, current.constraintName)] {
 			continue
 		}
 		if !slices.ContainsFunc(desiredForeignKeys, func(other ForeignKey) bool {
-			if other.constraintName.IsEmpty() {
-				return g.areSameForeignKeys(*current, other)
-			}
-			return g.identsEqual(current.constraintName, other.constraintName)
+			return other.constraintName.IsEmpty() && g.areSameForeignKeys(*current, other)
 		}) {
 			candidate = current
 		}
@@ -6037,6 +6043,11 @@ func (g *Generator) renameTable(table *Table, oldTableName, name QualifiedName) 
 				currentTable.foreignKeys[i].referenceTableName = name
 			}
 		}
+		for _, column := range currentTable.columns {
+			if column.foreignKey != nil && g.qualifiedNamesEqual(column.foreignKey.referenceTableName, oldTableName) {
+				column.foreignKey.referenceTableName = name
+			}
+		}
 	}
 	return g.generateRenameTableDDL(oldTableName, name)
 }
@@ -6044,8 +6055,16 @@ func (g *Generator) renameTable(table *Table, oldTableName, name QualifiedName) 
 // resolveInlineReferences gives the foreign keys declared as `column REFERENCES table` the meaning that they
 // have on the MySQL-compatible server. MariaDB reads the table-level ones without columns in the same way.
 // PostgreSQL and SQL Server refer to the primary key, see resolveReferenceColumns. An existing table, looked up
-// in currentDDLs, keeps its engine when ddls don't tell it.
-func (g *Generator) resolveInlineReferences(ddls []DDL, currentDDLs []DDL) {
+// in currentDDLs, keeps its engine when ddls don't tell it. The ones that refer to another database are left out
+// and returned, because their columns are unknown.
+func (g *Generator) resolveInlineReferences(ddls []DDL, currentDDLs []DDL) []*AddForeignKey {
+	var leftOut []*AddForeignKey
+	isConnectedDatabase := func(name string) bool {
+		if g.config.MysqlLowerCaseTableNames != 0 {
+			return strings.EqualFold(name, g.config.MysqlDatabaseName)
+		}
+		return name == g.config.MysqlDatabaseName
+	}
 	engineOf := func(table Table) string {
 		for option, value := range util.CanonicalMapIter(table.options) {
 			if strings.EqualFold(option, "engine") {
@@ -6063,56 +6082,75 @@ func (g *Generator) resolveInlineReferences(ddls []DDL, currentDDLs []DDL) {
 		return ""
 	}
 	for _, ddl := range ddls {
-		if stmt, ok := ddl.(*AddForeignKey); ok && g.config.MysqlInlineReferences == database.MysqlInlineReferencesSameColumn && len(stmt.foreignKey.referenceColumns) == 0 {
-			stmt.foreignKey.referenceColumns = stmt.foreignKey.indexColumns
-			stmt.foreignKey.withoutColumns = true
+		if stmt, ok := ddl.(*AddForeignKey); ok {
+			if isConnectedDatabase(stmt.foreignKey.referenceDatabase) {
+				stmt.foreignKey.referenceDatabase = ""
+			}
+			if g.config.MysqlInlineReferences == database.MysqlInlineReferencesSameColumn && len(stmt.foreignKey.referenceColumns) == 0 {
+				stmt.foreignKey.referenceColumns = stmt.foreignKey.indexColumns
+				stmt.foreignKey.withoutColumns = true
+			}
 		}
 		stmt, ok := ddl.(*CreateTable)
 		if !ok {
 			continue
 		}
-		// A reference to another database has lost its target, so it isn't added
-		stmt.table.foreignKeys = slices.DeleteFunc(stmt.table.foreignKeys, func(foreignKey ForeignKey) bool {
-			return foreignKey.inline && len(foreignKey.referenceColumns) == 0 && foreignKey.otherDatabase
-		})
 		inlineReferences := g.config.MysqlInlineReferences
 		engine := cmp.Or(engineOf(stmt.table), currentEngineOf(stmt.table), "InnoDB")
 		if !strings.EqualFold(engine, "InnoDB") {
 			inlineReferences = database.MysqlInlineReferencesIgnored // Only InnoDB has foreign keys
 		}
-		switch inlineReferences {
-		case database.MysqlInlineReferencesIgnored:
-			stmt.table.foreignKeys = slices.DeleteFunc(stmt.table.foreignKeys, func(foreignKey ForeignKey) bool {
-				return foreignKey.inline && len(foreignKey.referenceColumns) == 0
-			})
-		case database.MysqlInlineReferencesSameColumn:
-			for i, foreignKey := range stmt.table.foreignKeys {
-				if len(foreignKey.referenceColumns) == 0 {
-					stmt.table.foreignKeys[i].referenceColumns = foreignKey.indexColumns
-					stmt.table.foreignKeys[i].withoutColumns = true
+		foreignKeys := stmt.table.foreignKeys
+		stmt.table.foreignKeys = nil
+		for _, foreignKey := range foreignKeys {
+			if isConnectedDatabase(foreignKey.referenceDatabase) {
+				foreignKey.referenceDatabase = ""
+			}
+			if len(foreignKey.referenceColumns) == 0 {
+				if foreignKey.inline && inlineReferences == database.MysqlInlineReferencesIgnored {
+					continue
+				}
+				if foreignKey.referenceDatabase != "" {
+					slog.Warn("a foreign key to a table in another database is not compared without the referenced columns", "table", stmt.table.name.RawString(), "reference", foreignKey.referenceDatabase+"."+foreignKey.referenceTableName.Name.Name)
+					leftOut = append(leftOut, &AddForeignKey{tableName: stmt.table.name, foreignKey: foreignKey})
+					continue
+				}
+				if inlineReferences == database.MysqlInlineReferencesSameColumn {
+					foreignKey.referenceColumns = foreignKey.indexColumns
+					foreignKey.withoutColumns = true
 				}
 			}
-		case database.MysqlInlineReferencesPrimaryKey:
+			stmt.table.foreignKeys = append(stmt.table.foreignKeys, foreignKey)
 		}
 	}
+	return leftOut
 }
 
-// warnChangedInlineReferences reports the changes to `column REFERENCES table` that are left out, since SQLite
-// cannot change the foreign keys of an existing table.
-func (g *Generator) warnChangedInlineReferences(current Table, desired Table) {
-	for _, desiredColumn := range util.CanonicalMapIter(desired.columns) {
-		currentColumn := g.findColumnByName(current.columns, desiredColumn.name)
-		if currentColumn == nil {
-			continue
+// warnChangedForeignKeys reports the changes to foreign keys that are left out, since SQLite cannot change
+// those of an existing table.
+func (g *Generator) warnChangedForeignKeys(current *Table, desired *Table) {
+	// Those of the columns that are added, dropped or renamed are excluded
+	foreignKeysOf := func(table *Table) []ForeignKey {
+		foreignKeys := slices.DeleteFunc(slices.Clone(table.foreignKeys), func(foreignKey ForeignKey) bool { return foreignKey.inline })
+		for _, column := range util.CanonicalMapIter(table.columns) {
+			if column.foreignKey != nil {
+				foreignKeys = append(foreignKeys, *column.foreignKey)
+			}
 		}
-		before, after := currentColumn.foreignKey, desiredColumn.foreignKey
-		if after != nil && len(after.referenceColumns) > 0 || before == nil && after == nil {
-			continue // Compared along with the table-level foreign keys
-		}
-		if before != nil && after != nil && g.areSameForeignKeys(*before, *after) {
-			continue
-		}
-		slog.Warn("a change of REFERENCES is ignored because SQLite cannot change the foreign keys of an existing table; create the table again to apply it", "table", desired.name.RawString(), "column", desiredColumn.name.Name)
+		return slices.DeleteFunc(foreignKeys, func(foreignKey ForeignKey) bool {
+			return slices.ContainsFunc(foreignKey.indexColumns, func(column Ident) bool {
+				return g.findColumnByName(current.columns, column) == nil || g.findColumnByName(desired.columns, column) == nil
+			})
+		})
+	}
+	hasOther := func(foreignKeys []ForeignKey, others []ForeignKey) bool {
+		return slices.ContainsFunc(foreignKeys, func(foreignKey ForeignKey) bool {
+			return !slices.ContainsFunc(others, func(other ForeignKey) bool { return g.areSameForeignKeys(foreignKey, other) })
+		})
+	}
+	before, after := foreignKeysOf(current), foreignKeysOf(desired)
+	if hasOther(before, after) || hasOther(after, before) {
+		slog.Warn("a change of REFERENCES is ignored because SQLite cannot change the foreign keys of an existing table; create the table again to apply it", "table", desired.name.RawString())
 	}
 }
 
@@ -6125,7 +6163,7 @@ func (g *Generator) resolveReferenceColumns(ddls []DDL, fallback []DDL) {
 			return
 		}
 		foreignKey.withoutColumns = true
-		if foreignKey.otherDatabase {
+		if foreignKey.referenceDatabase != "" {
 			return
 		}
 		foreignKey.referenceColumns = g.primaryKeyColumns(ddls, foreignKey.referenceTableName)

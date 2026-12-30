@@ -90,6 +90,9 @@ type GeneratorConfig struct {
 	// Default is 0 (case-sensitive) for offline mode compatibility.
 	MysqlLowerCaseTableNames int
 
+	// The connected MySQL database. Populated at runtime from the connection.
+	MysqlDatabaseName string
+
 	// Whether the MySQL-compatible server is TiDB. Populated at runtime from the server.
 	IsTiDB bool
 

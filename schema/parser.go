@@ -122,7 +122,7 @@ func parseDDL(mode GeneratorMode, ddl string, stmt parser.Statement, defaultSche
 					indexColumns:       indexColumns,
 					referenceTableName: normalizeQualifiedName(mode, stmt.ForeignKey.ReferenceName, defaultSchema),
 					referenceColumns:   referenceColumns,
-					otherDatabase:      mode == GeneratorModeMysql && !stmt.ForeignKey.ReferenceName.Schema.IsEmpty(),
+					referenceDatabase:  mysqlDatabase(mode, stmt.ForeignKey.ReferenceName),
 					match:              stmt.ForeignKey.Match.Name,
 					onDelete:           stmt.ForeignKey.OnDelete.Name,
 					onUpdate:           stmt.ForeignKey.OnUpdate.Name,
@@ -566,7 +566,7 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 			indexColumns:       indexColumns,
 			referenceTableName: normalizeQualifiedName(mode, parsedCol.Type.References, defaultSchema),
 			referenceColumns:   referenceColumns,
-			otherDatabase:      mode == GeneratorModeMysql && !parsedCol.Type.References.Schema.IsEmpty(),
+			referenceDatabase:  mysqlDatabase(mode, parsedCol.Type.References),
 			match:              parsedCol.Type.ReferenceMatch.Name,
 			onDelete:           parsedCol.Type.ReferenceOnDelete.Name,
 			onUpdate:           parsedCol.Type.ReferenceOnUpdate.Name,
@@ -719,6 +719,7 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 			indexColumns:       indexColumns,
 			referenceTableName: normalizeQualifiedName(mode, foreignKeyDef.ReferenceName, defaultSchema),
 			referenceColumns:   referenceColumns,
+			referenceDatabase:  mysqlDatabase(mode, foreignKeyDef.ReferenceName),
 			match:              foreignKeyDef.Match.Name,
 			onDelete:           foreignKeyDef.OnDelete.Name,
 			onUpdate:           foreignKeyDef.OnUpdate.Name,
@@ -1101,6 +1102,14 @@ func parseExclusion(exclusion *parser.ExclusionDefinition) Exclusion {
 		exclusions:     exs,
 		where:          where,
 	}
+}
+
+// mysqlDatabase returns the database of a table name, which normalizeQualifiedName leaves out
+func mysqlDatabase(mode GeneratorMode, tableName parser.TableName) string {
+	if mode != GeneratorModeMysql {
+		return ""
+	}
+	return tableName.Schema.Name
 }
 
 // normalizeQualifiedName creates a QualifiedName from a parser.TableName

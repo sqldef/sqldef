@@ -301,6 +301,7 @@ func registerTLSConfig(pemPath string) error {
 
 func (d *MysqlDatabase) SetGeneratorConfig(config database.GeneratorConfig) {
 	config.MysqlLowerCaseTableNames = d.lowerCaseTableNames
+	config.MysqlDatabaseName = d.config.DbName
 	config.IsTiDB = strings.Contains(d.version, "TiDB")
 	config.MysqlInlineReferences = inlineReferences(d.version)
 	d.generatorConfig = config

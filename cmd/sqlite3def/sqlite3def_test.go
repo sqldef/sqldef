@@ -161,17 +161,48 @@ func TestSQLite3defManageOwnerIsIgnoredWithWarning(t *testing.T) {
 }
 
 func TestSQLite3defWarnsOfChangedReference(t *testing.T) {
+	tables := "CREATE TABLE accounts (id integer PRIMARY KEY);\nCREATE TABLE members (id integer PRIMARY KEY);\n"
+	for before, after := range map[string]string{
+		"owner_id integer REFERENCES accounts":                         "owner_id integer REFERENCES accounts ON DELETE CASCADE",
+		"owner_id integer, FOREIGN KEY (owner_id) REFERENCES accounts": "owner_id integer, FOREIGN KEY (owner_id) REFERENCES members",
+	} {
+		t.Run(after, func(t *testing.T) {
+			resetTestDatabase()
+			tu.WriteFile("schema.sql", tables+"CREATE TABLE users ("+before+");\n")
+			out := tu.MustExecute(t, "./sqlite3def", "sqlite3def_test", "--file", "schema.sql")
+			assert.NotContains(t, out, "REFERENCES is ignored")
+			assert.Equal(t, nothingModified, tu.MustExecute(t, "./sqlite3def", "sqlite3def_test", "--file", "schema.sql"))
+
+			tu.WriteFile("schema.sql", tables+"CREATE TABLE users ("+after+");\n")
+			out = tu.MustExecute(t, "./sqlite3def", "sqlite3def_test", "--file", "schema.sql")
+			assert.Contains(t, out, "REFERENCES is ignored")
+			assert.Contains(t, out, nothingModified)
+		})
+	}
+}
+
+func TestSQLite3defDoesNotWarnOfRenamedReference(t *testing.T) {
 	resetTestDatabase()
-	accounts := "CREATE TABLE accounts (id integer PRIMARY KEY);\n"
-	tu.WriteFile("schema.sql", accounts+"CREATE TABLE users (account_id integer REFERENCES accounts);\n")
+	tu.WriteFile("schema.sql", `
+		CREATE TABLE accounts (id integer PRIMARY KEY);
+		CREATE TABLE users (a integer REFERENCES accounts, b integer REFERENCES accounts (id), c integer REFERENCES accounts);
+		`)
+	tu.MustExecute(t, "./sqlite3def", "sqlite3def_test", "--file", "schema.sql")
+
+	tu.WriteFile("schema.sql", `
+		CREATE TABLE members ( -- @renamed from=accounts
+			id integer PRIMARY KEY
+		);
+		CREATE TABLE users (
+			a integer REFERENCES members,
+			b2 integer REFERENCES members (id), -- @renamed from=b
+			c2 integer REFERENCES members -- @renamed from=c
+		);
+		`)
 	out := tu.MustExecute(t, "./sqlite3def", "sqlite3def_test", "--file", "schema.sql")
+	assert.Contains(t, out, "RENAME")
 	assert.NotContains(t, out, "REFERENCES is ignored")
 	assert.Equal(t, nothingModified, tu.MustExecute(t, "./sqlite3def", "sqlite3def_test", "--file", "schema.sql"))
-
-	tu.WriteFile("schema.sql", accounts+"CREATE TABLE users (account_id integer REFERENCES accounts ON DELETE CASCADE);\n")
-	out = tu.MustExecute(t, "./sqlite3def", "sqlite3def_test", "--file", "schema.sql")
-	assert.Contains(t, out, "REFERENCES is ignored")
-	assert.Contains(t, out, nothingModified)
 }
 
 func TestSQLite3defExport(t *testing.T) {

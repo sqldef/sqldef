@@ -398,7 +398,7 @@ type ForeignKey struct {
 	referenceTableName QualifiedName
 	referenceColumns   []Ident
 	withoutColumns     bool   // declared without referenceColumns, see resolveReferenceColumns
-	otherDatabase      bool   // MySQL: declared with a database, which referenceTableName leaves out
+	referenceDatabase  string // MySQL: the database that referenceTableName leaves out, unless it is the connected one
 	match              string // MATCH FULL and so on, for PostgreSQL
 	onDelete           string
 	onUpdate           string
