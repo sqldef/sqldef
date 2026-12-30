@@ -432,6 +432,25 @@ func TestDeprecatedRenameAnnotation(t *testing.T) {
 	}
 }
 
+func TestSQLite3defVirtualTableShadowTables(t *testing.T) {
+	resetTestDatabase()
+
+	createTables := tu.StripHeredoc(`
+		CREATE VIRTUAL TABLE docs USING fts5(body);
+		CREATE VIRTUAL TABLE areas USING rtree(id, min_x, max_x);
+	`)
+	mustSqlite3Exec("sqlite3def_test", "CREATE VIRTUAL TABLE docs USING fts5(body)")
+	mustSqlite3Exec("sqlite3def_test", "CREATE VIRTUAL TABLE areas USING rtree(id, min_x, max_x)")
+
+	out := tu.MustExecute(t, "./sqlite3def", "sqlite3def_test", "--export")
+	assert.Contains(t, out, "CREATE VIRTUAL TABLE docs")
+	assert.Contains(t, out, "CREATE VIRTUAL TABLE areas")
+	assert.NotContains(t, out, "docs_")
+	assert.NotContains(t, out, "areas_")
+
+	assertApplyOptionsOutput(t, createTables, nothingModified, "--enable-drop")
+}
+
 func TestMain(m *testing.M) {
 	resetTestDatabase()
 	tu.BuildForTest()
