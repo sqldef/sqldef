@@ -23,8 +23,7 @@ import (
 // TODO: Support `sqldef schema.sql -opt val...`
 func parseOptions(args []string) (database.Config, *sqldef.Options) {
 	// MySQL default: legacy_ignore_quotes is true (legacy mode)
-	defaultConfig := database.GeneratorConfig{LegacyIgnoreQuotes: true}
-	configs := []database.GeneratorConfig{defaultConfig}
+	configs := []database.GeneratorConfig{{LegacyIgnoreQuotes: true}}
 
 	var opts struct {
 		User                  string   `short:"u" long:"user" description:"MySQL user name" value-name:"USERNAME" default:"root"`
@@ -56,10 +55,12 @@ func parseOptions(args []string) (database.Config, *sqldef.Options) {
 	}
 
 	opts.Config = func(path string) {
-		configs = append(configs, database.ParseGeneratorConfig(path, defaultConfig))
+		// The preceding config is the default, so that a config which omits
+		// legacy_ignore_quotes does not reset it
+		configs = append(configs, database.ParseGeneratorConfig(path, configs[len(configs)-1]))
 	}
 	opts.ConfigInline = func(yaml string) {
-		configs = append(configs, database.ParseGeneratorConfigString(yaml, defaultConfig))
+		configs = append(configs, database.ParseGeneratorConfigString(yaml, configs[len(configs)-1]))
 	}
 
 	parser := flags.NewParser(&opts, flags.None)
