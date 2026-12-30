@@ -300,8 +300,8 @@ ForeignKeyOnReservedName:
       CONSTRAINT users_variable_id_fk FOREIGN KEY (variable_id) REFERENCES variables(id)
     );
   up: |
-    ALTER TABLE "public"."variables" ADD FOREIGN KEY ("company_id") REFERENCES "public"."companies" ("id");
     ALTER TABLE "public"."users" ADD CONSTRAINT "users_variable_id_fk" FOREIGN KEY ("variable_id") REFERENCES "public"."variables" ("id");
+    ALTER TABLE "public"."variables" ADD FOREIGN KEY ("company_id") REFERENCES "public"."companies" ("id");
   down: |
     ALTER TABLE "public"."users" DROP CONSTRAINT "users_variable_id_fk";
     ALTER TABLE "public"."variables" DROP CONSTRAINT "variables_company_id_fkey";
@@ -4248,3 +4248,35 @@ MoveForeignKeyBetweenTablesWithChangedPrimaryKeys:
     ALTER TABLE public.members DROP CONSTRAINT members_pkey;
     ALTER TABLE public.members ADD PRIMARY KEY (id);
     ALTER TABLE public.users ADD CONSTRAINT users_owner FOREIGN KEY (owner) REFERENCES public.accounts (id);
+
+AddUnnamedForeignKeyNextToRecreatedOne:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int PRIMARY KEY
+    );
+    CREATE TABLE members (
+      id int PRIMARY KEY
+    );
+    CREATE TABLE users (
+      owner int REFERENCES members
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int PRIMARY KEY
+    );
+    CREATE TABLE members (
+      id int PRIMARY KEY
+    );
+    CREATE TABLE users (
+      owner int REFERENCES accounts,
+      FOREIGN KEY (owner) REFERENCES members ON DELETE CASCADE
+    );
+  up: |
+    ALTER TABLE public.users DROP CONSTRAINT users_owner_fkey;
+    ALTER TABLE public.users ADD CONSTRAINT users_owner_fkey FOREIGN KEY (owner) REFERENCES public.members (id) ON DELETE CASCADE;
+    ALTER TABLE public.users ADD FOREIGN KEY (owner) REFERENCES public.accounts (id);
+  down: |
+    ALTER TABLE public.users DROP CONSTRAINT users_owner_fkey;
+    ALTER TABLE public.users ADD CONSTRAINT users_owner_fkey FOREIGN KEY (owner) REFERENCES public.members (id);
+    ALTER TABLE public.users DROP CONSTRAINT users_owner_fkey1;

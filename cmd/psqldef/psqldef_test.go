@@ -1728,6 +1728,27 @@ func TestPsqldefSkipTablesReplacesForeignKeyToSkippedTable(t *testing.T) {
 	assert.Equal(t, nothingModified, tu.MustExecute(t, "./psqldef", args...))
 }
 
+func TestPsqldefSkipTablesKeepsDeclaredForeignKeyNextToAddedOne(t *testing.T) {
+	resetTestDatabase()
+
+	accounts := "CREATE TABLE accounts (id bigint PRIMARY KEY);\n"
+	schema := `
+		CREATE TABLE members (id bigint PRIMARY KEY);
+		CREATE TABLE users (account_id bigint);
+		ALTER TABLE users ADD CONSTRAINT users_account FOREIGN KEY (account_id) REFERENCES accounts (id);
+		`
+	mustPgExec(testDatabaseName, accounts+schema)
+
+	tu.WriteFile("schema.sql", schema+"ALTER TABLE users ADD CONSTRAINT users_member FOREIGN KEY (account_id) REFERENCES members (id);\n")
+	tu.WriteFile("config.yml", "skip_tables: |\n  public\\.accounts\n")
+
+	args := psqldefArgs(testDatabaseName, "-f", "schema.sql", "--config", "config.yml")
+	apply := tu.MustExecute(t, "./psqldef", args...)
+	assert.Contains(t, apply, "users_member")
+	assert.NotContains(t, apply, "DROP CONSTRAINT")
+	assert.Equal(t, nothingModified, tu.MustExecute(t, "./psqldef", args...))
+}
+
 func TestPsqldefReplacesForeignKeyToPartition(t *testing.T) {
 	resetTestDatabase()
 

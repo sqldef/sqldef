@@ -138,6 +138,8 @@ type Generator struct {
 	recreatedForeignKeys map[string]bool
 	// Foreign keys added to an existing table, by tableKey
 	addedForeignKeys map[string][]ForeignKey
+	// Desired foreign keys that FilterForeignKeys left out
+	filteredForeignKeys []*AddForeignKey
 
 	generatedForeignKeyNames []Ident
 
@@ -205,6 +207,12 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 		return nil, err
 	}
 	desiredDDLs = FilterObjects(desiredDDLs, config, mode, defaultSchema)
+	var filteredForeignKeys []*AddForeignKey
+	for _, ddl := range desiredDDLs {
+		if stmt, ok := ddl.(*AddForeignKey); ok && addsForeignKeyToSkippedTable(stmt, config) {
+			filteredForeignKeys = append(filteredForeignKeys, stmt)
+		}
+	}
 	desiredDDLs = FilterForeignKeys(desiredDDLs, config)
 	desiredDDLs = FilterSchemas(desiredDDLs, config)
 	desiredDDLs = filterDesiredOwners(desiredDDLs, config)
@@ -285,6 +293,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 		config:               config,
 		recreatedForeignKeys: make(map[string]bool),
 		addedForeignKeys:     make(map[string][]ForeignKey),
+		filteredForeignKeys:  filteredForeignKeys,
 		changedPrimaryKeys:   make(map[string]bool),
 		droppedTables:        make(map[string]bool),
 		droppedColumns:       make(map[string]bool),
@@ -333,6 +342,8 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	indexDDLs := []statement{}
 	indexCommentDDLs := []statement{} // Comments on indexes must come after CREATE INDEX
 	foreignKeyDDLs := []statement{}
+	// The server must not give an unnamed foreign key a name that foreignKeyDDLs add again
+	unnamedForeignKeyDDLs := []statement{}
 	exclusionDDLs := []statement{}
 	viewDDLs := []statement{}
 	viewTriggerDDLs := []statement{}
@@ -358,7 +369,9 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 					return nil, err
 				}
 				for _, tableDDL := range tableDDLs {
-					if addsForeignKey(tableDDL) {
+					if addsUnnamedForeignKey(tableDDL) {
+						unnamedForeignKeyDDLs = append(unnamedForeignKeyDDLs, tableDDL)
+					} else if addsForeignKey(tableDDL) {
 						foreignKeyDDLs = append(foreignKeyDDLs, tableDDL)
 					} else if out := bulkAlter.emit(&desired.table, tableDDL); out != nil {
 						interDDLs = append(interDDLs, out)
@@ -407,7 +420,11 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 			if err != nil {
 				return nil, err
 			}
-			foreignKeyDDLs = append(foreignKeyDDLs, fkeyDDLs...)
+			if desired.foreignKey.constraintName.IsEmpty() {
+				unnamedForeignKeyDDLs = append(unnamedForeignKeyDDLs, fkeyDDLs...)
+			} else {
+				foreignKeyDDLs = append(foreignKeyDDLs, fkeyDDLs...)
+			}
 		case *AddExclusion:
 			exDDLs, err := g.generateDDLsForAddExclusion(desired.tableName, desired.exclusion, desired)
 			if err != nil {
@@ -544,6 +561,7 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	ddls = append(ddls, indexCommentDDLs...) // Index comments must come after CREATE INDEX
 	foreignKeyPosition := len(ddls)
 	ddls = append(ddls, foreignKeyDDLs...)
+	ddls = append(ddls, unnamedForeignKeyDDLs...)
 	ddls = append(ddls, exclusionDDLs...)
 
 	// Clean up obsoleted triggers BEFORE dropping tables
@@ -656,7 +674,10 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 				isDropped := slices.ContainsFunc(g.droppedTableNames, func(name QualifiedName) bool {
 					return g.qualifiedNamesEqual(name, foreignKey.referenceTableName)
 				})
-				if isDropped || !slices.ContainsFunc(g.addedForeignKeys[g.tableKey(currentTable.name)], isReplacement) {
+				isDeclared := slices.ContainsFunc(g.filteredForeignKeys, func(filtered *AddForeignKey) bool {
+					return g.qualifiedNamesEqual(filtered.tableName, currentTable.name) && g.foreignKeysMatchByColumns(filtered.foreignKey, foreignKey)
+				})
+				if isDropped || isDeclared || !slices.ContainsFunc(g.addedForeignKeys[g.tableKey(currentTable.name)], isReplacement) {
 					continue
 				}
 			}
@@ -1071,6 +1092,14 @@ func (g *Generator) inputAlterTable(input DDL) inputAlterTableStatement {
 func addsForeignKey(s statement) bool {
 	alter, ok := s.(*alterTableStatement)
 	return ok && alter.addsForeignKey()
+}
+
+func addsUnnamedForeignKey(s statement) bool {
+	alter, ok := s.(*alterTableStatement)
+	return ok && slices.ContainsFunc(alter.actions, func(action alterTableAction) bool {
+		add, ok := action.(addForeignKeyAction)
+		return ok && add.foreignKey.constraintName.IsEmpty()
+	})
 }
 
 // alterBundler fuses the ALTER TABLE actions on one table into a single
@@ -8607,8 +8636,12 @@ func FilterTables(ddls []DDL, config database.GeneratorConfig) []DDL {
 func FilterForeignKeys(ddls []DDL, config database.GeneratorConfig) []DDL {
 	return slices.DeleteFunc(ddls, func(ddl DDL) bool {
 		stmt, ok := ddl.(*AddForeignKey)
-		return ok && skipTables([]string{stmt.foreignKey.referenceTableName.RawString()}, config)
+		return ok && addsForeignKeyToSkippedTable(stmt, config)
 	})
+}
+
+func addsForeignKeyToSkippedTable(stmt *AddForeignKey, config database.GeneratorConfig) bool {
+	return skipTables([]string{stmt.foreignKey.referenceTableName.RawString()}, config)
 }
 
 func skipTables(tables []string, config database.GeneratorConfig) bool {
