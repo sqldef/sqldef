@@ -186,3 +186,17 @@ ChangePolicyByRegroupingAndOr:
   desired: |
     CREATE TABLE t (a boolean, b boolean, c boolean);
     CREATE POLICY p ON t USING ((a AND b) OR c);
+PolicyAndRoleNamesThatNeedQuotes:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (id bigint PRIMARY KEY);
+    CREATE POLICY "Read Own" ON users AS PERMISSIVE FOR SELECT TO "user@domain.com", postgres USING (id = 1);
+  desired: |
+    CREATE TABLE users (id bigint PRIMARY KEY);
+    CREATE POLICY "Read Own" ON users AS PERMISSIVE FOR SELECT TO "user@domain.com", postgres USING (id = 2);
+  up: |
+    DROP POLICY "Read Own" ON public.users;
+    CREATE POLICY "Read Own" ON users AS PERMISSIVE FOR SELECT TO "user@domain.com", postgres USING (id = 2);
+  down: |
+    DROP POLICY "Read Own" ON public.users;
+    CREATE POLICY "Read Own" ON users AS PERMISSIVE FOR SELECT TO "user@domain.com", postgres USING (id = 1);
