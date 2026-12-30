@@ -1034,3 +1034,43 @@ InlineReferenceOnExistingMyisamTable:
     );
   up: ""
   down: ""
+
+AddColumnWithReferenceWithoutColumnsToSameTable:
+  legacy_ignore_quotes: false
+  flavor: mariadb
+  current: |
+    CREATE TABLE categories (
+      id int NOT NULL PRIMARY KEY
+    );
+  desired: |
+    CREATE TABLE categories (
+      id int NOT NULL PRIMARY KEY,
+      parent_id int,
+      FOREIGN KEY (parent_id) REFERENCES categories
+    );
+  up: |
+    ALTER TABLE categories ADD COLUMN parent_id int AFTER id;
+  down: |
+    ALTER TABLE categories DROP COLUMN `parent_id`;
+
+AddColumnWithInlineReferenceToOtherDatabase:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      id int
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      id int,
+      account_id int REFERENCES billing.accounts
+    );
+  up: |
+    ALTER TABLE users ADD COLUMN account_id int AFTER id;
+  down: |
+    ALTER TABLE users DROP COLUMN `account_id`;

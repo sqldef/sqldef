@@ -132,10 +132,9 @@ type AddPrimaryKey struct {
 }
 
 type AddForeignKey struct {
-	statement      string
-	tableName      QualifiedName
-	foreignKey     ForeignKey
-	withoutColumns bool // the statement leaves out the referenced columns, see resolveReferenceColumns
+	statement  string
+	tableName  QualifiedName
+	foreignKey ForeignKey
 }
 
 type AddExclusion struct {
@@ -398,6 +397,8 @@ type ForeignKey struct {
 	indexColumns       []Ident
 	referenceTableName QualifiedName
 	referenceColumns   []Ident
+	withoutColumns     bool   // declared without referenceColumns, see resolveReferenceColumns
+	otherDatabase      bool   // MySQL: declared with a database, which referenceTableName leaves out
 	match              string // MATCH FULL and so on, for PostgreSQL
 	onDelete           string
 	onUpdate           string

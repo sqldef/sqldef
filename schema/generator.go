@@ -1078,7 +1078,7 @@ func (g *Generator) alterTable(table QualifiedName, actions ...alterTableAction)
 }
 
 func (g *Generator) addInputForeignKey(input *AddForeignKey) statement {
-	if g.mode == GeneratorModeMysql && input.withoutColumns {
+	if g.mode == GeneratorModeMysql && input.foreignKey.withoutColumns && !input.foreignKey.otherDatabase {
 		// MySQL requires the referenced columns here
 		return g.alterTable(input.tableName, addForeignKeyAction{foreignKey: input.foreignKey})
 	}
@@ -1877,7 +1877,7 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 					}
 				}
 			}
-		} else {
+		} else if !g.isAlwaysSatisfied(&desired.table, fkWithName) {
 			// Foreign key not found, add foreign key.
 			g.addedForeignKeys[g.tableKey(desired.table.name)] = append(g.addedForeignKeys[g.tableKey(desired.table.name)], fkWithName)
 			ddls = append(ddls, g.alterTable(desired.table.name, addForeignKeyAction{foreignKey: fkWithName}))
@@ -2243,6 +2243,9 @@ func (g *Generator) generateDDLsForAddForeignKey(tableName QualifiedName, desire
 		currentForeignKey = g.findForeignKeyByColumns(currentTable, desiredTable.foreignKeys, desiredForeignKey)
 	}
 	if currentForeignKey == nil {
+		if g.isAlwaysSatisfied(desiredTable, desiredForeignKey) {
+			return ddls, nil
+		}
 		// Foreign Key not found, add foreign key
 		g.addedForeignKeys[g.tableKey(tableName)] = append(g.addedForeignKeys[g.tableKey(tableName)], desiredForeignKey)
 		ddls = append(ddls, g.addInputForeignKey(input))
@@ -5894,6 +5897,14 @@ func (g *Generator) findMatchingDesiredForeignKey(desiredForeignKeys []ForeignKe
 	return matched
 }
 
+// isAlwaysSatisfied finds a column that refers to itself, which is what MariaDB makes of `parent_id int
+// REFERENCES t` in t. MariaDB cannot add it to an existing table unless the column has an index.
+func (g *Generator) isAlwaysSatisfied(table *Table, foreignKey ForeignKey) bool {
+	return g.mode == GeneratorModeMysql && foreignKey.withoutColumns &&
+		g.qualifiedNamesEqual(foreignKey.referenceTableName, table.name) &&
+		slices.EqualFunc(foreignKey.indexColumns, foreignKey.referenceColumns, g.identsEqual)
+}
+
 func (g *Generator) dropForeignKey(tableName QualifiedName, constraintName Ident) statement {
 	if g.mode == GeneratorModeMysql {
 		// MySQL 5.7 has no DROP CONSTRAINT, and that of TiDB does not find foreign keys
@@ -6054,12 +6065,16 @@ func (g *Generator) resolveInlineReferences(ddls []DDL, currentDDLs []DDL) {
 	for _, ddl := range ddls {
 		if stmt, ok := ddl.(*AddForeignKey); ok && g.config.MysqlInlineReferences == database.MysqlInlineReferencesSameColumn && len(stmt.foreignKey.referenceColumns) == 0 {
 			stmt.foreignKey.referenceColumns = stmt.foreignKey.indexColumns
-			stmt.withoutColumns = true
+			stmt.foreignKey.withoutColumns = true
 		}
 		stmt, ok := ddl.(*CreateTable)
 		if !ok {
 			continue
 		}
+		// A reference to another database has lost its target, so it isn't added
+		stmt.table.foreignKeys = slices.DeleteFunc(stmt.table.foreignKeys, func(foreignKey ForeignKey) bool {
+			return foreignKey.inline && len(foreignKey.referenceColumns) == 0 && foreignKey.otherDatabase
+		})
 		inlineReferences := g.config.MysqlInlineReferences
 		engine := cmp.Or(engineOf(stmt.table), currentEngineOf(stmt.table), "InnoDB")
 		if !strings.EqualFold(engine, "InnoDB") {
@@ -6074,6 +6089,7 @@ func (g *Generator) resolveInlineReferences(ddls []DDL, currentDDLs []DDL) {
 			for i, foreignKey := range stmt.table.foreignKeys {
 				if len(foreignKey.referenceColumns) == 0 {
 					stmt.table.foreignKeys[i].referenceColumns = foreignKey.indexColumns
+					stmt.table.foreignKeys[i].withoutColumns = true
 				}
 			}
 		case database.MysqlInlineReferencesPrimaryKey:
@@ -6108,9 +6124,22 @@ func (g *Generator) resolveReferenceColumns(ddls []DDL, fallback []DDL) {
 		if len(foreignKey.referenceColumns) > 0 {
 			return
 		}
+		foreignKey.withoutColumns = true
+		if foreignKey.otherDatabase {
+			return
+		}
 		foreignKey.referenceColumns = g.primaryKeyColumns(ddls, foreignKey.referenceTableName)
 		if len(foreignKey.referenceColumns) == 0 {
 			foreignKey.referenceColumns = g.primaryKeyColumns(fallback, foreignKey.referenceTableName)
+		}
+		if g.mode == GeneratorModePostgres && g.legacyIgnoreQuotes {
+			// The generated statement quotes the names, whatever the primary key does
+			foreignKey.referenceColumns = util.TransformSlice(foreignKey.referenceColumns, func(column Ident) Ident {
+				if column.Quoted {
+					return column
+				}
+				return Ident{Name: strings.ToLower(column.Name)}
+			})
 		}
 	}
 	for _, ddl := range ddls {
@@ -6120,7 +6149,6 @@ func (g *Generator) resolveReferenceColumns(ddls []DDL, fallback []DDL) {
 				resolve(&stmt.table.foreignKeys[i])
 			}
 		case *AddForeignKey:
-			stmt.withoutColumns = stmt.withoutColumns || len(stmt.foreignKey.referenceColumns) == 0
 			resolve(&stmt.foreignKey)
 		}
 	}

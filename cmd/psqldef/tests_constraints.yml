@@ -4280,3 +4280,31 @@ AddUnnamedForeignKeyNextToRecreatedOne:
     ALTER TABLE public.users DROP CONSTRAINT users_owner_fkey;
     ALTER TABLE public.users ADD CONSTRAINT users_owner_fkey FOREIGN KEY (owner) REFERENCES public.members (id);
     ALTER TABLE public.users DROP CONSTRAINT users_owner_fkey1;
+
+ChangeReferenceToTableWithUpperCasePrimaryKey:
+  current: |
+    CREATE TABLE accounts (
+      ID int PRIMARY KEY
+    );
+    CREATE TABLE members (
+      ID int PRIMARY KEY
+    );
+    CREATE TABLE users (
+      owner int REFERENCES accounts
+    );
+  desired: |
+    CREATE TABLE accounts (
+      ID int PRIMARY KEY
+    );
+    CREATE TABLE members (
+      ID int PRIMARY KEY
+    );
+    CREATE TABLE users (
+      owner int REFERENCES members
+    );
+  up: |
+    ALTER TABLE "public"."users" ADD FOREIGN KEY ("owner") REFERENCES "public"."members" ("id");
+    ALTER TABLE "public"."users" DROP CONSTRAINT "users_owner_fkey";
+  down: |
+    ALTER TABLE "public"."users" ADD FOREIGN KEY ("owner") REFERENCES "public"."accounts" ("id");
+    ALTER TABLE "public"."users" DROP CONSTRAINT "users_owner_fkey1";
