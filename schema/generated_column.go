@@ -559,7 +559,7 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table, desiredDD
 						return err
 					}
 					g.partitionNames[normalizeNameKey(current.name, g.defaultSchema, g.mode, g.legacyIgnoreQuotes, g.config.MysqlLowerCaseTableNames)] = limits.Partitions
-					if change == generatedColumnSetExpression && limits.NoVirtualSetExpression && desiredColumn.generated.generatedType == GeneratedTypeVirtual {
+					if change == generatedColumnSetExpression && (limits.KeyReaders || limits.NoVirtualSetExpression && desiredColumn.generated.generatedType == GeneratedTypeVirtual) {
 						change = generatedColumnRecreate
 					}
 					isUnmanaged := func(name QualifiedName) bool { return !g.managesRelation(name) }
@@ -574,7 +574,7 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table, desiredDD
 						reason = "a partition has an expression of its own for it"
 					} else if change == generatedColumnRecreate && (hasOtherReaders || slices.ContainsFunc(limits.Referencing, isUnmanaged)) {
 						reason = "something that psqldef doesn't create again reads it"
-					} else if change == generatedColumnRecreate && limits.UnwritableConstraint {
+					} else if limits.UnwritableConstraint && (change == generatedColumnRecreate || change == generatedColumnSetExpression && g.isLinkedByForeignKey(current, currentColumn.name)) {
 						reason = "a constraint on it has a clause, a name or a comment that psqldef can't write"
 					} else if change == generatedColumnRecreate && g.isReadInOtherCase(current, desired, desiredColumn, desiredDDLs) {
 						reason = "the schema has a statement to create again that reads a column in another case without quotes"
@@ -1108,6 +1108,9 @@ func (g *Generator) releaseConstraintsForSetExpression(current, desired *Table, 
 	})
 	keepsForeignKey := func(referencing *Table, foreignKey ForeignKey) bool {
 		table := g.desiredTableOf(referencing)
+		if table != nil && !foreignKey.constraintName.IsEmpty() && g.setsExpressionsOfBothSides(referencing, foreignKey) {
+			return false
+		}
 		return foreignKey.constraintName.IsEmpty() || staysUndeclared(referencing, foreignKey) || table != nil && slices.ContainsFunc(table.foreignKeys, func(other ForeignKey) bool {
 			return named(other.constraintName, foreignKey.constraintName) && g.areSameForeignKeys(foreignKey, other)
 		})
@@ -1120,6 +1123,35 @@ func (g *Generator) releaseConstraintsForSetExpression(current, desired *Table, 
 	})
 	ddls = append(ddls, g.releaseForeignKeysTo(current, column, keepsForeignKey)...)
 	return ddls
+}
+
+// setsExpressionOf reports whether one of the columns of a current table gets another generation expression in place
+func (g *Generator) setsExpressionOf(current *Table, names []Ident) bool {
+	desired := g.desiredTableOf(current)
+	return desired != nil && slices.ContainsFunc(getSortedColumns(desired.columns), func(column *Column) bool {
+		was := g.currentColumn(current, column)
+		return was != nil && slices.ContainsFunc(names, func(name Ident) bool { return g.identsEqual(name, was.name) }) &&
+			g.postgresGeneratedColumnChange(current, desired, was, column) == generatedColumnSetExpression
+	})
+}
+
+// setsExpressionsOfBothSides reports whether a foreign key has to go while its columns change, as PostgreSQL would
+// check the new values of one side against the old ones of the other
+func (g *Generator) setsExpressionsOfBothSides(referencing *Table, foreignKey ForeignKey) bool {
+	referenced := g.findTableByName(g.currentTables, foreignKey.referenceTableName)
+	return referenced != nil && g.setsExpressionOf(referencing, foreignKey.indexColumns) && g.setsExpressionOf(referenced, foreignKey.referenceColumns)
+}
+
+// isLinkedByForeignKey reports whether such a foreign key has a column on one of its sides
+func (g *Generator) isLinkedByForeignKey(table *Table, column Ident) bool {
+	isColumn := func(name Ident) bool { return g.identsEqual(name, column) }
+	return slices.ContainsFunc(g.currentTables, func(referencing *Table) bool {
+		return slices.ContainsFunc(referencing.foreignKeys, func(foreignKey ForeignKey) bool {
+			return (referencing == table && slices.ContainsFunc(foreignKey.indexColumns, isColumn) ||
+				g.qualifiedNamesEqual(foreignKey.referenceTableName, table.name) && slices.ContainsFunc(foreignKey.referenceColumns, isColumn)) &&
+				g.setsExpressionsOfBothSides(referencing, foreignKey)
+		})
+	})
 }
 
 // releaseColumnDependents drops the policies, the exclusions and the triggers that read a column of a table and the

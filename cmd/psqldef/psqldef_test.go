@@ -3995,6 +3995,40 @@ func TestPsqldefChangesColumnThatGeneratedColumnItLeavesReads(t *testing.T) {
 	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, desired, config))
 }
 
+func TestPsqldefChangeGenerationExpressionsThatForeignKeyLinks(t *testing.T) {
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	schema := `CREATE TABLE users (email text, key text GENERATED ALWAYS AS (%[1]s) STORED UNIQUE);
+CREATE TABLE posts (email text, key text GENERATED ALWAYS AS (%[1]s) STORED, CONSTRAINT posts_key_fkey FOREIGN KEY (key) REFERENCES users (key));
+CREATE TABLE nodes (name text, parent text, key text GENERATED ALWAYS AS (%[1]s) STORED UNIQUE, email text, parent_key text GENERATED ALWAYS AS (%[1]s) STORED, CONSTRAINT nodes_key_fkey FOREIGN KEY (parent_key) REFERENCES nodes (key));
+`
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "lower(email)")+"INSERT INTO users VALUES (' A@x ');\nINSERT INTO posts VALUES (' A@x ');\nINSERT INTO nodes (email) VALUES (' A@x ');\n")
+	desired := fmt.Sprintf(schema, "lower(trim(email))")
+	assert.Contains(t, assertApplyOutputWithConfig(t, desired, config), "FOREIGN KEY")
+	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, desired, config))
+}
+
+func TestPsqldefLeavesGeneratedColumnsThatForeignKeyNotValidLinks(t *testing.T) {
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	schema := `CREATE TABLE users (email text, key text GENERATED ALWAYS AS (%[1]s) STORED UNIQUE);
+CREATE TABLE posts (email text, key text GENERATED ALWAYS AS (%[1]s) STORED%[2]s);
+`
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "lower(email)", "")+"ALTER TABLE posts ADD CONSTRAINT posts_key_fkey FOREIGN KEY (key) REFERENCES users (key) NOT VALID;\n")
+	t.Setenv("PSQLDEF_PARSER", "")
+	desired := fmt.Sprintf(schema, "lower(trim(email))", ", CONSTRAINT posts_key_fkey FOREIGN KEY (key) REFERENCES users (key)")
+	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, desired, config))
+}
+
+func TestPsqldefChangeGenerationExpressionOfKeyThatViewGroupsBy(t *testing.T) {
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	schema := "CREATE TABLE items (id integer, total integer GENERATED ALWAYS AS (id * %d) STORED, CONSTRAINT items_pkey PRIMARY KEY (total));\nCREATE VIEW totals AS SELECT total, id FROM items GROUP BY total;\n"
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, 2))
+	assert.Contains(t, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, 3), config), "CREATE VIEW")
+	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, 3), config))
+}
+
 func TestPsqldefRecreateGeneratedColumnWithCopiesOnPartitions(t *testing.T) {
 	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
 	schema := `CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;

@@ -129,6 +129,9 @@ type GeneratorConfig struct {
 type PostgresGeneratedColumnLimits struct {
 	// NoVirtualSetExpression is set where PostgreSQL has no SET EXPRESSION for a virtual column
 	NoVirtualSetExpression bool
+	// KeyReaders is set where a view depends on a primary key that has the column, as one that groups by it
+	// does. SET EXPRESSION creates the key again, which PostgreSQL refuses then.
+	KeyReaders bool
 	// PartitionExpressions is set where a partition has another expression for the column
 	PartitionExpressions bool
 	// Partitions are the partitions of the table, on every level
