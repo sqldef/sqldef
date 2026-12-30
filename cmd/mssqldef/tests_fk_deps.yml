@@ -682,3 +682,22 @@ AddForeignKeysWhoseGeneratedNamesAreEqual:
   down: |
     ALTER TABLE dbo.users DROP CONSTRAINT [FK_users_main_account_id];
     ALTER TABLE dbo.users_main DROP CONSTRAINT [FK_users_main_account_id_2];
+
+AddUnnamedForeignKeyNextToNamedOne:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int,
+      CONSTRAINT users_account FOREIGN KEY (account_id) REFERENCES accounts (id) ON DELETE CASCADE
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int REFERENCES accounts,
+      CONSTRAINT users_account FOREIGN KEY (account_id) REFERENCES accounts (id) ON DELETE CASCADE
+    );

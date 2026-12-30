@@ -848,15 +848,15 @@ ChangeForeignKeyAddedWithoutColumns:
   legacy_ignore_quotes: false
   current: |
     CREATE TABLE accounts (
-      id int NOT NULL PRIMARY KEY
+      account_id int NOT NULL PRIMARY KEY
     );
     CREATE TABLE users (
       account_id int
     );
-    ALTER TABLE users ADD CONSTRAINT users_account FOREIGN KEY (account_id) REFERENCES accounts (id);
+    ALTER TABLE users ADD CONSTRAINT users_account FOREIGN KEY (account_id) REFERENCES accounts (account_id);
   desired: |
     CREATE TABLE accounts (
-      id int NOT NULL PRIMARY KEY
+      account_id int NOT NULL PRIMARY KEY
     );
     CREATE TABLE users (
       account_id int
@@ -864,31 +864,31 @@ ChangeForeignKeyAddedWithoutColumns:
     ALTER TABLE users ADD CONSTRAINT users_account FOREIGN KEY (account_id) REFERENCES accounts ON DELETE CASCADE;
   up: |
     ALTER TABLE `users` DROP FOREIGN KEY `users_account`;
-    ALTER TABLE users ADD CONSTRAINT users_account FOREIGN KEY (account_id) REFERENCES accounts (id) ON DELETE CASCADE;
+    ALTER TABLE users ADD CONSTRAINT users_account FOREIGN KEY (account_id) REFERENCES accounts (account_id) ON DELETE CASCADE;
   down: |
     ALTER TABLE `users` DROP FOREIGN KEY `users_account`;
-    ALTER TABLE users ADD CONSTRAINT users_account FOREIGN KEY (account_id) REFERENCES accounts (id);
+    ALTER TABLE users ADD CONSTRAINT users_account FOREIGN KEY (account_id) REFERENCES accounts (account_id);
 
 AddUnnamedForeignKeyWithAlterTable:
   legacy_ignore_quotes: false
   flavor: "!tidb"
   current: |
     CREATE TABLE accounts (
-      id int NOT NULL PRIMARY KEY
+      account_id int NOT NULL PRIMARY KEY
     );
     CREATE TABLE users (
       account_id int
     );
   desired: |
     CREATE TABLE accounts (
-      id int NOT NULL PRIMARY KEY
+      account_id int NOT NULL PRIMARY KEY
     );
     CREATE TABLE users (
       account_id int
     );
     ALTER TABLE users ADD FOREIGN KEY (account_id) REFERENCES accounts;
   up: |
-    ALTER TABLE users ADD FOREIGN KEY (account_id) REFERENCES accounts (id);
+    ALTER TABLE users ADD FOREIGN KEY (account_id) REFERENCES accounts (account_id);
   down: |
     ALTER TABLE users DROP FOREIGN KEY `users_ibfk_1`;
     ALTER TABLE `users` DROP INDEX `account_id`;
@@ -959,3 +959,29 @@ AddForeignKeysWhoseGeneratedNamesAreEqual:
     ALTER TABLE `users` DROP INDEX `users_main_account_id_fk`;
     ALTER TABLE users_main DROP FOREIGN KEY `users_main_account_id_2_fk`;
     ALTER TABLE `users_main` DROP INDEX `users_main_account_id_2_fk`;
+
+ReferenceWithoutColumnsToSameNamedColumn:
+  legacy_ignore_quotes: false
+  flavor: mariadb
+  current: |
+    CREATE TABLE accounts (
+      code int NOT NULL PRIMARY KEY,
+      id int NOT NULL UNIQUE
+    );
+    CREATE TABLE users (
+      id int
+    );
+  desired: |
+    CREATE TABLE accounts (
+      code int NOT NULL PRIMARY KEY,
+      id int NOT NULL UNIQUE
+    );
+    CREATE TABLE users (
+      id int,
+      FOREIGN KEY (id) REFERENCES accounts
+    );
+  up: |
+    ALTER TABLE users ADD CONSTRAINT users_id_fk FOREIGN KEY (id) REFERENCES accounts (id);
+  down: |
+    ALTER TABLE users DROP FOREIGN KEY `users_id_fk`;
+    ALTER TABLE `users` DROP INDEX `users_id_fk`;

@@ -4157,3 +4157,51 @@ AddTemporalForeignKeyWithoutColumns:
     ALTER TABLE public.bookings ADD FOREIGN KEY (room_id, PERIOD valid) REFERENCES public.rooms (id, PERIOD valid);
   down: |
     ALTER TABLE public.bookings DROP CONSTRAINT bookings_room_id_valid_fkey;
+
+AddUnnamedForeignKeyNextToNamedOne:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int,
+      CONSTRAINT users_account FOREIGN KEY (account_id) REFERENCES accounts (id) ON DELETE CASCADE
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int REFERENCES accounts,
+      CONSTRAINT users_account FOREIGN KEY (account_id) REFERENCES accounts (id) ON DELETE CASCADE
+    );
+  up: |
+    ALTER TABLE public.users ADD FOREIGN KEY (account_id) REFERENCES public.accounts (id);
+  down: |
+    ALTER TABLE public.users DROP CONSTRAINT users_account_id_fkey;
+
+ChangeOneOfUnnamedForeignKeysOnSameColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int REFERENCES accounts,
+      FOREIGN KEY (account_id) REFERENCES accounts ON UPDATE CASCADE
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int PRIMARY KEY
+    );
+    CREATE TABLE users (
+      account_id int REFERENCES accounts ON DELETE CASCADE,
+      FOREIGN KEY (account_id) REFERENCES accounts ON UPDATE CASCADE
+    );
+  up: |
+    ALTER TABLE public.users DROP CONSTRAINT users_account_id_fkey;
+    ALTER TABLE public.users ADD CONSTRAINT users_account_id_fkey FOREIGN KEY (account_id) REFERENCES public.accounts (id) ON DELETE CASCADE;
+  down: |
+    ALTER TABLE public.users DROP CONSTRAINT users_account_id_fkey;
+    ALTER TABLE public.users ADD CONSTRAINT users_account_id_fkey FOREIGN KEY (account_id) REFERENCES public.accounts (id);

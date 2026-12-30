@@ -1786,7 +1786,7 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 			// databases auto-generate names (e.g., MySQL's "books_ibfk_1", PostgreSQL's
 			// "table_column_fkey", or MSSQL's "FK__posts__user_id__...") but the user's
 			// schema doesn't specify a name.
-			matchedCurrentFK = g.findForeignKeyByColumns(currentTable.foreignKeys, desiredForeignKey)
+			matchedCurrentFK = g.findForeignKeyByColumns(&currentTable, desired.table.foreignKeys, desiredForeignKey)
 			if matchedCurrentFK != nil {
 				// Use the existing constraint name from the current state
 				constraintName = matchedCurrentFK.constraintName
@@ -2189,16 +2189,13 @@ func (g *Generator) generateDDLsForCreateIndex(tableName QualifiedName, desiredI
 func (g *Generator) generateDDLsForAddForeignKey(tableName QualifiedName, desiredForeignKey ForeignKey, input *AddForeignKey) ([]statement, error) {
 	var ddls []statement
 
-	// Unnamed foreign key: match the server-named one by columns.
-	findForeignKey := func(foreignKeys []ForeignKey) *ForeignKey {
-		if desiredForeignKey.constraintName.IsEmpty() {
-			return g.findForeignKeyByColumns(foreignKeys, desiredForeignKey)
-		}
-		return g.findForeignKeyByName(foreignKeys, desiredForeignKey.constraintName)
-	}
-
 	currentTable := g.findTableByName(g.currentTables, tableName)
-	currentForeignKey := findForeignKey(currentTable.foreignKeys)
+	desiredTable := g.findTableByName(g.desiredTables, tableName)
+	currentForeignKey := g.findForeignKeyByName(currentTable.foreignKeys, desiredForeignKey.constraintName)
+	if desiredForeignKey.constraintName.IsEmpty() {
+		// Unnamed foreign key: match the server-named one by columns.
+		currentForeignKey = g.findForeignKeyByColumns(currentTable, desiredTable.foreignKeys, desiredForeignKey)
+	}
 	if currentForeignKey == nil {
 		// Foreign Key not found, add foreign key
 		ddls = append(ddls, g.addInputForeignKey(input))
@@ -2208,17 +2205,8 @@ func (g *Generator) generateDDLsForAddForeignKey(tableName QualifiedName, desire
 		if !g.areSameForeignKeys(*currentForeignKey, desiredForeignKey) {
 			ddls = append(ddls, g.dropForeignKey(currentTable.name, currentForeignKey.constraintName))
 			ddls = append(ddls, g.addInputForeignKey(input))
-			if g.identsEqual(desiredForeignKey.constraintName, currentForeignKey.constraintName) {
-				g.recreatedForeignKeys[g.foreignKeyKey(currentTable.name, currentForeignKey.constraintName)] = true
-			}
+			g.recreatedForeignKeys[g.foreignKeyKey(currentTable.name, currentForeignKey.constraintName)] = true
 		}
-	}
-
-	// Examine indexes in desiredTable to delete obsoleted indexes later
-	desiredTable := g.findTableByName(g.desiredTables, tableName)
-	// Only add to desiredTable.foreignKeys if it doesn't already exist (it may have been pre-populated from aggregation)
-	if findForeignKey(desiredTable.foreignKeys) == nil {
-		desiredTable.foreignKeys = append(desiredTable.foreignKeys, desiredForeignKey)
 	}
 
 	return ddls, nil
@@ -5776,17 +5764,32 @@ func (g *Generator) findForeignKeyByName(foreignKeys []ForeignKey, constraintNam
 	return nil
 }
 
-// findForeignKeyByColumns finds a foreign key by matching its columns and reference table/columns.
-// This is used when the desired FK has no explicit constraint name, to match against existing FKs
-// that may have auto-generated names (e.g., MySQL's "table_ibfk_N" pattern).
-func (g *Generator) findForeignKeyByColumns(foreignKeys []ForeignKey, desired ForeignKey) *ForeignKey {
-	for i := range foreignKeys {
-		fk := &foreignKeys[i]
-		if g.foreignKeysMatchByColumns(*fk, desired) {
-			return fk
+// findForeignKeyByColumns finds the current foreign key that the desired one without a name stands for, by its
+// columns and its reference table/columns. The name of the current one may be auto-generated (e.g., MySQL's
+// "table_ibfk_N" pattern). One that has other options is left to the desired foreign key that it belongs to.
+func (g *Generator) findForeignKeyByColumns(currentTable *Table, desiredForeignKeys []ForeignKey, desired ForeignKey) *ForeignKey {
+	var candidate *ForeignKey
+	for i := range currentTable.foreignKeys {
+		current := &currentTable.foreignKeys[i]
+		if !g.foreignKeysMatchByColumns(*current, desired) {
+			continue
+		}
+		if g.areSameForeignKeys(*current, desired) {
+			return current
+		}
+		if candidate != nil || g.recreatedForeignKeys[g.foreignKeyKey(currentTable.name, current.constraintName)] {
+			continue
+		}
+		if !slices.ContainsFunc(desiredForeignKeys, func(other ForeignKey) bool {
+			if other.constraintName.IsEmpty() {
+				return g.areSameForeignKeys(*current, other)
+			}
+			return g.identsEqual(current.constraintName, other.constraintName)
+		}) {
+			candidate = current
 		}
 	}
-	return nil
+	return candidate
 }
 
 // generateForeignKeyName names a foreign key that is added without a name after its first column. A name that
@@ -5827,17 +5830,21 @@ func (g *Generator) generateForeignKeyName(currentTable *Table, desiredTable *Ta
 // findMatchingDesiredForeignKey finds an unnamed desired foreign key that the current FK (with an
 // auto-generated name) stands for, to decide whether the current FK should be kept or dropped.
 func (g *Generator) findMatchingDesiredForeignKey(desiredForeignKeys []ForeignKey, current ForeignKey) *ForeignKey {
+	var matched *ForeignKey
 	for i := range desiredForeignKeys {
 		fk := &desiredForeignKeys[i]
 		// Only match against desired FKs that don't have explicit names
-		if !fk.constraintName.IsEmpty() {
+		if !fk.constraintName.IsEmpty() || !g.foreignKeysMatchByColumns(*fk, current) {
 			continue
 		}
-		if g.foreignKeysMatchByColumns(*fk, current) {
+		if g.areSameForeignKeys(*fk, current) {
 			return fk
 		}
+		if matched == nil {
+			matched = fk
+		}
 	}
-	return nil
+	return matched
 }
 
 func (g *Generator) dropForeignKey(tableName QualifiedName, constraintName Ident) statement {
@@ -5977,18 +5984,21 @@ func (g *Generator) renameTable(table *Table, oldTableName, name QualifiedName) 
 }
 
 // resolveInlineReferences gives the foreign keys declared as `column REFERENCES table` the meaning that they
-// have on the MySQL-compatible server. PostgreSQL and SQL Server refer to the primary key, see
+// have on the MySQL-compatible server. MariaDB reads the table-level ones without columns in the same way. PostgreSQL and SQL Server refer to the primary key, see
 // resolveReferenceColumns.
 func resolveInlineReferences(ddls []DDL, mode GeneratorMode, config database.GeneratorConfig) {
 	if mode != GeneratorModeMysql {
 		return
 	}
 	for _, ddl := range ddls {
+		if stmt, ok := ddl.(*AddForeignKey); ok && config.MysqlInlineReferences == database.MysqlInlineReferencesSameColumn && len(stmt.foreignKey.referenceColumns) == 0 {
+			stmt.foreignKey.referenceColumns = stmt.foreignKey.indexColumns
+			stmt.withoutColumns = true
+		}
 		stmt, ok := ddl.(*CreateTable)
 		if !ok {
 			continue
 		}
-		isBare := func(foreignKey ForeignKey) bool { return foreignKey.inline && len(foreignKey.referenceColumns) == 0 }
 		inlineReferences := config.MysqlInlineReferences
 		for option, value := range util.CanonicalMapIter(stmt.table.options) {
 			if strings.EqualFold(option, "engine") && !strings.EqualFold(strings.Trim(value, `'"`), "InnoDB") {
@@ -5997,10 +6007,12 @@ func resolveInlineReferences(ddls []DDL, mode GeneratorMode, config database.Gen
 		}
 		switch inlineReferences {
 		case database.MysqlInlineReferencesIgnored:
-			stmt.table.foreignKeys = slices.DeleteFunc(stmt.table.foreignKeys, isBare)
+			stmt.table.foreignKeys = slices.DeleteFunc(stmt.table.foreignKeys, func(foreignKey ForeignKey) bool {
+				return foreignKey.inline && len(foreignKey.referenceColumns) == 0
+			})
 		case database.MysqlInlineReferencesSameColumn:
 			for i, foreignKey := range stmt.table.foreignKeys {
-				if isBare(foreignKey) {
+				if len(foreignKey.referenceColumns) == 0 {
 					stmt.table.foreignKeys[i].referenceColumns = foreignKey.indexColumns
 				}
 			}
@@ -6029,7 +6041,7 @@ func (g *Generator) resolveReferenceColumns(ddls []DDL, fallback []DDL) {
 				resolve(&stmt.table.foreignKeys[i])
 			}
 		case *AddForeignKey:
-			stmt.withoutColumns = len(stmt.foreignKey.referenceColumns) == 0
+			stmt.withoutColumns = stmt.withoutColumns || len(stmt.foreignKey.referenceColumns) == 0
 			resolve(&stmt.foreignKey)
 		}
 	}
