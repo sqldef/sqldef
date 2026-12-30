@@ -342,6 +342,46 @@ func TestExportDDLsIncludesColumnComments(t *testing.T) {
 	assert.Contains(t, exported, `COMMENT ON COLUMN "public"."comment_target"."note" IS 'memo';`)
 }
 
+// A query must not read rows while it makes another query: the rows hold a connection, and with
+// dump_concurrency: 1 the pool has no other, so the export would wait forever.
+func TestExportDDLsOnOneConnection(t *testing.T) {
+	db := setupTestDatabase(t)
+	defer db.Close()
+
+	_, err := db.DB().Exec(`
+		CREATE TABLE users (
+			id bigint PRIMARY KEY,
+			name text
+		);
+		COMMENT ON TABLE users IS 'users';
+		CREATE VIEW user_names AS SELECT name FROM users;
+		CREATE MATERIALIZED VIEW user_ids AS SELECT id FROM users;
+		CREATE INDEX user_ids_id ON user_ids (id);
+	`)
+	require.NoError(t, err)
+
+	export := func(dumpConcurrency int) string {
+		config := db.GetConfig()
+		config.DumpConcurrency = dumpConcurrency
+		d, err := NewDatabase(config)
+		require.NoError(t, err)
+		defer d.Close()
+		d.SetGeneratorConfig(database.GeneratorConfig{
+			LegacyIgnoreQuotes: true,
+			ManagedRoles:       []string{"postgres"},
+		})
+		exported, err := d.ExportDDLs()
+		require.NoError(t, err)
+		return exported
+	}
+
+	exported := export(1)
+	assert.Contains(t, exported, `COMMENT ON TABLE "public"."users" IS 'users';`)
+	assert.Contains(t, exported, `CREATE VIEW "public"."user_names" AS`)
+	assert.Contains(t, exported, `CREATE INDEX user_ids_id ON public.user_ids USING btree (id);`)
+	assert.Equal(t, exported, export(0))
+}
+
 // Helper functions
 
 func setupTestDatabase(t *testing.T) *PostgresDatabase {
