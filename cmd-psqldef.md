@@ -743,6 +743,8 @@ manage:
 
 Rules are evaluated in order; the first match wins. `target` is a regular expression matched against the grantee name, anchored with `^...$` (empty matches all). Grantees matching no rule are left completely untouched: their GRANTs in the desired schema are ignored, and their existing privileges are excluded from the diff and `--export`.
 
+The privileges of an object's owner are not managed: `--export` leaves them out, and a `GRANT` to the owner in the desired schema is ignored. A role that `ALTER ... OWNER TO` makes the owner keeps the privileges it was granted before, as the owner's.
+
 `drop` (default `false`) controls whether REVOKE statements are emitted for that grantee — for privileges that drifted or were removed from the desired schema, and for `REVOKE GRANT OPTION FOR` downgrades. Unlike the legacy behavior where REVOKE was tied to the global `enable_drop`, the rule's `drop` decides alone: a role with `drop: true` converges even when `enable_drop` is `false` (destructive object drops stay blocked), and a role with `drop: false` only ever gains privileges, with skipped revokes shown as `-- Skipped: ...`.
 
 When `manage.privilege` is set, the deprecated `managed_roles` option is ignored (a warning is logged if both are present). An empty `manage.privilege:` section manages all grantees with REVOKE disabled by default.

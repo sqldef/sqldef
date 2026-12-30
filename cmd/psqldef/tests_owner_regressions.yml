@@ -450,3 +450,158 @@ OwnerQuotedViewRecreationWithPrivileges:
     GRANT SELECT ON TABLE public."V.Users" TO "readonly_user";
   down: |
     CREATE OR REPLACE VIEW "V.Users" AS SELECT id, name FROM users;
+
+OwnerChangeKeepsPrivilegesOfNewOwner:
+  legacy_ignore_quotes: false
+  manage:
+    owner: true
+    privilege:
+      - target: app_user|readonly_user
+        drop: true
+  current: |
+    CREATE TABLE users (id BIGINT PRIMARY KEY);
+    GRANT SELECT, INSERT ON TABLE users TO app_user;
+    GRANT SELECT ON TABLE users TO readonly_user;
+  desired: |
+    CREATE TABLE users (id BIGINT PRIMARY KEY);
+    ALTER TABLE users OWNER TO app_user;
+  up: |
+    ALTER TABLE users OWNER TO app_user;
+    REVOKE SELECT ON TABLE public.users FROM "readonly_user";
+  down: |
+    GRANT SELECT ON TABLE public.users TO "readonly_user";
+
+OwnerChangeKeepsPrivilegesOfNewOwnerOnView:
+  legacy_ignore_quotes: false
+  manage:
+    owner: true
+    privilege:
+      - target: app_user
+        drop: true
+  current: |
+    CREATE TABLE users (id BIGINT PRIMARY KEY);
+    CREATE VIEW v_users AS SELECT id FROM users;
+    CREATE MATERIALIZED VIEW mv_users AS SELECT id FROM users;
+    GRANT SELECT ON TABLE v_users TO app_user;
+    GRANT SELECT ON TABLE mv_users TO app_user;
+  desired: |
+    CREATE TABLE users (id BIGINT PRIMARY KEY);
+    CREATE VIEW v_users AS SELECT id FROM users;
+    CREATE MATERIALIZED VIEW mv_users AS SELECT id FROM users;
+    ALTER TABLE v_users OWNER TO app_user;
+    ALTER TABLE mv_users OWNER TO app_user;
+  up: |
+    ALTER TABLE v_users OWNER TO app_user;
+    ALTER TABLE mv_users OWNER TO app_user;
+  down: ""
+
+OwnerChangeKeepsPrivilegesOfNewOwnerOnSequence:
+  legacy_ignore_quotes: false
+  manage:
+    owner: true
+    privilege:
+      - target: app_user
+        drop: true
+  current: |
+    CREATE SEQUENCE user_seq;
+    GRANT USAGE ON SEQUENCE user_seq TO app_user;
+  desired: |
+    CREATE SEQUENCE user_seq;
+    ALTER SEQUENCE user_seq OWNER TO app_user;
+  up: |
+    ALTER SEQUENCE user_seq OWNER TO app_user;
+  down: ""
+
+# PostgreSQL gives the sequence of a serial or identity column to the new owner of its table
+OwnerChangeKeepsPrivilegesOfNewOwnerOnColumnSequence:
+  legacy_ignore_quotes: false
+  manage:
+    owner: true
+    privilege:
+      - target: app_user|readonly_user
+        drop: true
+  current: |
+    CREATE TABLE users (id BIGSERIAL PRIMARY KEY);
+    CREATE TABLE posts (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY);
+    GRANT USAGE ON SEQUENCE users_id_seq TO app_user;
+    GRANT USAGE ON SEQUENCE users_id_seq TO readonly_user;
+    GRANT USAGE ON SEQUENCE posts_id_seq TO app_user;
+  desired: |
+    CREATE TABLE users (id BIGSERIAL PRIMARY KEY);
+    CREATE TABLE posts (id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY);
+    ALTER TABLE users OWNER TO app_user;
+    ALTER TABLE posts OWNER TO app_user;
+  up: |
+    ALTER TABLE users OWNER TO app_user;
+    ALTER TABLE posts OWNER TO app_user;
+    REVOKE USAGE ON SEQUENCE public.users_id_seq FROM "readonly_user";
+  down: |
+    GRANT USAGE ON SEQUENCE public.users_id_seq TO "readonly_user";
+
+# The table stays with its owner, so the role holds its privileges as any other grantee
+OwnerChangeIgnoredRevokesUndeclaredPrivileges:
+  legacy_ignore_quotes: false
+  manage:
+    owner: [app_user]
+    privilege:
+      - target: app_user
+        drop: true
+  current: |
+    CREATE TABLE users (id BIGINT PRIMARY KEY);
+    GRANT SELECT ON TABLE users TO app_user;
+  desired: |
+    CREATE TABLE users (id BIGINT PRIMARY KEY);
+    ALTER TABLE users OWNER TO app_user;
+  up: |
+    REVOKE SELECT ON TABLE public.users FROM "app_user";
+  down: |
+    GRANT SELECT ON TABLE public.users TO "app_user";
+
+OwnerChangeWithGrantToNewOwner:
+  legacy_ignore_quotes: false
+  manage:
+    owner: true
+    privilege:
+      - target: app_user
+        drop: true
+  current: |
+    CREATE TABLE users (id BIGINT PRIMARY KEY);
+    GRANT SELECT, INSERT ON TABLE users TO app_user WITH GRANT OPTION;
+  desired: |
+    CREATE TABLE users (id BIGINT PRIMARY KEY);
+    ALTER TABLE users OWNER TO app_user;
+    GRANT SELECT ON TABLE users TO app_user;
+  up: |
+    ALTER TABLE users OWNER TO app_user;
+  down: ""
+
+OwnerGrantToOwnerIsIdempotent:
+  legacy_ignore_quotes: false
+  manage:
+    owner: true
+    privilege:
+      - target: app_user|readonly_user
+        drop: true
+  desired: |
+    CREATE TABLE users (id BIGSERIAL PRIMARY KEY);
+    ALTER TABLE users OWNER TO app_user;
+    GRANT ALL ON TABLE users TO app_user, readonly_user;
+    GRANT USAGE ON SEQUENCE users_id_seq TO app_user;
+
+OwnerGrantToOwnerWithoutManagedOwner:
+  legacy_ignore_quotes: false
+  manage:
+    owner: false
+    privilege:
+      - target: app_user|readonly_user
+        drop: true
+  current: |
+    CREATE TABLE users (id BIGINT PRIMARY KEY);
+    ALTER TABLE users OWNER TO app_user;
+  desired: |
+    CREATE TABLE users (id BIGINT PRIMARY KEY);
+    GRANT SELECT ON TABLE users TO app_user, readonly_user;
+  up: |
+    GRANT SELECT ON TABLE public.users TO "readonly_user";
+  down: |
+    REVOKE SELECT ON TABLE public.users FROM "readonly_user";

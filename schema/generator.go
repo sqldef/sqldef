@@ -1008,6 +1008,12 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 				if !isManagedGrantee(g.config, grantee) {
 					continue
 				}
+				// The grantee owns the object once this run is applied. PostgreSQL turns what
+				// it was granted into the privileges of the owner, and a REVOKE would take
+				// them from the owner.
+				if grantee == g.currentOwner(currentPriv) {
+					continue
+				}
 
 				// Check if this grantee exists in any desired privilege for the same table
 				found := false
@@ -5165,6 +5171,11 @@ func (g *Generator) generateDDLsForGrantPrivilege(desired *GrantPrivilege) ([]st
 	grantsByPrivileges := make(map[string]*grantGroup) // privileges key -> grant group
 
 	for _, grantee := range desired.grantees {
+		// --export leaves out the privileges of the owner, so a GRANT to the owner would
+		// never match the current schema and would be generated on every run.
+		if grantee == g.currentOwner(desired) {
+			continue
+		}
 		// Keyed by the privilege's SQL spelling, which is canonical: the same
 		// privilege written differently maps to the same key.
 		existingPrivilegesMap := make(map[string]Privilege)
@@ -6234,6 +6245,34 @@ func (g *Generator) isPrivilegeOnDroppedTable(priv *GrantPrivilege) bool {
 		}
 	}
 	return false
+}
+
+// currentOwner returns the owner of the object a privilege is on, after the
+// ALTER ... OWNER TO statements of this run.
+func (g *Generator) currentOwner(priv *GrantPrivilege) string {
+	if priv.objectType == "SEQUENCE" {
+		if sequence := g.findSequenceByName(g.currentSequences, priv.tableName); sequence != nil {
+			return sequence.owner
+		}
+		// The sequence of a serial or identity column is not exported as a sequence, and
+		// PostgreSQL gives it to the new owner of its table.
+		for _, table := range g.currentTables {
+			for _, column := range table.columns {
+				if (isPostgresSerialType(column.typeName) || column.identity != nil) &&
+					g.qualifiedNamesEqual(serialSequence(table.name, column.name), priv.tableName) {
+					return table.owner
+				}
+			}
+		}
+		return ""
+	}
+	if table := g.findTableByName(g.currentTables, priv.tableName); table != nil {
+		return table.owner
+	}
+	if view := findViewQuoteAware(g.currentViews, priv.tableName, g.defaultSchema, g.mode, g.legacyIgnoreQuotes, g.config.MysqlLowerCaseTableNames); view != nil {
+		return view.owner
+	}
+	return ""
 }
 
 // renameCurrentPrivileges re-points the privileges of a renamed table to its new
