@@ -275,9 +275,8 @@ type Column struct {
 	comment                    *Value
 	enumValues                 []string
 	references                 Ident
-	referenceDeferrable        *bool       // for Postgres: DEFERRABLE, NOT DEFERRABLE, or nil
-	referenceInitiallyDeferred *bool       // for Postgres: INITIALLY DEFERRED, INITIALLY IMMEDIATE, or nil
-	foreignKey                 *ForeignKey // for SQLite, which adds a foreign key only with its column
+	referenceDeferrable        *bool // for Postgres: DEFERRABLE, NOT DEFERRABLE, or nil
+	referenceInitiallyDeferred *bool // for Postgres: INITIALLY DEFERRED, INITIALLY IMMEDIATE, or nil
 	identity                   *Identity
 	sequence                   *Sequence
 	generated                  *Generated
@@ -392,14 +391,12 @@ type ConstraintOptions struct {
 
 type ForeignKey struct {
 	constraintName     Ident
-	inline             bool // declared with its column
 	indexName          Ident
 	indexColumns       []Ident
 	referenceTableName QualifiedName
 	referenceColumns   []Ident
-	withoutColumns     bool   // declared without referenceColumns, see resolveReferenceColumns
-	referenceDatabase  string // MySQL: the database that referenceTableName leaves out, unless it is the connected one
-	match              string // MATCH FULL and so on, for PostgreSQL
+	primaryKeyColumns  []Ident // of the referenced table, if referenceColumns are left out
+	match              string  // MATCH FULL and so on, for PostgreSQL
 	onDelete           string
 	onUpdate           string
 	notForReplication  bool

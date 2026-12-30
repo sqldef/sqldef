@@ -113,23 +113,26 @@ func parseDDL(mode GeneratorMode, ddl string, stmt parser.Statement, defaultSche
 				}
 			}
 
+			foreignKey := ForeignKey{
+				constraintName:     stmt.ForeignKey.ConstraintName,
+				indexName:          stmt.ForeignKey.IndexName,
+				indexColumns:       indexColumns,
+				referenceTableName: normalizeQualifiedName(mode, stmt.ForeignKey.ReferenceName, defaultSchema),
+				referenceColumns:   referenceColumns,
+				match:              stmt.ForeignKey.Match.Name,
+				onDelete:           stmt.ForeignKey.OnDelete.Name,
+				onUpdate:           stmt.ForeignKey.OnUpdate.Name,
+				notForReplication:  stmt.ForeignKey.NotForReplication,
+				constraintOptions:  constraintOptions,
+				period:             stmt.ForeignKey.Period,
+			}
+			if err := checkReferencedColumns(mode, foreignKey, true); err != nil {
+				return nil, err
+			}
 			return &AddForeignKey{
-				statement: ddl,
-				tableName: normalizeQualifiedName(mode, stmt.Table, defaultSchema),
-				foreignKey: ForeignKey{
-					constraintName:     stmt.ForeignKey.ConstraintName,
-					indexName:          stmt.ForeignKey.IndexName,
-					indexColumns:       indexColumns,
-					referenceTableName: normalizeQualifiedName(mode, stmt.ForeignKey.ReferenceName, defaultSchema),
-					referenceColumns:   referenceColumns,
-					referenceDatabase:  mysqlDatabase(mode, stmt.ForeignKey.ReferenceName),
-					match:              stmt.ForeignKey.Match.Name,
-					onDelete:           stmt.ForeignKey.OnDelete.Name,
-					onUpdate:           stmt.ForeignKey.OnUpdate.Name,
-					notForReplication:  stmt.ForeignKey.NotForReplication,
-					constraintOptions:  constraintOptions,
-					period:             stmt.ForeignKey.Period,
-				},
+				statement:  ddl,
+				tableName:  normalizeQualifiedName(mode, stmt.Table, defaultSchema),
+				foreignKey: foreignKey,
 			}, nil
 		} else if stmt.Action == parser.AddExclusion {
 			return &AddExclusion{
@@ -562,23 +565,21 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 
 		foreignKey := ForeignKey{
 			constraintName:     constraintName,
-			inline:             true,
 			indexColumns:       indexColumns,
 			referenceTableName: normalizeQualifiedName(mode, parsedCol.Type.References, defaultSchema),
 			referenceColumns:   referenceColumns,
-			referenceDatabase:  mysqlDatabase(mode, parsedCol.Type.References),
 			match:              parsedCol.Type.ReferenceMatch.Name,
 			onDelete:           parsedCol.Type.ReferenceOnDelete.Name,
 			onUpdate:           parsedCol.Type.ReferenceOnUpdate.Name,
 			notForReplication:  parsedCol.Type.ReferenceNotForReplication,
 			constraintOptions:  constraintOptions,
 		}
-		if mode == GeneratorModeSQLite3 {
-			column.foreignKey = &foreignKey
+		if err := checkReferencedColumns(mode, foreignKey, foreignKey.onDelete != "" || foreignKey.onUpdate != "" || foreignKey.match != ""); err != nil {
+			return Table{}, err
 		}
-		// SQLite cannot add a foreign key without its column. For what the others refer to without the
-		// referenced columns, see resolveInlineReferences and resolveReferenceColumns.
-		if mode != GeneratorModeSQLite3 || len(referenceColumns) > 0 {
+		// MySQL ignores the ones without the referenced columns or not depending on its version, and SQLite cannot
+		// change a foreign key.
+		if len(referenceColumns) > 0 || refersToPrimaryKey(mode) {
 			foreignKeys = append(foreignKeys, foreignKey)
 		}
 
@@ -719,13 +720,15 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 			indexColumns:       indexColumns,
 			referenceTableName: normalizeQualifiedName(mode, foreignKeyDef.ReferenceName, defaultSchema),
 			referenceColumns:   referenceColumns,
-			referenceDatabase:  mysqlDatabase(mode, foreignKeyDef.ReferenceName),
 			match:              foreignKeyDef.Match.Name,
 			onDelete:           foreignKeyDef.OnDelete.Name,
 			onUpdate:           foreignKeyDef.OnUpdate.Name,
 			notForReplication:  foreignKeyDef.NotForReplication,
 			constraintOptions:  constraintOptions,
 			period:             foreignKeyDef.Period,
+		}
+		if err := checkReferencedColumns(mode, foreignKey, true); err != nil {
+			return Table{}, err
 		}
 		foreignKeys = append(foreignKeys, foreignKey)
 	}
@@ -1104,14 +1107,6 @@ func parseExclusion(exclusion *parser.ExclusionDefinition) Exclusion {
 	}
 }
 
-// mysqlDatabase returns the database of a table name, which normalizeQualifiedName leaves out
-func mysqlDatabase(mode GeneratorMode, tableName parser.TableName) string {
-	if mode != GeneratorModeMysql {
-		return ""
-	}
-	return tableName.Schema.Name
-}
-
 // normalizeQualifiedName creates a QualifiedName from a parser.TableName
 func normalizeQualifiedName(mode GeneratorMode, tableName parser.TableName, defaultSchema string) QualifiedName {
 	var schemaIdent Ident
@@ -1168,6 +1163,20 @@ func normalizeColNameToQualifiedName(mode GeneratorMode, colName *parser.ColName
 		Schema: schemaIdent,
 		Name:   colName.Name,
 	}
+}
+
+// refersToPrimaryKey reports whether sqldef manages the foreign keys declared without the referenced columns.
+func refersToPrimaryKey(mode GeneratorMode) bool {
+	return mode == GeneratorModePostgres || mode == GeneratorModeMssql
+}
+
+// checkReferencedColumns rejects a foreign key without the referenced columns that sqldef doesn't manage, if it is
+// meaningful, i.e. not a plain `column REFERENCES table`.
+func checkReferencedColumns(mode GeneratorMode, foreignKey ForeignKey, isMeaningful bool) error {
+	if len(foreignKey.referenceColumns) > 0 || refersToPrimaryKey(mode) || !isMeaningful {
+		return nil
+	}
+	return fmt.Errorf("the foreign key to '%s' needs the referenced columns", foreignKey.referenceTableName.Name.Name)
 }
 
 // isTypeSchema reports whether References holds the schema of the column type, which the pgquery parser

@@ -18,7 +18,6 @@ type MysqlDatabase struct {
 	config              database.Config
 	db                  *sql.DB
 	lowerCaseTableNames int // 0 = case-sensitive, 1 or 2 = case-insensitive
-	version             string
 	generatorConfig     database.GeneratorConfig
 }
 
@@ -36,21 +35,20 @@ func NewDatabase(config database.Config) (database.Database, error) {
 	}
 
 	// Query MySQL version and lower_case_table_names for case sensitivity handling
-	version, lowerCaseTableNames := queryMySQLServerInfo(db)
+	lowerCaseTableNames := queryMySQLServerInfo(db)
 
 	return &MysqlDatabase{
 		db:                  db,
 		config:              config,
-		version:             version,
 		lowerCaseTableNames: lowerCaseTableNames,
 	}, nil
 }
 
-// queryMySQLServerInfo returns the version and the lower_case_table_names setting of the server, and logs them.
+// queryMySQLServerInfo logs the MySQL version and returns the lower_case_table_names setting.
 // This helps debug case sensitivity issues since MySQL behavior differs:
 // - lower_case_table_names=0 (Linux default): Case-sensitive table names
 // - lower_case_table_names=1 or 2 (macOS/Windows): Case-insensitive table names
-func queryMySQLServerInfo(db *sql.DB) (string, int) {
+func queryMySQLServerInfo(db *sql.DB) int {
 	var version string
 	if err := db.QueryRow("SELECT VERSION()").Scan(&version); err != nil {
 		slog.Debug("Failed to get MySQL version", "error", err)
@@ -61,36 +59,18 @@ func queryMySQLServerInfo(db *sql.DB) (string, int) {
 	var varName, lowerCaseTableNames string
 	if err := db.QueryRow("SHOW VARIABLES LIKE 'lower_case_table_names'").Scan(&varName, &lowerCaseTableNames); err != nil {
 		slog.Debug("Failed to get lower_case_table_names", "error", err)
-		return version, 0 // Default to case-sensitive
+		return 0 // Default to case-sensitive
 	}
 	slog.Debug("MySQL lower_case_table_names", "value", lowerCaseTableNames)
 
 	switch lowerCaseTableNames {
 	case "1":
-		return version, 1
+		return 1
 	case "2":
-		return version, 2
+		return 2
 	default:
-		return version, 0
+		return 0
 	}
-}
-
-func inlineReferences(version string) database.MysqlInlineReferences {
-	var major, minor int
-	if _, err := fmt.Sscanf(version, "%d.%d", &major, &minor); err != nil {
-		return database.MysqlInlineReferencesIgnored
-	}
-	switch {
-	case strings.Contains(version, "TiDB"):
-		return database.MysqlInlineReferencesIgnored
-	case strings.Contains(version, "MariaDB"):
-		if major > 10 || major == 10 && minor >= 5 {
-			return database.MysqlInlineReferencesSameColumn
-		}
-	case major >= 9:
-		return database.MysqlInlineReferencesPrimaryKey
-	}
-	return database.MysqlInlineReferencesIgnored
 }
 
 func (d *MysqlDatabase) ExportDDLs() (string, error) {
@@ -301,9 +281,6 @@ func registerTLSConfig(pemPath string) error {
 
 func (d *MysqlDatabase) SetGeneratorConfig(config database.GeneratorConfig) {
 	config.MysqlLowerCaseTableNames = d.lowerCaseTableNames
-	config.MysqlDatabaseName = d.config.DbName
-	config.IsTiDB = strings.Contains(d.version, "TiDB")
-	config.MysqlInlineReferences = inlineReferences(d.version)
 	d.generatorConfig = config
 }
 

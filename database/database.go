@@ -54,14 +54,6 @@ type Config struct {
 	TrustServerCert   bool   // Trust server certificate
 }
 
-type MysqlInlineReferences int
-
-const (
-	MysqlInlineReferencesIgnored    MysqlInlineReferences = iota // MySQL 8, TiDB, and offline mode
-	MysqlInlineReferencesPrimaryKey                              // MySQL 9
-	MysqlInlineReferencesSameColumn                              // MariaDB 10.5: the column that is called the same
-)
-
 type GeneratorConfig struct {
 	TargetTables            []string
 	SkipTables              []string
@@ -89,15 +81,6 @@ type GeneratorConfig struct {
 	// 0 = case-sensitive (Linux default), 1 or 2 = case-insensitive (Windows/macOS).
 	// Default is 0 (case-sensitive) for offline mode compatibility.
 	MysqlLowerCaseTableNames int
-
-	// The connected MySQL database. Populated at runtime from the connection.
-	MysqlDatabaseName string
-
-	// Whether the MySQL-compatible server is TiDB. Populated at runtime from the server.
-	IsTiDB bool
-
-	// What the MySQL-compatible server makes of `column REFERENCES table`. Populated at runtime from the server.
-	MysqlInlineReferences MysqlInlineReferences
 
 	// PostgreSQL-specific: the default operator class of every access method, keyed by
 	// "<access method>.<operator class>" in lower case, e.g. "btree.text_ops".

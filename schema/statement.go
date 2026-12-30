@@ -735,11 +735,7 @@ func (a addColumnAction) render(d dialect) string {
 	if d.mode == GeneratorModeMssql {
 		keyword = "ADD "
 	}
-	definition := mustRender(d.generateColumnDefinition(a.column, a.enableUnique))
-	if a.column.foreignKey != nil {
-		definition += " " + d.generateReferences(*a.column.foreignKey) + d.generateConstraintOptions(a.column.foreignKey.constraintOptions)
-	}
-	return keyword + definition + a.position.render(d)
+	return keyword + mustRender(d.generateColumnDefinition(a.column, a.enableUnique)) + a.position.render(d)
 }
 
 type dropColumnAction struct {
