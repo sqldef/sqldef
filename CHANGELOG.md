@@ -1,3 +1,7 @@
+## [v3.12.1](https://github.com/sqldef/sqldef/compare/v3.12.0...v3.12.1) - 2026-12-30
+
+- psqldef: Apply removed and reordered enum values by @gfx in https://github.com/sqldef/sqldef/pull/1509
+
 ## [v3.12.0](https://github.com/sqldef/sqldef/compare/v3.11.32...v3.12.0) - 2026-12-24
 
 ### Upgrade notes
