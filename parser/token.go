@@ -1291,7 +1291,11 @@ func (tkn *Tokenizer) scanString(delim rune, typ int) (int, string) {
 				// String terminates mid escape character.
 				return LEX_ERROR, buffer.String()
 			}
-			if decodedChar := sqlDecodeMap[byte(tkn.lastChar)]; decodedChar == dontEscape {
+			if tkn.lastChar == '%' || tkn.lastChar == '_' {
+				// MySQL keeps the backslash of \% and \_, which LIKE reads as literal characters
+				buffer.WriteRune(ch)
+				ch = tkn.lastChar
+			} else if decodedChar := sqlDecodeMap[byte(tkn.lastChar)]; decodedChar == dontEscape {
 				ch = tkn.lastChar
 			} else {
 				ch = rune(decodedChar)

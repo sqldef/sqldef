@@ -184,6 +184,22 @@ CheckInClauseWithMultipleConditions:
       CONSTRAINT `items_chk` CHECK (`category` IN ('electronics', 'clothing', 'food') AND `priority` >= 1 AND `priority` <= 5)
     );
   min_version: '8.0'
+LikeEscapesKeepTheirBackslash:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE codes (
+      code varchar(20) NOT NULL DEFAULT 'N\_A 100\%'
+    );
+  desired: |
+    CREATE TABLE codes (
+      code varchar(20) NOT NULL DEFAULT 'N\_A 100\%',
+      CONSTRAINT codes_code_chk CHECK (code LIKE '%\_%')
+    );
+  up: |
+    ALTER TABLE codes ADD CONSTRAINT codes_code_chk CHECK (code like '%\\_%');
+  down: |
+    ALTER TABLE `codes` DROP CONSTRAINT `codes_code_chk`;
+  min_version: '8.0.16'
 AddCheckConstraintWithIn:
   current: |
     CREATE TABLE `documents` (
