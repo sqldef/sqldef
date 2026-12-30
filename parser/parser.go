@@ -12721,67 +12721,56 @@ yydefault:
 	case 648:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		{
-			if yyDollar[6].convertType != nil {
-				yyVAL.convertType = yyDollar[6].convertType
-			} else {
-				yyVAL.convertType = &ConvertType{Type: "character", Length: NewIntVal(yyDollar[4].str)}
-			}
+			yyVAL.convertType = LastCast(&ConvertType{Type: "character", Length: NewIntVal(yyDollar[4].str)}, yyDollar[6].convertType)
 		}
 	case 649:
 		yyDollar = yyS[yypt-3 : yypt+1]
 		{
-			// Return the innermost type for chained casts like ::bpchar::text
-			// The final cast in the chain is what matters
-			if yyDollar[3].convertType != nil {
-				yyVAL.convertType = yyDollar[3].convertType
-			} else {
-				yyVAL.convertType = &ConvertType{Type: yyDollar[2].str}
-			}
+			yyVAL.convertType = LastCast(&ConvertType{Type: yyDollar[2].str}, yyDollar[3].convertType)
 		}
 	case 650:
 		yyDollar = yyS[yypt-6 : yypt+1]
 		{
-			if yyDollar[6].convertType != nil {
-				yyVAL.convertType = yyDollar[6].convertType
+			t, err := qualifiedKeywordType(yylex, yyDollar[2].ident, yyDollar[4].convertType)
+			if err == nil {
+				yyVAL.convertType = LastCast(arrayCastType(t, yyDollar[5].boolVal), yyDollar[6].convertType)
+			} else if yyDollar[6].convertType != nil {
+				yyVAL.convertType = LastCast(yyDollar[4].convertType, yyDollar[6].convertType)
 			} else {
-				t, err := qualifiedKeywordType(yylex, yyDollar[2].ident, yyDollar[4].convertType)
-				if err != nil {
-					return abortParse(yylex, err.Error())
-				}
-				yyVAL.convertType = arrayCastType(t, yyDollar[5].boolVal)
+				return abortParse(yylex, err.Error())
 			}
 		}
 	case 651:
 		yyDollar = yyS[yypt-4 : yypt+1]
 		{
-			// Return the innermost type for chained casts like ::varchar::text
-			if yyDollar[4].convertType != nil {
-				yyVAL.convertType = yyDollar[4].convertType
-			} else {
-				// A type of pg_catalog is named as PostgreSQL writes it
-				typeName := yyDollar[2].columnType.Type
-				if base, ok := strings.CutPrefix(typeName, "pg_catalog."); ok {
-					typeName = PostgresTypeName(base)
-				} else if !strings.Contains(typeName, ".") {
-					typeName = PostgresTypeName(typeName)
-				}
-				// The time zone follows the precision, as in timestamp(3) with time zone
-				timeZone := ""
-				if base, ok := strings.CutSuffix(typeName, " with time zone"); ok {
-					typeName, timeZone = base, " with time zone"
-				}
-				if yyDollar[3].boolVal {
-					typeName = typeName + "[]"
-				}
-				yyVAL.convertType = &ConvertType{Type: typeName, Length: yyDollar[2].columnType.Length, Scale: yyDollar[2].columnType.Scale, TimeZone: timeZone}
-				if yyVAL.convertType.Length == nil {
-					// bit(n) keeps its length as a display width
-					yyVAL.convertType.Length = yyDollar[2].columnType.DisplayWidth
-				}
-				if yyDollar[2].columnType.Timezone {
-					yyVAL.convertType.TimeZone = " with time zone"
-				}
+			// A type of pg_catalog is named as PostgreSQL writes it
+			typeName := yyDollar[2].columnType.Type
+			if base, ok := strings.CutPrefix(typeName, "pg_catalog."); ok {
+				typeName = PostgresTypeName(base)
+			} else if !strings.Contains(typeName, ".") {
+				typeName = PostgresTypeName(typeName)
 			}
+			// The time zone follows the precision, as in timestamp(3) with time zone
+			timeZone := ""
+			if base, ok := strings.CutSuffix(typeName, " with time zone"); ok {
+				typeName, timeZone = base, " with time zone"
+			}
+			if yyDollar[3].boolVal {
+				typeName = typeName + "[]"
+			}
+			t := &ConvertType{Type: typeName, Length: yyDollar[2].columnType.Length, Scale: yyDollar[2].columnType.Scale, TimeZone: timeZone}
+			if t.Length == nil {
+				// bit(n) keeps its length as a display width
+				t.Length = yyDollar[2].columnType.DisplayWidth
+			}
+			if yyDollar[2].columnType.Timezone {
+				t.TimeZone = " with time zone"
+			}
+			if yyDollar[2].columnType.Collate != "" {
+				// column_type also takes the collation of the cast
+				t.Dropped = &ConvertType{Type: "collate " + yyDollar[2].columnType.Collate}
+			}
+			yyVAL.convertType = LastCast(t, yyDollar[4].convertType)
 		}
 	case 667:
 		yyDollar = yyS[yypt-2 : yypt+1]
