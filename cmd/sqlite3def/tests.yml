@@ -302,6 +302,33 @@ IndependentConstraintDefinition:
       FOREIGN KEY(trackartist) REFERENCES artist(artistid)
     );
 
+UnquotedTypeNameColumns:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE settings (
+      key text PRIMARY KEY,
+      value text NOT NULL CHECK (value <> ''),
+      comment text,
+      text text,
+      json json,
+      date date,
+      time time,
+      datetime datetime,
+      timestamp timestamp NOT NULL,
+      year integer
+    );
+    CREATE TABLE settings_log (
+      key text NOT NULL REFERENCES settings (key),
+      value text,
+      timestamp timestamp
+    );
+    CREATE INDEX settings_date ON settings (date, time);
+    CREATE INDEX settings_year ON settings (year) WHERE comment IS NOT NULL;
+    CREATE VIEW recent_settings AS SELECT key, value, settings.date FROM settings WHERE timestamp > 0 ORDER BY timestamp;
+    CREATE TRIGGER log_settings AFTER UPDATE ON settings BEGIN
+      INSERT INTO settings_log (key, value, timestamp) VALUES (NEW.key, NEW.value, NEW.timestamp);
+    END;
+
 RenameColumn:
   current: |
     CREATE TABLE users (

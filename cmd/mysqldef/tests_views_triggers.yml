@@ -570,6 +570,23 @@ ViewWithUuidColumn:
     );
     CREATE VIEW user_uuids AS select id, uuid from users where uuid is not null;
 
+UnquotedTypeNameColumns:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE measurements (
+      id bigint NOT NULL,
+      value int NOT NULL,
+      text text,
+      date date NOT NULL,
+      time time,
+      datetime datetime,
+      timestamp timestamp NULL,
+      year year,
+      PRIMARY KEY (id, date),
+      KEY value_year (value, year)
+    );
+    CREATE VIEW recent_measurements AS select value, measurements.date from measurements where timestamp is not null;
+
 ViewDrop:
   current: |
     CREATE TABLE users (

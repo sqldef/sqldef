@@ -23,6 +23,24 @@ ViewWithUuidColumn:
     );
     CREATE VIEW user_uuids AS SELECT id, uuid FROM users WHERE uuid IS NOT NULL;
 
+UnquotedTypeNameColumns:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE measurements (
+      id bigint NOT NULL,
+      value integer NOT NULL CHECK (value > 0),
+      text text,
+      json json,
+      date date NOT NULL,
+      time time,
+      datetime timestamp,
+      timestamp timestamp,
+      year integer,
+      PRIMARY KEY (id, date)
+    );
+    CREATE INDEX measurements_text ON measurements (text, year) WHERE timestamp IS NOT NULL;
+    CREATE VIEW recent_measurements AS SELECT value, measurements.date FROM measurements WHERE timestamp IS NOT NULL;
+
 MaterializedView:
   desired: |
     CREATE TABLE points (id bigint);

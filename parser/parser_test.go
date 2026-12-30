@@ -843,6 +843,68 @@ func TestUnusedKeywordsAsUnquotedIdentifiers(t *testing.T) {
 	}
 }
 
+// TestTypeNamesAsUnquotedColumnNames tests that type names and value, which no supported
+// database reserves, parse as column names wherever a column can appear.
+func TestTypeNamesAsUnquotedColumnNames(t *testing.T) {
+	common := []string{"date", "datetime", "json", "text", "time", "timestamp", "value", "year"}
+	modes := []struct {
+		name  string
+		mode  ParserMode
+		words []string
+	}{
+		{"mysql", ParserModeMysql, common},
+		{"postgres", ParserModePostgres, append([]string{"key", "comment"}, common...)},
+		{"sqlite3", ParserModeSQLite3, append([]string{"key", "comment"}, common...)},
+		{"mssql", ParserModeMssql, common},
+	}
+
+	for _, m := range modes {
+		for _, word := range m.words {
+			t.Run(m.name+"/"+word, func(t *testing.T) {
+				for _, sql := range []string{
+					`CREATE TABLE t (` + word + ` int)`,
+					`CREATE TABLE t (id int, ` + word + ` int, PRIMARY KEY (id, ` + word + `))`,
+					`CREATE TABLE t (` + word + ` int, CHECK (` + word + ` > 0 AND id < ` + word + `))`,
+					`CREATE TABLE t (` + word + ` int, FOREIGN KEY (` + word + `) REFERENCES u (` + word + `))`,
+					`CREATE INDEX i ON t (` + word + `, id)`,
+					`CREATE VIEW v AS SELECT ` + word + `, t.` + word + ` FROM t WHERE ` + word + ` = 1 ORDER BY ` + word,
+				} {
+					if _, err := ParseDDL(sql, m.mode); err != nil {
+						t.Errorf("ParseDDL(%q) failed: %v", sql, err)
+					}
+				}
+			})
+		}
+	}
+}
+
+// TestTypeNamesKeepTheirOtherMeanings tests that the words above are still literals, functions and
+// type arguments where the grammar expects those.
+func TestTypeNamesKeepTheirOtherMeanings(t *testing.T) {
+	for _, tc := range []struct {
+		mode ParserMode
+		expr string
+		want string
+	}{
+		{ParserModePostgres, `DATE '2026-01-01'`, `date '2026-01-01'`},
+		{ParserModeMysql, `TIMESTAMP '2026-01-01 00:00:00'`, `timestamp '2026-01-01 00:00:00'`},
+		{ParserModeMysql, `DATE(ts)`, `date(ts)`},
+		{ParserModeMysql, `CONVERT(date, CHAR)`, `convert(date, char)`},
+		{ParserModeMssql, `CONVERT(date, ts)`, `convert(date, ts)`},
+		{ParserModeMssql, `CONVERT(varchar(10), date, 120)`, `convert(varchar(10), date, 120)`},
+	} {
+		sql := `CREATE VIEW v AS SELECT ` + tc.expr + ` FROM t`
+		stmt, err := ParseDDL(sql, tc.mode)
+		if err != nil {
+			t.Errorf("ParseDDL(%q) failed: %v", sql, err)
+			continue
+		}
+		if got := String(stmt.(*DDL).View.Definition); !strings.Contains(strings.ToLower(got), tc.want) {
+			t.Errorf("ParseDDL(%q) = %q, want it to contain %q", sql, got, tc.want)
+		}
+	}
+}
+
 // TestSQLServerKeywordsAsUnquotedIdentifiers tests that words lexed as keywords only for
 // SQL Server syntax are not reserved, so they parse as identifiers.
 // The keyword table is shared by all modes, so every mode must accept them.
