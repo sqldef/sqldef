@@ -15,15 +15,18 @@ import (
 // for use as a map key in dependency graphs. This ensures that identifiers
 // which refer to the same database object produce the same key.
 //
-// When legacyIgnoreQuotes is true, all identifiers are normalized to lowercase
+// SQLite folds only ASCII letters in both modes.
+// For other databases, legacyIgnoreQuotes normalizes identifiers to lowercase
 // for case-insensitive matching (backward compatible behavior).
 //
 // When legacyIgnoreQuotes is false, behavior per database:
 //   - PostgreSQL: Unquoted fold to lowercase, quoted preserve case
 //   - MySQL: Respects mysqlLowerCaseTableNames (0=case-sensitive, 1/2=case-insensitive)
-//   - MSSQL/SQLite3: Always case-insensitive (fold all to lowercase)
+//   - MSSQL: Always case-insensitive (fold all to lowercase)
 func normalizeIdentKey(ident Ident, mode GeneratorMode, legacyIgnoreQuotes bool, mysqlLowerCaseTableNames int) string {
-	// Legacy mode: case-insensitive matching for all databases
+	if mode == GeneratorModeSQLite3 {
+		return parser.FoldASCII(ident.Name)
+	}
 	if legacyIgnoreQuotes {
 		return strings.ToLower(ident.Name)
 	}
@@ -42,7 +45,7 @@ func normalizeIdentKey(ident Ident, mode GeneratorMode, legacyIgnoreQuotes bool,
 		// Case-insensitive (1 or 2): fold to lowercase
 		return strings.ToLower(ident.Name)
 	default:
-		// MSSQL/SQLite3: always case-insensitive
+		// MSSQL: always case-insensitive
 		return strings.ToLower(ident.Name)
 	}
 }

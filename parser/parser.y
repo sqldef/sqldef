@@ -165,6 +165,30 @@ func abortParse(yylex yyLexer, err string) int {
   return 1
 }
 
+// SQLite permits multiple REFERENCES on a column. Moving any of them to
+// table constraints can reorder actions and change the result of a DELETE.
+func startColumnReference(yylex any, col *ColumnType, table TableName) {
+  if yylex.(*Tokenizer).mode == ParserModeSQLite3 && !col.References.Name.IsEmpty() {
+    fk := &ForeignKeyDefinition{
+      ReferenceName: col.References,
+      ReferenceColumns: col.ReferenceNames,
+      Match: col.ReferenceMatch,
+      OnDelete: col.ReferenceOnDelete,
+      OnUpdate: col.ReferenceOnUpdate,
+      ConstraintOptions: &ConstraintOptions{
+        Deferrable: col.ReferenceDeferrable != nil && bool(*col.ReferenceDeferrable),
+        InitiallyDeferred: col.ReferenceInitDeferred != nil && bool(*col.ReferenceInitDeferred),
+      },
+    }
+    col.PriorReferences = append(col.PriorReferences, fk)
+    col.ReferenceNames = nil
+    col.ReferenceMatch = Ident{}
+    col.ReferenceOnDelete, col.ReferenceOnUpdate = Ident{}, Ident{}
+    col.ReferenceDeferrable, col.ReferenceInitDeferred = nil, nil
+  }
+  col.References = table
+}
+
 func newInlineUnique(name Ident, opts ConstraintOptions) *IndexDefinition {
   return &IndexDefinition{
     Info: &IndexInfo{Type: "unique", Name: name, Unique: true},
@@ -4473,13 +4497,13 @@ column_definition_type:
   }
 | column_definition_type REFERENCES table_name
   {
-    $1.References = $3
+    startColumnReference(yylex, &$1, $3)
     $$ = $1
   }
 // PostgreSQL: inline foreign key with constraint options
 | column_definition_type REFERENCES table_name '(' column_list ')' match_type_opt deferrable_opt initially_deferred_opt
   {
-    $1.References           = $3
+    startColumnReference(yylex, &$1, $3)
     $1.ReferenceNames       = $5
     $1.ReferenceMatch       = $7
     $1.ReferenceDeferrable  = $8
@@ -4488,7 +4512,7 @@ column_definition_type:
   }
 | column_definition_type REFERENCES table_name '(' column_list ')' match_type_opt ON DELETE reference_option fk_defer_opts
   {
-    $1.References            = $3
+    startColumnReference(yylex, &$1, $3)
     $1.ReferenceNames        = $5
     $1.ReferenceMatch        = $7
     $1.ReferenceOnDelete     = $10
@@ -4500,7 +4524,7 @@ column_definition_type:
   }
 | column_definition_type REFERENCES table_name '(' column_list ')' match_type_opt ON UPDATE reference_option fk_defer_opts
   {
-    $1.References            = $3
+    startColumnReference(yylex, &$1, $3)
     $1.ReferenceNames        = $5
     $1.ReferenceMatch        = $7
     $1.ReferenceOnUpdate     = $10
@@ -4512,7 +4536,7 @@ column_definition_type:
   }
 | column_definition_type REFERENCES table_name '(' column_list ')' match_type_opt ON DELETE reference_option ON UPDATE reference_option fk_defer_opts
   {
-    $1.References            = $3
+    startColumnReference(yylex, &$1, $3)
     $1.ReferenceNames        = $5
     $1.ReferenceMatch        = $7
     $1.ReferenceOnDelete     = $10
@@ -4525,7 +4549,7 @@ column_definition_type:
   }
 | column_definition_type REFERENCES table_name '(' column_list ')' match_type_opt ON UPDATE reference_option ON DELETE reference_option fk_defer_opts
   {
-    $1.References            = $3
+    startColumnReference(yylex, &$1, $3)
     $1.ReferenceNames        = $5
     $1.ReferenceMatch        = $7
     $1.ReferenceOnUpdate     = $10

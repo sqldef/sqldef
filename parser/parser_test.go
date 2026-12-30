@@ -1880,6 +1880,25 @@ func TestTableSpecRoundTripConstraints(t *testing.T) {
 			wantContains: []string{"exclude using gist", "where ("},
 		},
 		{
+			name:         "SQLite inline CASCADE before RESTRICT",
+			sql:          "CREATE TABLE t (a int REFERENCES u(id) ON DELETE CASCADE REFERENCES u(id) ON DELETE RESTRICT)",
+			mode:         ParserModeSQLite3,
+			wantContains: []string{"references u (id) on delete CASCADE references u (id) on delete RESTRICT"},
+		},
+		{
+			name:         "SQLite inline RESTRICT before CASCADE",
+			sql:          "CREATE TABLE t (a int REFERENCES u(id) ON DELETE RESTRICT REFERENCES u(id) ON DELETE CASCADE)",
+			mode:         ParserModeSQLite3,
+			wantContains: []string{"references u (id) on delete RESTRICT references u (id) on delete CASCADE"},
+		},
+		{
+			name:            "SQLite inline references keep separate actions",
+			sql:             "CREATE TABLE t (a int REFERENCES p REFERENCES q(id) ON UPDATE SET NULL REFERENCES r(id) ON DELETE CASCADE)",
+			mode:            ParserModeSQLite3,
+			wantContains:    []string{"references p references q (id) on update SET NULL references r (id) on delete CASCADE"},
+			wantNotContains: []string{"on delete CASCADE on update", "foreign key"},
+		},
+		{
 			name:         "inline REF no cols",
 			sql:          "CREATE TABLE t (a int REFERENCES u)",
 			mode:         ParserModePostgres,
