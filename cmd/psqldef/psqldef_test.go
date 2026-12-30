@@ -3955,6 +3955,41 @@ func TestPsqldefRecreateGeneratedColumnWithConstraintsAsTheyAre(t *testing.T) {
 	}
 }
 
+func TestPsqldefRecreateTwoGeneratedColumnsOfConstraint(t *testing.T) {
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	schema := "CREATE TABLE items (price integer, a %s GENERATED ALWAYS AS (price) STORED, c %s, CHECK (a > 0 AND c <> '5'), EXCLUDE USING btree (a WITH =) WHERE (c <> '5'));\n"
+	for _, column := range []string{"text", "text GENERATED ALWAYS AS (CASE WHEN price > 1 THEN 'x' ELSE 'y' END) STORED"} {
+		resetTestDatabase()
+		mustPgExec(testDatabaseName, fmt.Sprintf(schema, "integer", column))
+		desired := fmt.Sprintf(schema, "bigint", "integer GENERATED ALWAYS AS (price) STORED")
+		assert.Contains(t, assertApplyOutputWithConfig(t, desired, config), "ADD CHECK (a > 0 and c <> '5')")
+	}
+}
+
+func TestPsqldefRecreateGeneratedColumnWithCopiesOnPartitions(t *testing.T) {
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	schema := `CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;
+CREATE TABLE items (id integer, total %s GENERATED ALWAYS AS (id + 1) STORED, CONSTRAINT items_key UNIQUE (id, total)) PARTITION BY RANGE (id);
+CREATE TABLE items_1 PARTITION OF items FOR VALUES FROM (0) TO (10);
+CREATE TABLE refs (item integer, total bigint, CONSTRAINT refs_fkey FOREIGN KEY (item, total) REFERENCES items (id, total));
+CREATE TRIGGER touched AFTER UPDATE OF total ON items FOR EACH ROW EXECUTE FUNCTION f();
+`
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, fmt.Sprintf(schema, "integer"))
+	copies := "SELECT (SELECT count(*) FROM pg_trigger WHERE tgname = 'touched') + 10 * (SELECT count(*) FROM pg_constraint WHERE contype = 'f')"
+	before, err := pgQuery(testDatabaseName, copies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Contains(t, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "bigint"), config), "DROP COLUMN")
+	after, err := pgQuery(testDatabaseName, copies)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Equal(t, before, after)
+	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, "bigint"), config))
+}
+
 func TestPsqldefChangeGenerationExpressionToAddedEnumValue(t *testing.T) {
 	resetTestDatabase()
 	mustPgExec(testDatabaseName, "CREATE TYPE mood AS ENUM ('a', 'b');\nCREATE TABLE items (m mood, g integer GENERATED ALWAYS AS (CASE m WHEN 'a' THEN 1 ELSE 2 END) STORED);\n")

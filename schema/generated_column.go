@@ -763,8 +763,13 @@ func (g *Generator) releaseUnreadDependents(currentTable, desiredTable *Table, c
 			isString := func(column *Column) bool {
 				return !column.array && isUnsizedStringCastType(&parser.ConvertType{Type: column.typeName})
 			}
-			keepsCasts := g.haveSameColumnType(current, desired) || !current.array && !desired.array && (isWiderInteger(desired.typeName, current.typeName) || isWiderInteger(current.typeName, desired.typeName)) || isString(current) && isString(desired)
-			if (keepsCasts || !strings.Contains(dependent.Statement, "::")) && !renamed && !slices.ContainsFunc(dependent.Columns, func(name string) bool { return renamedColumns[name] }) {
+			losesCasts := func(desired *Column) bool {
+				current := g.currentColumn(currentTable, desired)
+				return current != nil && slices.Contains(dependent.Columns, current.name.Name) && !g.haveSameColumnType(current, desired) &&
+					(current.array || desired.array || !isWiderInteger(desired.typeName, current.typeName) && !isWiderInteger(current.typeName, desired.typeName)) &&
+					!(isString(current) && isString(desired))
+			}
+			if (!strings.Contains(dependent.Statement, "::") || !slices.ContainsFunc(getSortedColumns(desiredTable.columns), losesCasts)) && !renamed && !slices.ContainsFunc(dependent.Columns, func(name string) bool { return renamedColumns[name] }) {
 				g.restoreConstraint(currentTable, desiredTable, restoredConstraint{name: dependent.ObjectName, definition: dependent.Statement})
 			}
 			continue

@@ -284,9 +284,12 @@ func (d *PostgresDatabase) generatedColumnLimits(table QualifiedName, column str
 						AND d.classid NOT IN ('pg_attrdef'::regclass, 'pg_rewrite'::regclass)
 						-- PostgreSQL makes these again with those of the partitioned table
 						AND NOT COALESCE(con.contype = 'n' OR obj_description(con.oid, 'pg_constraint') IS NULL AND (
-							con.contype = 'c' AND NOT con.conislocal OR con.conparentid <> 0 AND con.conrelid = c.oid
+							con.contype = 'c' AND NOT con.conislocal OR con.conparentid <> 0
 						), false)
 						AND NOT (d.classid = 'pg_class'::regclass AND EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = d.objid))
+						AND NOT (d.classid = 'pg_trigger'::regclass AND obj_description(d.objid, 'pg_trigger') IS NULL AND EXISTS (
+							SELECT 1 FROM pg_trigger t WHERE t.oid = d.objid AND to_jsonb(t)->>'tgparentid' <> '0'
+						))
 				)
 				OR EXISTS (
 					SELECT 1
