@@ -925,6 +925,59 @@ DropCheckConstraintWithIn:
     ALTER TABLE [dbo].[events] DROP CONSTRAINT [events_type_chk];
   down: |
     ALTER TABLE [dbo].[events] ADD CONSTRAINT [events_type_chk] CHECK (type in ('public', 'private'));
+MultipleChecksOnSameColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE products (
+      id int NOT NULL,
+      price int CONSTRAINT ck_price_min CHECK (price > 0),
+      CONSTRAINT ck_price_max CHECK (price < 1000)
+    );
+  desired: |
+    CREATE TABLE products (
+      id int NOT NULL,
+      price int CONSTRAINT ck_price_min CHECK (price > 10),
+      CONSTRAINT ck_price_max CHECK (price < 500)
+    );
+  up: |
+    ALTER TABLE dbo.products DROP CONSTRAINT [ck_price_min];
+    ALTER TABLE dbo.products ADD CONSTRAINT ck_price_min CHECK (price > 10);
+    ALTER TABLE dbo.products DROP CONSTRAINT [ck_price_max];
+    ALTER TABLE dbo.products ADD CONSTRAINT ck_price_max CHECK (price < 500);
+  down: |
+    ALTER TABLE dbo.products DROP CONSTRAINT [ck_price_min];
+    ALTER TABLE dbo.products ADD CONSTRAINT ck_price_min CHECK (price > 0);
+    ALTER TABLE dbo.products DROP CONSTRAINT [ck_price_max];
+    ALTER TABLE dbo.products ADD CONSTRAINT ck_price_max CHECK (price < 1000);
+AddAndDropSecondCheckOnSameColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE products (
+      price int CONSTRAINT ck_price_min CHECK (price > 0)
+    );
+  desired: |
+    CREATE TABLE products (
+      price int CONSTRAINT ck_price_min CHECK (price > 0),
+      CONSTRAINT ck_price_max CHECK (price < 1000)
+    );
+  up: |
+    ALTER TABLE dbo.products ADD CONSTRAINT ck_price_max CHECK (price < 1000);
+  down: |
+    ALTER TABLE dbo.products DROP CONSTRAINT [ck_price_max];
+UnnamedChecksOnSameColumn:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE products (
+      price int CHECK (price > 0),
+      CHECK (price < 1000)
+    );
+NotForReplicationCheckWithAnotherCheckOnSameColumn:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE products (
+      price int CONSTRAINT ck_price_min CHECK NOT FOR REPLICATION (price > 0),
+      CONSTRAINT ck_price_max CHECK (price < 1000)
+    );
 CheckInClauseNormalization:
   current: |
     CREATE TABLE workflows (

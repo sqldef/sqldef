@@ -350,6 +350,11 @@ FROM sys.objects o WITH(NOLOCK)
 JOIN sys.columns c WITH(NOLOCK) on o.object_id = c.object_id
 JOIN sys.types tp WITH(NOLOCK) ON c.user_type_id = tp.user_type_id
 LEFT JOIN sys.check_constraints cc WITH(NOLOCK) ON c.[object_id] = cc.parent_object_id AND cc.parent_column_id = c.column_id
+	-- A column can hold one CHECK here. When it has several, updateCheckDefs() exports them.
+	AND (cc.is_not_for_replication = 1 OR NOT EXISTS (
+		SELECT 1 FROM sys.check_constraints other WITH(NOLOCK)
+		WHERE other.parent_object_id = cc.parent_object_id AND other.parent_column_id = cc.parent_column_id AND other.[object_id] <> cc.[object_id]
+	))
 LEFT JOIN sys.identity_columns ic WITH(NOLOCK) ON c.[object_id] = ic.[object_id] AND ic.[column_id] = c.[column_id]
 WHERE o.type = 'U'
 ORDER BY c.object_id, COLUMNPROPERTY(c.object_id, c.name, 'ordinal')
@@ -687,8 +692,9 @@ func (d *MssqlDatabase) getForeignDefs(table string) []string {
 }
 
 func (d *MssqlDatabase) updateCheckDefs() error {
-	// Query for table-level CHECK constraints only (those without a parent_column_id)
-	// Column-level CHECKs are handled in updateColumns()
+	// Query for CHECK constraints exported as table constraints: those without a parent_column_id,
+	// and those sharing a column with another one. The rest are handled in updateColumns().
+	// NOT FOR REPLICATION stays on the column, as the parser only accepts it there.
 	query := `
 		SELECT
 			SCHEMA_NAME(obj.schema_id) as schema_name,
@@ -698,7 +704,10 @@ func (d *MssqlDatabase) updateCheckDefs() error {
 		FROM sys.objects obj
 		INNER JOIN sys.check_constraints cc ON cc.parent_object_id = obj.object_id
 		WHERE obj.type = 'U'
-			AND cc.parent_column_id = 0
+			AND (cc.parent_column_id = 0 OR (cc.is_not_for_replication = 0 AND EXISTS (
+				SELECT 1 FROM sys.check_constraints other
+				WHERE other.parent_object_id = cc.parent_object_id AND other.parent_column_id = cc.parent_column_id AND other.[object_id] <> cc.[object_id]
+			)))
 	`
 
 	rows, err := d.db.Query(query)
