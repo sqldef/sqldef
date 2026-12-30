@@ -4107,3 +4107,53 @@ KeepReferenceToUndeclaredTableWithoutDrop:
   up: |
     -- Skipped: DROP TABLE public.accounts;
   down: ""
+
+RenameTablesInCycle:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int PRIMARY KEY
+    );
+  desired: |
+    CREATE TABLE accounts ( -- @renamed from=members
+      id int PRIMARY KEY
+    );
+    CREATE TABLE members ( -- @renamed from=accounts
+      id int PRIMARY KEY
+    );
+  up: |
+    ALTER TABLE public.accounts RENAME TO members;
+    CREATE TABLE accounts ( -- @renamed from=members
+      id int PRIMARY KEY
+    );
+  down: |
+    DROP TABLE public.members;
+
+AddTemporalForeignKeyWithoutColumns:
+  legacy_ignore_quotes: false
+  min_version: "18"
+  current: |
+    CREATE TABLE rooms (
+      id int4range,
+      valid daterange,
+      PRIMARY KEY (id, valid WITHOUT OVERLAPS)
+    );
+    CREATE TABLE bookings (
+      room_id int4range,
+      valid daterange
+    );
+  desired: |
+    CREATE TABLE rooms (
+      id int4range,
+      valid daterange,
+      PRIMARY KEY (id, valid WITHOUT OVERLAPS)
+    );
+    CREATE TABLE bookings (
+      room_id int4range,
+      valid daterange,
+      FOREIGN KEY (room_id, PERIOD valid) REFERENCES rooms
+    );
+  up: |
+    ALTER TABLE public.bookings ADD FOREIGN KEY (room_id, PERIOD valid) REFERENCES public.rooms (id, PERIOD valid);
+  down: |
+    ALTER TABLE public.bookings DROP CONSTRAINT bookings_room_id_valid_fkey;

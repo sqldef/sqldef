@@ -926,3 +926,36 @@ InlineReferenceWithoutColumnsIgnoredByMyisam:
       account_id int REFERENCES accounts,
       KEY account_id (account_id)
     ) ENGINE=MyISAM;
+
+AddForeignKeysWhoseGeneratedNamesAreEqual:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      main_account_id int
+    );
+    CREATE TABLE users_main (
+      account_id int
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      main_account_id int,
+      FOREIGN KEY (main_account_id) REFERENCES accounts (id)
+    );
+    CREATE TABLE users_main (
+      account_id int,
+      FOREIGN KEY (account_id) REFERENCES accounts (id)
+    );
+  up: |
+    ALTER TABLE users ADD CONSTRAINT users_main_account_id_fk FOREIGN KEY (main_account_id) REFERENCES accounts (id);
+    ALTER TABLE users_main ADD CONSTRAINT users_main_account_id_2_fk FOREIGN KEY (account_id) REFERENCES accounts (id);
+  down: |
+    ALTER TABLE users DROP FOREIGN KEY `users_main_account_id_fk`;
+    ALTER TABLE `users` DROP INDEX `users_main_account_id_fk`;
+    ALTER TABLE users_main DROP FOREIGN KEY `users_main_account_id_2_fk`;
+    ALTER TABLE `users_main` DROP INDEX `users_main_account_id_2_fk`;

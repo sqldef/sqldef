@@ -2299,3 +2299,31 @@ func TestNormalizeExprKeepsFunctionArgumentsUnaliased(t *testing.T) {
 	}}
 	assert.Equal(t, "jsonb_build_object('version', 1)", parser.String(normalizeExpr(expr, GeneratorModePostgres)))
 }
+
+func TestUnnamedForeignKeyOfCurrentSchemaFile(t *testing.T) {
+	current := "CREATE TABLE p (id int NOT NULL PRIMARY KEY); CREATE TABLE c (p_id int, FOREIGN KEY (p_id) REFERENCES p (id));"
+	desired := "CREATE TABLE p (id int NOT NULL PRIMARY KEY); CREATE TABLE c (p_id int, FOREIGN KEY (p_id) REFERENCES p (id) ON DELETE CASCADE);"
+	tests := []struct {
+		mode          GeneratorMode
+		parserMode    parser.ParserMode
+		defaultSchema string
+		expected      []string
+	}{
+		{GeneratorModePostgres, parser.ParserModePostgres, "public", []string{
+			"ALTER TABLE public.c DROP CONSTRAINT c_p_id_fkey",
+			"ALTER TABLE public.c ADD CONSTRAINT c_p_id_fkey FOREIGN KEY (p_id) REFERENCES public.p (id) ON DELETE CASCADE",
+		}},
+		{GeneratorModeMysql, parser.ParserModeMysql, "", []string{
+			"ALTER TABLE c DROP FOREIGN KEY c_ibfk_1",
+			"ALTER TABLE c ADD CONSTRAINT c_ibfk_1 FOREIGN KEY (p_id) REFERENCES p (id) ON DELETE CASCADE",
+		}},
+		{GeneratorModeMssql, parser.ParserModeMssql, "dbo", []string{
+			"ALTER TABLE dbo.c ADD CONSTRAINT [FK_c_p_id] FOREIGN KEY (p_id) REFERENCES dbo.p (id) ON DELETE CASCADE",
+		}},
+	}
+	for _, test := range tests {
+		ddls, err := GenerateIdempotentDDLs(test.mode, database.NewParser(test.parserMode), desired, current, database.GeneratorConfig{}, test.defaultSchema)
+		require.NoError(t, err)
+		assert.Equal(t, test.expected, ddls)
+	}
+}

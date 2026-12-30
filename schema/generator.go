@@ -136,6 +136,8 @@ type Generator struct {
 	// Key is made by foreignKeyKey
 	recreatedForeignKeys map[string]bool
 
+	generatedForeignKeyNames []Ident
+
 	// Track tables whose primary key is dropped, added or replaced. Key is made by tableKey
 	changedPrimaryKeys map[string]bool
 
@@ -1769,7 +1771,6 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 	}
 
 	// Examine each foreign key
-	var generatedForeignKeyNames []Ident
 	for _, desiredForeignKey := range desired.table.foreignKeys {
 		if g.mode == GeneratorModeSQLite3 && desiredForeignKey.inline && g.findColumnByName(currentTable.columns, desiredForeignKey.indexColumns[0]) == nil {
 			continue // Added with its column
@@ -1794,8 +1795,7 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 			// If no matching FK found in current state, generate a deterministic name.
 			// PostgreSQL names it when the FK is added without one.
 			if constraintName.IsEmpty() {
-				constraintName = g.generateForeignKeyName(&currentTable, &desired.table, desiredForeignKey, generatedForeignKeyNames)
-				generatedForeignKeyNames = append(generatedForeignKeyNames, constraintName)
+				constraintName = g.generateForeignKeyName(&currentTable, &desired.table, desiredForeignKey)
 			}
 		}
 
@@ -1821,11 +1821,12 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 					drop = dropConstraintAction{name: currentForeignKey.constraintName}
 				default:
 				}
-				if drop != nil && !currentForeignKey.constraintName.IsEmpty() {
-					ddls = append(ddls,
-						g.alterTable(desired.table.name, drop),
-						g.alterTable(desired.table.name, addForeignKeyAction{foreignKey: fkWithName}),
-					)
+				if drop != nil {
+					// The name is unknown when the current schema comes from a file, see nameCurrentForeignKeys
+					if !currentForeignKey.constraintName.IsEmpty() {
+						ddls = append(ddls, g.alterTable(desired.table.name, drop))
+					}
+					ddls = append(ddls, g.alterTable(desired.table.name, addForeignKeyAction{foreignKey: fkWithName}))
 					if g.identsEqual(fkWithName.constraintName, currentForeignKey.constraintName) {
 						g.recreatedForeignKeys[g.foreignKeyKey(desired.table.name, currentForeignKey.constraintName)] = true
 					}
@@ -5789,8 +5790,9 @@ func (g *Generator) findForeignKeyByColumns(foreignKeys []ForeignKey, desired Fo
 }
 
 // generateForeignKeyName names a foreign key that is added without a name after its first column. A name that
-// another desired foreign key has is avoided; a column rename, for one, leaves a foreign key under the old name.
-func (g *Generator) generateForeignKeyName(currentTable *Table, desiredTable *Table, foreignKey ForeignKey, generated []Ident) Ident {
+// another foreign key has is avoided, because the names are unique per database on MySQL and per schema on SQL
+// Server. A column rename, for one, leaves a foreign key under the old name.
+func (g *Generator) generateForeignKeyName(currentTable *Table, desiredTable *Table, foreignKey ForeignKey) Ident {
 	var build func(tableName, columnName, disambiguator string) Ident
 	switch g.mode {
 	case GeneratorModeMysql:
@@ -5802,8 +5804,13 @@ func (g *Generator) generateForeignKeyName(currentTable *Table, desiredTable *Ta
 	}
 	taken := func(name Ident) bool {
 		if g.findForeignKeyByName(desiredTable.foreignKeys, name) != nil ||
-			slices.ContainsFunc(generated, func(other Ident) bool { return g.identsEqual(other, name) }) {
+			slices.ContainsFunc(g.generatedForeignKeyNames, func(other Ident) bool { return g.identsEqual(other, name) }) {
 			return true
+		}
+		for _, table := range slices.Concat(g.currentTables, g.desiredTables) {
+			if !g.qualifiedNamesEqual(table.name, desiredTable.name) && g.findForeignKeyByName(table.foreignKeys, name) != nil {
+				return true
+			}
 		}
 		current := g.findForeignKeyByName(currentTable.foreignKeys, name)
 		return current != nil && g.findMatchingDesiredForeignKey(desiredTable.foreignKeys, *current) != nil
@@ -5813,6 +5820,7 @@ func (g *Generator) generateForeignKeyName(currentTable *Table, desiredTable *Ta
 	for i := 2; taken(name); i++ {
 		name = build(desiredTable.name.Name.Name, columnName, fmt.Sprintf("_%d", i))
 	}
+	g.generatedForeignKeyNames = append(g.generatedForeignKeyNames, name)
 	return name
 }
 
@@ -5876,18 +5884,28 @@ func (g *Generator) areSameReferenceColumns(columnsA, columnsB []Ident) bool {
 }
 
 // nameCurrentForeignKeys names the foreign keys without a name in a current schema that comes from a file as
-// PostgreSQL does. The names that the other databases give can't be predicted.
+// PostgreSQL and MySQL do. SQL Server's names can't be predicted.
 func (g *Generator) nameCurrentForeignKeys(ddls []DDL) {
-	if g.mode != GeneratorModePostgres {
+	if g.mode != GeneratorModePostgres && g.mode != GeneratorModeMysql {
 		return
 	}
 	names := make(map[string]bool)
+	build := func(tableName QualifiedName, foreignKey ForeignKey, number int) Ident {
+		if g.mode == GeneratorModeMysql {
+			return NewIdentWithQuoteDetected(fmt.Sprintf("%s_ibfk_%d", tableName.Name.Name, number+1))
+		}
+		var disambiguator string
+		if number > 0 {
+			disambiguator = strconv.Itoa(number)
+		}
+		columnNames := util.TransformSlice(foreignKey.indexColumns, func(column Ident) string { return column.Name })
+		return buildPostgresForeignKeyName(tableName.Name.Name, strings.Join(columnNames, "_"), disambiguator)
+	}
 	setName := func(tableName QualifiedName, foreignKey *ForeignKey) {
 		if foreignKey.constraintName.IsEmpty() {
-			columnNames := strings.Join(util.TransformSlice(foreignKey.indexColumns, func(column Ident) string { return column.Name }), "_")
-			foreignKey.constraintName = buildPostgresForeignKeyName(tableName.Name.Name, columnNames, "")
+			foreignKey.constraintName = build(tableName, *foreignKey, 0)
 			for i := 1; names[g.foreignKeyKey(tableName, foreignKey.constraintName)]; i++ {
-				foreignKey.constraintName = buildPostgresForeignKeyName(tableName.Name.Name, columnNames, strconv.Itoa(i))
+				foreignKey.constraintName = build(tableName, *foreignKey, i)
 			}
 		}
 		names[g.foreignKeyKey(tableName, foreignKey.constraintName)] = true
@@ -5905,9 +5923,11 @@ func (g *Generator) nameCurrentForeignKeys(ddls []DDL) {
 }
 
 // renameTables renames the current tables that desired tables are annotated with @renamed from. A table is
-// renamed once its new name is free, so that a rename can follow another one that takes the name away.
+// renamed once its new name is free, so that a rename can follow another one that takes the name away. Each
+// table is renamed only once, because the annotations may form a cycle.
 func (g *Generator) renameTables() []statement {
 	var ddls []statement
+	done := make(map[*Table]bool)
 	for {
 		renamed := false
 		for _, desiredTable := range g.desiredTables {
@@ -5915,9 +5935,10 @@ func (g *Generator) renameTables() []statement {
 				continue
 			}
 			oldTableName := g.normalizeOldObjectName(desiredTable.renamedFrom, desiredTable.name)
-			if table := g.findTableByName(g.currentTables, oldTableName); table != nil {
+			if table := g.findTableByName(g.currentTables, oldTableName); table != nil && !done[table] {
 				ddls = append(ddls, g.renameTable(table, oldTableName, desiredTable.name))
 				renamed = true
+				done[table] = true
 			}
 		}
 		if !renamed {

@@ -660,7 +660,7 @@ func canonicalStorageParamInteger(s string) string {
 %type <foreignKeyDefinition> foreign_key_definition foreign_key_without_options column_reference
 %type <ident> reference_option on_delete on_update match_type_opt
 %type <ident> sql_id_opt grantee
-%type <idents> sql_id_list reference_columns_opt grantee_list
+%type <idents> sql_id_list reference_columns_opt reference_period_columns_opt grantee_list
 %type <privilege> privilege
 %type <privileges> privilege_list
 %type <str> index_or_key
@@ -6301,27 +6301,27 @@ foreign_key_without_options:
     }
   }
 /* PostgreSQL 18+ temporal FK: FOREIGN KEY (col, PERIOD range_col) REFERENCES ... (col, PERIOD range_col) */
-| CONSTRAINT sql_id_opt FOREIGN key_kw sql_id_opt '(' sql_id_list ',' PERIOD reserved_sql_id ')' REFERENCES table_name '(' sql_id_list ',' PERIOD reserved_sql_id ')' match_type_opt
+| CONSTRAINT sql_id_opt FOREIGN key_kw sql_id_opt '(' sql_id_list ',' PERIOD reserved_sql_id ')' REFERENCES table_name reference_period_columns_opt match_type_opt
   {
     $$ = &ForeignKeyDefinition{
       ConstraintName: $2,
       IndexName: $5,
       IndexColumns: append($7, $10),
       ReferenceName: $13,
-      ReferenceColumns: append($15, $18),
+      ReferenceColumns: $14,
       Period: true,
-      Match: $20,
+      Match: $15,
     }
   }
-| FOREIGN key_kw sql_id_opt '(' sql_id_list ',' PERIOD reserved_sql_id ')' REFERENCES table_name '(' sql_id_list ',' PERIOD reserved_sql_id ')' match_type_opt
+| FOREIGN key_kw sql_id_opt '(' sql_id_list ',' PERIOD reserved_sql_id ')' REFERENCES table_name reference_period_columns_opt match_type_opt
   {
     $$ = &ForeignKeyDefinition{
       IndexName: $3,
       IndexColumns: append($5, $8),
       ReferenceName: $11,
-      ReferenceColumns: append($13, $16),
+      ReferenceColumns: $12,
       Period: true,
-      Match: $18,
+      Match: $13,
     }
   }
 
@@ -6389,6 +6389,16 @@ reference_columns_opt:
 | '(' sql_id_list ')'
   {
     $$ = $2
+  }
+
+reference_period_columns_opt:
+  /* empty */
+  {
+    $$ = nil
+  }
+| '(' sql_id_list ',' PERIOD reserved_sql_id ')'
+  {
+    $$ = append($2, $5)
   }
 
 reference_option:
