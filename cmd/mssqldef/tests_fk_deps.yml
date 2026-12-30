@@ -701,3 +701,32 @@ AddUnnamedForeignKeyNextToNamedOne:
       account_id int REFERENCES accounts,
       CONSTRAINT users_account FOREIGN KEY (account_id) REFERENCES accounts (id) ON DELETE CASCADE
     );
+
+MoveForeignKeyBetweenTablesWithChangedPrimaryKeys:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY,
+      code int NOT NULL
+    );
+    CREATE TABLE members (
+      id int NOT NULL PRIMARY KEY,
+      code int NOT NULL
+    );
+    CREATE TABLE users (
+      owner int,
+      CONSTRAINT users_owner FOREIGN KEY (owner) REFERENCES accounts (id)
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL,
+      code int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE members (
+      id int NOT NULL,
+      code int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      owner int,
+      CONSTRAINT users_owner FOREIGN KEY (owner) REFERENCES members (code)
+    );

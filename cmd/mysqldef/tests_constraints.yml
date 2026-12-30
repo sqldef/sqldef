@@ -985,3 +985,52 @@ ReferenceWithoutColumnsToSameNamedColumn:
   down: |
     ALTER TABLE users DROP FOREIGN KEY `users_id_fk`;
     ALTER TABLE `users` DROP INDEX `users_id_fk`;
+
+MoveForeignKeyBetweenTablesWithChangedPrimaryKeys:
+  legacy_ignore_quotes: false
+  flavor: "!tidb"
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY,
+      code int NOT NULL
+    );
+    CREATE TABLE members (
+      id int NOT NULL PRIMARY KEY,
+      code int NOT NULL
+    );
+    CREATE TABLE users (
+      owner int,
+      CONSTRAINT users_owner FOREIGN KEY (owner) REFERENCES accounts (id)
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL,
+      code int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE members (
+      id int NOT NULL,
+      code int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      owner int,
+      CONSTRAINT users_owner FOREIGN KEY (owner) REFERENCES members (code)
+    );
+
+InlineReferenceOnExistingMyisamTable:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    ) ENGINE=MyISAM;
+    CREATE TABLE users (
+      id int
+    ) ENGINE=MyISAM;
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      id int REFERENCES accounts
+    );
+  up: ""
+  down: ""

@@ -4205,3 +4205,46 @@ ChangeOneOfUnnamedForeignKeysOnSameColumn:
   down: |
     ALTER TABLE public.users DROP CONSTRAINT users_account_id_fkey;
     ALTER TABLE public.users ADD CONSTRAINT users_account_id_fkey FOREIGN KEY (account_id) REFERENCES public.accounts (id);
+
+MoveForeignKeyBetweenTablesWithChangedPrimaryKeys:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE accounts (
+      id int NOT NULL PRIMARY KEY,
+      code int NOT NULL
+    );
+    CREATE TABLE members (
+      id int NOT NULL PRIMARY KEY,
+      code int NOT NULL
+    );
+    CREATE TABLE users (
+      owner int,
+      CONSTRAINT users_owner FOREIGN KEY (owner) REFERENCES accounts (id)
+    );
+  desired: |
+    CREATE TABLE accounts (
+      id int NOT NULL,
+      code int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE members (
+      id int NOT NULL,
+      code int NOT NULL PRIMARY KEY
+    );
+    CREATE TABLE users (
+      owner int,
+      CONSTRAINT users_owner FOREIGN KEY (owner) REFERENCES members (code)
+    );
+  up: |
+    ALTER TABLE public.users DROP CONSTRAINT users_owner;
+    ALTER TABLE public.accounts DROP CONSTRAINT accounts_pkey;
+    ALTER TABLE public.accounts ADD PRIMARY KEY (code);
+    ALTER TABLE public.members DROP CONSTRAINT members_pkey;
+    ALTER TABLE public.members ADD PRIMARY KEY (code);
+    ALTER TABLE public.users ADD CONSTRAINT users_owner FOREIGN KEY (owner) REFERENCES public.members (code);
+  down: |
+    ALTER TABLE public.accounts DROP CONSTRAINT accounts_pkey;
+    ALTER TABLE public.accounts ADD PRIMARY KEY (id);
+    ALTER TABLE public.users DROP CONSTRAINT users_owner;
+    ALTER TABLE public.members DROP CONSTRAINT members_pkey;
+    ALTER TABLE public.members ADD PRIMARY KEY (id);
+    ALTER TABLE public.users ADD CONSTRAINT users_owner FOREIGN KEY (owner) REFERENCES public.accounts (id);

@@ -1,6 +1,7 @@
 package schema
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log"
@@ -135,6 +136,8 @@ type Generator struct {
 	// Track the current FKs that have been dropped and added again under the same name
 	// Key is made by foreignKeyKey
 	recreatedForeignKeys map[string]bool
+	// Foreign keys added to an existing table, by tableKey
+	addedForeignKeys map[string][]ForeignKey
 
 	generatedForeignKeyNames []Ident
 
@@ -210,9 +213,6 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	desiredDDLs = FilterFunctions(desiredDDLs, config, defaultSchema)
 	desiredDDLs = FilterSequences(desiredDDLs, config, defaultSchema)
 
-	resolveInlineReferences(desiredDDLs, mode, config)
-	desiredDDLs = SortTablesByDependencies(desiredDDLs, defaultSchema, mode, config.LegacyIgnoreQuotes, config.MysqlLowerCaseTableNames)
-
 	currentDDLs, err := ParseDDLs(mode, sqlParser, currentSQL, defaultSchema)
 	if err != nil {
 		return nil, err
@@ -225,10 +225,14 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	currentDDLs = FilterFunctions(currentDDLs, config, defaultSchema)
 	currentDDLs = FilterSequences(currentDDLs, config, defaultSchema)
 
-	resolveInlineReferences(currentDDLs, mode, config)
+	folder := &Generator{dialect: newDialect(mode, config, defaultSchema), config: config}
+	if mode == GeneratorModeMysql {
+		folder.resolveInlineReferences(desiredDDLs, currentDDLs)
+		folder.resolveInlineReferences(currentDDLs, nil)
+	}
+	desiredDDLs = SortTablesByDependencies(desiredDDLs, defaultSchema, mode, config.LegacyIgnoreQuotes, config.MysqlLowerCaseTableNames)
 	currentDDLs = SortTablesByDependencies(currentDDLs, defaultSchema, mode, config.LegacyIgnoreQuotes, config.MysqlLowerCaseTableNames)
 
-	folder := &Generator{dialect: newDialect(mode, config, defaultSchema), config: config}
 	if mode == GeneratorModePostgres {
 		folder.foldPostgresCreateTableIndexes(desiredDDLs)
 		folder.foldPostgresCreateTableIndexes(currentDDLs)
@@ -280,6 +284,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 		lock:                 config.Lock,
 		config:               config,
 		recreatedForeignKeys: make(map[string]bool),
+		addedForeignKeys:     make(map[string][]ForeignKey),
 		changedPrimaryKeys:   make(map[string]bool),
 		droppedTables:        make(map[string]bool),
 		droppedColumns:       make(map[string]bool),
@@ -642,9 +647,18 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 				continue // Foreign key is expected to exist.
 			}
 
-			// Skip if referenced table is being dropped - already handled in generateDropTableDDLsWithDependencies
 			if g.findTableByName(g.desiredTables, foreignKey.referenceTableName) == nil {
-				continue
+				// Dropped along with the table by generateDropTableDDLsWithDependencies. A table that sqldef doesn't
+				// manage, such as one in skip_tables, stays, and so does the foreign key unless another replaces it.
+				isReplacement := func(added ForeignKey) bool {
+					return slices.EqualFunc(added.indexColumns, foreignKey.indexColumns, g.identsEqual)
+				}
+				isDropped := slices.ContainsFunc(g.droppedTableNames, func(name QualifiedName) bool {
+					return g.qualifiedNamesEqual(name, foreignKey.referenceTableName)
+				})
+				if isDropped || !slices.ContainsFunc(g.addedForeignKeys[g.tableKey(currentTable.name)], isReplacement) {
+					continue
+				}
 			}
 
 			// The foreign key seems obsoleted. Check and drop it as needed.
@@ -1583,17 +1597,15 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 		// If there are foreign keys referencing this table,
 		// we need to drop them first before modifying the primary key
 		if len(referencingFKs) > 0 {
-			// Track dropped FKs to avoid duplicates using normalized names for case-insensitive comparison
-			droppedFKs := make(map[string]bool)
 			for _, refFK := range referencingFKs {
 				fkKey := g.foreignKeyKey(refFK.tableName, refFK.foreignKey.constraintName)
-				if droppedFKs[fkKey] || g.recreatedForeignKeys[fkKey] {
+				if g.recreatedForeignKeys[fkKey] {
 					continue // Already processed this FK
 				}
 				if refFK.foreignKey.constraintName.IsEmpty() {
 					continue // The current schema comes from a file that doesn't tell the name
 				}
-				droppedFKs[fkKey] = true
+				g.recreatedForeignKeys[fkKey] = true
 
 				switch g.mode {
 				case GeneratorModeMysql:
@@ -1770,6 +1782,10 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 		}
 	}
 
+	if g.mode == GeneratorModeSQLite3 {
+		g.warnChangedInlineReferences(currentTable, desired.table)
+	}
+
 	// Examine each foreign key
 	for _, desiredForeignKey := range desired.table.foreignKeys {
 		if g.mode == GeneratorModeSQLite3 && desiredForeignKey.inline && g.findColumnByName(currentTable.columns, desiredForeignKey.indexColumns[0]) == nil {
@@ -1834,6 +1850,7 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 			}
 		} else {
 			// Foreign key not found, add foreign key.
+			g.addedForeignKeys[g.tableKey(desired.table.name)] = append(g.addedForeignKeys[g.tableKey(desired.table.name)], fkWithName)
 			ddls = append(ddls, g.alterTable(desired.table.name, addForeignKeyAction{foreignKey: fkWithName}))
 		}
 	}
@@ -2198,6 +2215,7 @@ func (g *Generator) generateDDLsForAddForeignKey(tableName QualifiedName, desire
 	}
 	if currentForeignKey == nil {
 		// Foreign Key not found, add foreign key
+		g.addedForeignKeys[g.tableKey(tableName)] = append(g.addedForeignKeys[g.tableKey(tableName)], desiredForeignKey)
 		ddls = append(ddls, g.addInputForeignKey(input))
 		currentTable.foreignKeys = append(currentTable.foreignKeys, desiredForeignKey)
 	} else {
@@ -5984,14 +6002,28 @@ func (g *Generator) renameTable(table *Table, oldTableName, name QualifiedName) 
 }
 
 // resolveInlineReferences gives the foreign keys declared as `column REFERENCES table` the meaning that they
-// have on the MySQL-compatible server. MariaDB reads the table-level ones without columns in the same way. PostgreSQL and SQL Server refer to the primary key, see
-// resolveReferenceColumns.
-func resolveInlineReferences(ddls []DDL, mode GeneratorMode, config database.GeneratorConfig) {
-	if mode != GeneratorModeMysql {
-		return
+// have on the MySQL-compatible server. MariaDB reads the table-level ones without columns in the same way.
+// PostgreSQL and SQL Server refer to the primary key, see resolveReferenceColumns. An existing table, looked up
+// in currentDDLs, keeps its engine when ddls don't tell it.
+func (g *Generator) resolveInlineReferences(ddls []DDL, currentDDLs []DDL) {
+	engineOf := func(table Table) string {
+		for option, value := range util.CanonicalMapIter(table.options) {
+			if strings.EqualFold(option, "engine") {
+				return strings.Trim(value, `'"`)
+			}
+		}
+		return ""
+	}
+	currentEngineOf := func(table Table) string {
+		for _, ddl := range currentDDLs {
+			if stmt, ok := ddl.(*CreateTable); ok && (g.qualifiedNamesEqual(stmt.table.name, table.name) || g.identsEqual(stmt.table.name.Name, table.renamedFrom)) {
+				return engineOf(stmt.table)
+			}
+		}
+		return ""
 	}
 	for _, ddl := range ddls {
-		if stmt, ok := ddl.(*AddForeignKey); ok && config.MysqlInlineReferences == database.MysqlInlineReferencesSameColumn && len(stmt.foreignKey.referenceColumns) == 0 {
+		if stmt, ok := ddl.(*AddForeignKey); ok && g.config.MysqlInlineReferences == database.MysqlInlineReferencesSameColumn && len(stmt.foreignKey.referenceColumns) == 0 {
 			stmt.foreignKey.referenceColumns = stmt.foreignKey.indexColumns
 			stmt.withoutColumns = true
 		}
@@ -5999,11 +6031,10 @@ func resolveInlineReferences(ddls []DDL, mode GeneratorMode, config database.Gen
 		if !ok {
 			continue
 		}
-		inlineReferences := config.MysqlInlineReferences
-		for option, value := range util.CanonicalMapIter(stmt.table.options) {
-			if strings.EqualFold(option, "engine") && !strings.EqualFold(strings.Trim(value, `'"`), "InnoDB") {
-				inlineReferences = database.MysqlInlineReferencesIgnored // Only InnoDB has foreign keys
-			}
+		inlineReferences := g.config.MysqlInlineReferences
+		engine := cmp.Or(engineOf(stmt.table), currentEngineOf(stmt.table), "InnoDB")
+		if !strings.EqualFold(engine, "InnoDB") {
+			inlineReferences = database.MysqlInlineReferencesIgnored // Only InnoDB has foreign keys
 		}
 		switch inlineReferences {
 		case database.MysqlInlineReferencesIgnored:
@@ -6018,6 +6049,25 @@ func resolveInlineReferences(ddls []DDL, mode GeneratorMode, config database.Gen
 			}
 		case database.MysqlInlineReferencesPrimaryKey:
 		}
+	}
+}
+
+// warnChangedInlineReferences reports the changes to `column REFERENCES table` that are left out, since SQLite
+// cannot change the foreign keys of an existing table.
+func (g *Generator) warnChangedInlineReferences(current Table, desired Table) {
+	for _, desiredColumn := range util.CanonicalMapIter(desired.columns) {
+		currentColumn := g.findColumnByName(current.columns, desiredColumn.name)
+		if currentColumn == nil {
+			continue
+		}
+		before, after := currentColumn.foreignKey, desiredColumn.foreignKey
+		if after != nil && len(after.referenceColumns) > 0 || before == nil && after == nil {
+			continue // Compared along with the table-level foreign keys
+		}
+		if before != nil && after != nil && g.areSameForeignKeys(*before, *after) {
+			continue
+		}
+		slog.Warn("a change of REFERENCES is ignored because SQLite cannot change the foreign keys of an existing table; create the table again to apply it", "table", desired.name.RawString(), "column", desiredColumn.name.Name)
 	}
 }
 

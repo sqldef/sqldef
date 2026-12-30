@@ -160,6 +160,20 @@ func TestSQLite3defManageOwnerIsIgnoredWithWarning(t *testing.T) {
 	assert.Contains(t, out, "manage.owner is supported only by psqldef")
 }
 
+func TestSQLite3defWarnsOfChangedReference(t *testing.T) {
+	resetTestDatabase()
+	accounts := "CREATE TABLE accounts (id integer PRIMARY KEY);\n"
+	tu.WriteFile("schema.sql", accounts+"CREATE TABLE users (account_id integer REFERENCES accounts);\n")
+	out := tu.MustExecute(t, "./sqlite3def", "sqlite3def_test", "--file", "schema.sql")
+	assert.NotContains(t, out, "REFERENCES is ignored")
+	assert.Equal(t, nothingModified, tu.MustExecute(t, "./sqlite3def", "sqlite3def_test", "--file", "schema.sql"))
+
+	tu.WriteFile("schema.sql", accounts+"CREATE TABLE users (account_id integer REFERENCES accounts ON DELETE CASCADE);\n")
+	out = tu.MustExecute(t, "./sqlite3def", "sqlite3def_test", "--file", "schema.sql")
+	assert.Contains(t, out, "REFERENCES is ignored")
+	assert.Contains(t, out, nothingModified)
+}
+
 func TestSQLite3defExport(t *testing.T) {
 	resetTestDatabase()
 	out := tu.MustExecute(t, "./sqlite3def", "sqlite3def_test", "--export")

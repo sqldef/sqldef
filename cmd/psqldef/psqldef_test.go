@@ -1706,6 +1706,47 @@ func TestPsqldefSkipTablesKeepsForeignKeyToSkippedTable(t *testing.T) {
 	assert.Equal(t, nothingModified, apply)
 }
 
+func TestPsqldefSkipTablesReplacesForeignKeyToSkippedTable(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `
+		CREATE TABLE accounts (id bigint PRIMARY KEY);
+		CREATE TABLE members (id bigint PRIMARY KEY);
+		CREATE TABLE users (account_id bigint REFERENCES accounts);
+		`)
+
+	tu.WriteFile("schema.sql", `
+		CREATE TABLE members (id bigint PRIMARY KEY);
+		CREATE TABLE users (account_id bigint REFERENCES members);
+		`)
+	tu.WriteFile("config.yml", "enable_drop: true\nskip_tables: |\n  public\\.accounts\n")
+
+	args := psqldefArgs(testDatabaseName, "-f", "schema.sql", "--config", "config.yml")
+	apply := tu.MustExecute(t, "./psqldef", args...)
+	assert.Contains(t, apply, `DROP CONSTRAINT "users_account_id_fkey"`)
+	assert.Contains(t, apply, `REFERENCES "public"."members" ("id")`)
+	assert.Equal(t, nothingModified, tu.MustExecute(t, "./psqldef", args...))
+}
+
+func TestPsqldefReplacesForeignKeyToPartition(t *testing.T) {
+	resetTestDatabase()
+
+	tables := `
+		CREATE TABLE logs (id bigint PRIMARY KEY) PARTITION BY RANGE (id);
+		CREATE TABLE logs_1 PARTITION OF logs FOR VALUES FROM (0) TO (100);
+		CREATE TABLE members (id bigint PRIMARY KEY);
+		`
+	mustPgExec(testDatabaseName, tables+"CREATE TABLE users (account_id bigint REFERENCES logs_1);")
+
+	tu.WriteFile("schema.sql", tables+"CREATE TABLE users (account_id bigint REFERENCES members);\n")
+
+	args := psqldefArgs(testDatabaseName, "-f", "schema.sql", "--enable-drop")
+	apply := tu.MustExecute(t, "./psqldef", args...)
+	assert.Contains(t, apply, `DROP CONSTRAINT "users_account_id_fkey"`)
+	assert.Contains(t, apply, `REFERENCES "public"."members" ("id")`)
+	assert.Equal(t, nothingModified, tu.MustExecute(t, "./psqldef", args...))
+}
+
 func TestPsqldefSkipTablesAlsoSkipsAddForeignKeyToSkippedTable(t *testing.T) {
 	resetTestDatabase()
 
