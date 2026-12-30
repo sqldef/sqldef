@@ -97,6 +97,51 @@ type GeneratorConfig struct {
 	// PostgreSQL's version numbering and semantics.
 	// False in offline mode and when the server version cannot be determined.
 	PostgresDatePartIsExtractAlias bool
+
+	// PostgreSQL-specific: the SET and RESET statements of --before-apply, among which may be a SET ROLE.
+	PostgresSettings []string
+	// PostgreSQL-specific: whether --before-apply has other statements.
+	PostgresUpdatesBefore bool
+	PostgresCommitsBefore bool // whether they begin or end a transaction
+
+	// PostgreSQL-specific: tells why the database cannot create an enum type again, or "", and what
+	// access to give to the new type.
+	// Nil in offline mode.
+	PostgresPrepareTypeRecreation func(PostgresTypeRecreation) (access PostgresTypeAccess, obstacle string, err error)
+}
+
+// PostgresTypeRecreation is what the generator does to create an enum type again. The names are
+// those in the database.
+type PostgresTypeRecreation struct {
+	Type          QualifiedName
+	RemovedValues []string
+	WrittenNames  []string            // of the type in the expressions that it writes
+	Reordered     bool                // whether values that stay change their order
+	Columns       []PostgresTablePart // which it gives the new type
+	// The other objects that it drops and creates again
+	Defaults    []PostgresTablePart
+	Constraints []PostgresTablePart
+	Indexes     []PostgresTablePart
+}
+
+// PostgresTablePart is a column, a constraint or an index of a table.
+type PostgresTablePart struct {
+	Table QualifiedName
+	Name  string
+}
+
+// PostgresTypeAccess is how the access to a type differs from that to a type created anew.
+type PostgresTypeAccess struct {
+	Owner   string   // empty if it is the connecting role
+	Revoked []string // grantees
+	Granted []PostgresTypeGrant
+	// The names in its schema that the old type cannot take
+	TakenNames []string
+}
+
+type PostgresTypeGrant struct {
+	Grantee         string // empty for PUBLIC, as a role can have that name
+	WithGrantOption bool
 }
 
 type ManageObjectRule struct {
@@ -302,12 +347,12 @@ func isDryRun(d Database) bool {
 	return isDryRun
 }
 
-// isCommentedOut reports whether a DDL consists only of "--" comment lines
+// IsCommentedOut reports whether a DDL consists only of "--" comment lines
 // (e.g. a statement commented out as "-- Skipped: ..."), and therefore must
 // not be executed. A multi-line statement counts only if every non-empty line
 // is a comment, so partially commented text is still executed (and fails)
 // rather than being silently ignored.
-func isCommentedOut(s string) bool {
+func IsCommentedOut(s string) bool {
 	if !strings.HasPrefix(s, "-- ") {
 		return false
 	}
@@ -365,7 +410,7 @@ func RunDDLs(d Database, ddls []string, beforeApply string, ddlSuffix string, lo
 		ddl := ddls[i]
 		// A statement the generator commented out is only printed, so it must not decide
 		// whether the transaction around it stays open.
-		if isCommentedOut(ddl) {
+		if IsCommentedOut(ddl) {
 			logger.Printf("%s;\n", ddl)
 			continue
 		}
@@ -376,7 +421,7 @@ func RunDDLs(d Database, ddls []string, beforeApply string, ddlSuffix string, lo
 			}
 			if batcher != nil && i >= sequentialUntil {
 				end := i + 1
-				for end < len(ddls) && (isCommentedOut(ddls[end]) || TransactionSupported(ddls[end])) {
+				for end < len(ddls) && (IsCommentedOut(ddls[end]) || TransactionSupported(ddls[end])) {
 					end++
 				}
 				err := runner.execBatch(batcher, ddls[i:end])
@@ -450,7 +495,7 @@ func (r *ddlRunner) rollback() {
 func (r *ddlRunner) execBatch(batcher DDLBatcher, ddls []string) error {
 	var statements []string
 	for _, ddl := range ddls {
-		if !isCommentedOut(ddl) {
+		if !IsCommentedOut(ddl) {
 			statements = append(statements, ddl)
 		}
 	}
@@ -465,7 +510,7 @@ func (r *ddlRunner) execBatch(batcher DDLBatcher, ddls []string) error {
 			break
 		}
 		r.logger.Printf("%s;\n", ddl)
-		if !isCommentedOut(ddl) {
+		if !IsCommentedOut(ddl) {
 			r.logger.Print(r.ddlSuffix)
 			printed++
 		}
@@ -500,6 +545,37 @@ var nonTransactionalDDL = regexp.MustCompile(`(?i)^\s*(?:CREATE(?:\s+UNIQUE)?\s+
 
 func TransactionSupported(ddl string) bool {
 	return !nonTransactionalDDL.MatchString(ddl)
+}
+
+// IsRejection reports whether PostgreSQL rejected a statement for what it does, rather than for the
+// state of the server or of other transactions, which the caller may want to wait for
+func IsRejection(err error) bool {
+	code := sqlState(err)
+	if code == "" {
+		return false
+	}
+	switch code {
+	case "57014": // query_canceled, by a user or by a statement_timeout, which every run would exceed.
+		// Only the message tells them apart. One in another language counts as by a user, who wants psqldef to stop.
+		return strings.Contains(err.Error(), "statement timeout")
+	case "55P03", "25P03", "25P04": // the timeouts of a lock, an idle transaction and a transaction
+		return false
+	}
+	transient := []string{"08", "40", "53", "57", "58", "XX"}
+	return !slices.ContainsFunc(transient, func(class string) bool { return strings.HasPrefix(code, class) })
+}
+
+// IsUseOfNewEnumValue reports whether a transaction used a value that it added to an existing enum type
+func IsUseOfNewEnumValue(err error) bool {
+	return sqlState(err) == "55P04"
+}
+
+func sqlState(err error) string {
+	var state interface{ SQLState() string }
+	if !errors.As(err, &state) {
+		return ""
+	}
+	return state.SQLState()
 }
 
 func MergeGeneratorConfigs(configs []GeneratorConfig) GeneratorConfig {

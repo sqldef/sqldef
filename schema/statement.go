@@ -373,10 +373,15 @@ type addEnumValueStatement struct {
 	d        dialect
 	typeName QualifiedName
 	value    string
+	before   *string // the value to add it before; nil to add it at the end
 }
 
 func (s addEnumValueStatement) Render() string {
-	return fmt.Sprintf("ALTER TYPE %s ADD VALUE %s", s.d.escapeQualifiedName(s.typeName), StringConstant(s.value))
+	ddl := fmt.Sprintf("ALTER TYPE %s ADD VALUE %s", s.d.escapeQualifiedName(s.typeName), StringConstant(s.value))
+	if s.before != nil {
+		ddl += " BEFORE " + StringConstant(*s.before)
+	}
+	return ddl
 }
 
 // alterSequenceStatement changes the options of a sequence declared with

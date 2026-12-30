@@ -346,7 +346,7 @@ func (g *Generator) losesOwner(sequence QualifiedName) bool {
 		if user.view != nil || user.domain != nil || !g.qualifiedNamesEqual(user.sequence, sequence) {
 			continue
 		}
-		gone := g.findTableByName(g.currentTables, user.table) != nil && g.findDesiredSequenceUser(user) == nil
+		gone := g.findTableByName(g.currentTables, user.table) != nil && g.findDesiredColumn(user.table, user.column) == nil
 		if user.serial {
 			return gone
 		}
@@ -356,22 +356,32 @@ func (g *Generator) losesOwner(sequence QualifiedName) bool {
 	return dropped && !kept
 }
 
-func (g *Generator) findDesiredSequenceUser(user sequenceUser) *Column {
-	table := g.findTableByName(g.desiredTables, user.table)
-	if table == nil {
-		for _, desired := range g.desiredTables {
-			if !desired.renamedFrom.IsEmpty() && g.qualifiedNamesEqual(g.normalizeOldObjectName(desired.renamedFrom, desired.name), user.table) {
-				table = desired
-				break
-			}
-		}
-	}
+// findDesiredColumn finds what a current column is in the desired schema, following @renamed on it
+// and on its table
+func (g *Generator) findDesiredColumn(tableName QualifiedName, name Ident) *Column {
+	table := g.findDesiredTable(tableName)
 	if table == nil {
 		return nil
 	}
+	if column := g.findColumnByName(table.columns, name); column != nil {
+		return column
+	}
 	for _, column := range getSortedColumns(table.columns) {
-		if g.identsEqual(column.name, user.column) || (!column.renamedFrom.IsEmpty() && g.identsEqual(column.renamedFrom, user.column)) {
+		if !column.renamedFrom.IsEmpty() && g.identsEqual(column.renamedFrom, name) {
 			return column
+		}
+	}
+	return nil
+}
+
+// findDesiredTable returns the desired table of a current one, which it may rename
+func (g *Generator) findDesiredTable(name QualifiedName) *Table {
+	if table := g.findTableByName(g.desiredTables, name); table != nil {
+		return table
+	}
+	for _, table := range g.desiredTables {
+		if !table.renamedFrom.IsEmpty() && g.qualifiedNamesEqual(g.normalizeOldObjectName(table.renamedFrom, table.name), name) {
+			return table
 		}
 	}
 	return nil
