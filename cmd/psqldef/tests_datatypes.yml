@@ -1919,3 +1919,8 @@ ColumnOfNcharWithoutLength:
   legacy_ignore_quotes: false
   desired: |
     CREATE TABLE t (f nchar);
+
+SmallserialIsNotNull:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE t (a smallserial, b serial, c bigserial);
