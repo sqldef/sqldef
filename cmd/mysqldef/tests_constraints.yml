@@ -499,3 +499,109 @@ ChangeCheckConstraintOperatorGrouping:
     ALTER TABLE products DROP CONSTRAINT `products_check`;
     ALTER TABLE products ADD CONSTRAINT products_check CHECK ((price + qty) * 2 < 100);
   min_version: '8.0.16'
+KeepColumnCheckRewrittenByMysql:
+  current: |
+    CREATE TABLE items (
+      id int PRIMARY KEY,
+      slug varchar(20) CHECK (slug REGEXP '^[a-z]+$'),
+      note varchar(20) CHECK (note NOT LIKE 'tmp%'),
+      name varchar(20) CHECK (ucase(name) = name),
+      `order` int CHECK (mod(`order`, 2) = 0)
+    );
+  desired: |
+    CREATE TABLE items (
+      id int PRIMARY KEY,
+      slug varchar(20) CHECK (slug REGEXP '^[a-z]+$'),
+      note varchar(20) CHECK (note NOT LIKE 'tmp%'),
+      name varchar(20) CHECK (ucase(name) = name),
+      `order` int CHECK (mod(`order`, 2) = 0)
+    );
+  up: ""
+  down: ""
+  legacy_ignore_quotes: false
+  min_version: '8.0.16'
+DropTableCheckNextToColumnCheck:
+  current: |
+    CREATE TABLE items (
+      id int PRIMARY KEY,
+      CHECK (name <> code),
+      name varchar(20) CHECK (ucase(name) = name),
+      code varchar(20),
+      CHECK (name <> 'x'),
+      qty int CHECK (qty > 0),
+      CHECK (qty < 10)
+    );
+  desired: |
+    CREATE TABLE items (
+      id int PRIMARY KEY,
+      name varchar(20) CHECK (ucase(name) = name),
+      code varchar(20),
+      qty int CHECK (qty > 0)
+    );
+  up: |
+    ALTER TABLE `items` DROP CONSTRAINT `items_chk_1`;
+    ALTER TABLE `items` DROP CONSTRAINT `items_chk_3`;
+    ALTER TABLE `items` DROP CONSTRAINT `items_chk_5`;
+  down: |
+    ALTER TABLE items ADD CONSTRAINT  CHECK (name != code);
+    ALTER TABLE items ADD CONSTRAINT  CHECK (name != 'x');
+    ALTER TABLE items ADD CONSTRAINT  CHECK (qty < 10);
+  legacy_ignore_quotes: false
+  flavor: "!mariadb" # MariaDB names the constraints CONSTRAINT_1
+  min_version: '8.0.16'
+DropNamedCheckNextToColumnCheck:
+  current: |
+    CREATE TABLE items (
+      id int PRIMARY KEY,
+      name varchar(20),
+      CONSTRAINT name_not_x CHECK (name <> 'x')
+    );
+  desired: |
+    CREATE TABLE items (
+      id int PRIMARY KEY,
+      name varchar(20) CHECK (ucase(name) = name)
+    );
+  up: |
+    ALTER TABLE `items` DROP CONSTRAINT `name_not_x`;
+  down: |
+    ALTER TABLE items ADD CONSTRAINT name_not_x CHECK (name != 'x');
+  legacy_ignore_quotes: false
+  min_version: '8.0.16'
+ChangeColumnWritesColumnCheckAgain:
+  current: |
+    CREATE TABLE items (
+      id int PRIMARY KEY,
+      name varchar(20) CHECK (ucase(name) = name)
+    );
+  desired: |
+    CREATE TABLE items (
+      id int PRIMARY KEY,
+      name varchar(30) CHECK (ucase(name) = name)
+    );
+  up: |
+    ALTER TABLE items CHANGE COLUMN `name` name varchar(30) CHECK (ucase(name) = name);
+    ALTER TABLE `items` DROP CONSTRAINT `items_chk_1`;
+  down: |
+    ALTER TABLE items CHANGE COLUMN `name` name varchar(20) CHECK (ucase(name) = name);
+    ALTER TABLE `items` DROP CONSTRAINT `items_chk_2`;
+  legacy_ignore_quotes: false
+  flavor: "!mariadb" # MariaDB keeps the CHECK in the column
+  min_version: '8.0.16'
+DropChkNamedCheckNextToColumnCheck:
+  current: |
+    CREATE TABLE items (
+      id int PRIMARY KEY,
+      name varchar(20) CHECK (name <> ''),
+      CONSTRAINT items_chk_9 CHECK (name <> 'x')
+    );
+  desired: |
+    CREATE TABLE items (
+      id int PRIMARY KEY,
+      name varchar(20) CHECK (name <> '')
+    );
+  up: |
+    ALTER TABLE `items` DROP CONSTRAINT `items_chk_9`;
+  down: |
+    ALTER TABLE items ADD CONSTRAINT items_chk_9 CHECK (name != 'x');
+  legacy_ignore_quotes: false
+  min_version: '8.0.16'
