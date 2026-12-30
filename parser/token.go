@@ -739,6 +739,60 @@ func ReplaceIdentifiers(expr string, mode ParserMode, replace func(Ident) string
 	return tkn.replaceIdentifiers(replace)
 }
 
+// WithoutColumnQualifiers removes the names before the columns of a generation expression that isTable accepts, and
+// leaves the rest of it as written
+func WithoutColumnQualifiers(expr string, mode ParserMode, isTable func([]Ident) bool) string {
+	type token struct {
+		typ, start int
+		name       Ident
+	}
+	var tokens []token
+	tkn := NewTokenizer(expr, mode)
+	tkn.generationDepth = 1
+	for {
+		typ, name := tkn.scanSkippingComments()
+		if typ == LEX_ERROR {
+			return expr
+		}
+		if typ == 0 {
+			break
+		}
+		scanned := token{typ: typ}
+		if _, isKeyword := keywords[name]; typ == ID || isKeyword && typ != STRING {
+			scanned.start = tkn.offset() - len(name)
+			scanned.name = NewIdent(expr[scanned.start:tkn.offset()], false)
+			if typ == ID && tkn.lastIdentifierQuoted {
+				scanned.start -= 2 + strings.Count(name, `"`)
+				scanned.name = NewIdent(name, true)
+			}
+		}
+		tokens = append(tokens, scanned)
+	}
+	var rest strings.Builder
+	copied := 0
+	for i := 0; i < len(tokens); i++ {
+		if tokens[i].name.IsEmpty() {
+			continue
+		}
+		first, names := i, []Ident{tokens[i].name}
+		for i+2 < len(tokens) && tokens[i+1].typ == '.' && !tokens[i+2].name.IsEmpty() {
+			i += 2
+			names = append(names, tokens[i].name)
+		}
+		if first > 0 && tokens[first-1].typ == TYPECAST || i+1 < len(tokens) && tokens[i+1].typ == '(' {
+			continue
+		}
+		for count := 1; count < len(names); count++ {
+			if isTable(names[:count]) {
+				rest.WriteString(expr[copied:tokens[first].start])
+				copied = tokens[first+2*count].start
+				break
+			}
+		}
+	}
+	return rest.String() + expr[copied:]
+}
+
 func (tkn *Tokenizer) replaceIdentifiers(replace func(Ident) string) string {
 	expr := tkn.buf
 	var replaced strings.Builder

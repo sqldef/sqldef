@@ -129,8 +129,17 @@ func (d *PostgresDatabase) generatedColumnLimits(table QualifiedName, column str
 				JOIN pg_attribute a ON a.attrelid = t.oid AND a.attname = $2 AND NOT a.attisdropped
 				JOIN pg_constraint c ON c.conrelid = t.oid AND a.attnum = ANY (c.conkey)
 				JOIN pg_depend d ON d.refclassid = 'pg_constraint'::regclass AND d.refobjid = c.oid AND d.classid = 'pg_rewrite'::regclass
+			),
+			current_setting('server_version_num')::int < 130000 OR EXISTS (
+				SELECT 1
+				FROM tables t
+				JOIN pg_attribute a ON a.attrelid = t.oid AND a.attname = $2 AND NOT a.attisdropped
+				JOIN pg_depend d ON d.classid = 'pg_class'::regclass AND d.objid = t.oid AND d.objsubid = a.attnum AND d.deptype = 'n'
+				WHERE d.refclassid <> 'pg_class'::regclass
+					AND NOT (d.refclassid = 'pg_type'::regclass AND d.refobjid = a.atttypid)
+					AND NOT (d.refclassid = 'pg_collation'::regclass AND d.refobjid = a.attcollation)
 			)
-	`, name, column).Scan(&limits.NoVirtualSetExpression, &limits.PartitionExpressions, &limits.KeyReaders); err != nil {
+	`, name, column).Scan(&limits.NoVirtualSetExpression, &limits.PartitionExpressions, &limits.KeyReaders, &limits.NoDropExpression); err != nil {
 		return limits, err
 	}
 	var err error

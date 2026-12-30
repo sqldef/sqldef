@@ -4029,6 +4029,34 @@ func TestPsqldefChangeGenerationExpressionOfKeyThatViewGroupsBy(t *testing.T) {
 	assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, fmt.Sprintf(schema, 3), config))
 }
 
+func TestPsqldefMakeGeneratedColumnOfFunctionRegular(t *testing.T) {
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	function := "CREATE FUNCTION twice(integer) RETURNS integer LANGUAGE sql IMMUTABLE AS 'SELECT $1 * 2';\n"
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, function+"CREATE TABLE items (id integer, total integer GENERATED ALWAYS AS (twice(id)) STORED);\nINSERT INTO items VALUES (1);\n")
+	desired := "CREATE TABLE items (id integer, total integer);\n"
+	assertApplyOutputWithConfig(t, function+desired, config)
+	if version, _, _ := strings.Cut(mustGetServerVersion(), "."); version > "14" {
+		assertApplyOutputWithConfig(t, desired, config)
+	}
+	total, err := pgQuery(testDatabaseName, "SELECT total FROM items")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Contains(t, total, "2")
+}
+
+func TestPsqldefGeneratedColumnWithQualifiedNames(t *testing.T) {
+	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
+	t.Setenv("PSQLDEF_PARSER", "")
+	for _, expression := range []string{"items.j -> 'a' ->> 'b'", `public.items.j -> 'a' ->> 'b'`, `"items" . "j" -> 'a' ->> 'b'`, `items.items || U&'\0041'`, "pg_catalog.upper(items.items)"} {
+		resetTestDatabase()
+		schema := fmt.Sprintf("CREATE TABLE items (j jsonb, items text, g text GENERATED ALWAYS AS (%s) STORED);\n", expression)
+		mustPgExec(testDatabaseName, schema)
+		assert.Equal(t, nothingModified, assertApplyOutputWithConfig(t, schema, config), expression)
+	}
+}
+
 func TestPsqldefRecreateGeneratedColumnWithCopiesOnPartitions(t *testing.T) {
 	config := database.GeneratorConfig{EnableDrop: true, LegacyIgnoreQuotes: true}
 	schema := `CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$;

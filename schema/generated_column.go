@@ -73,10 +73,15 @@ func (g *Generator) haveSameGenerationExpression(currentTable, desiredTable *Tab
 	desiredExpr := withoutColumnQualifiers(desired.generated.exprAST)
 	desiredText := g.formatGenerationExpression(desiredExpr)
 	same := g.formatGenerationExpression(currentExpr) == desiredText
-	isQualified := g.formatGenerationExpression(desired.generated.exprAST) != desiredText
-	if source := desired.generated.source; source != "" && !isQualified {
+	if source := desired.generated.source; source != "" {
 		// The parser may have misread it
-		desiredText = source
+		desiredText = parser.WithoutColumnQualifiers(source, parser.ParserModePostgres, func(names []Ident) bool {
+			table := QualifiedName{Schema: desiredTable.name.Schema, Name: names[len(names)-1]}
+			if len(names) == 2 {
+				table.Schema = names[0]
+			}
+			return len(names) <= 2 && g.qualifiedNamesEqual(table, desiredTable.name)
+		})
 		same = same && source == current.generated.source
 	}
 	if !same && g.config.PostgresIsSameGenerationExpression != nil {
@@ -568,6 +573,8 @@ func (g *Generator) releaseGeneratedColumnsOf(current, desired *Table, desiredDD
 					reason := ""
 					if value := g.readsAddedEnumValue(desiredColumn, desiredDDLs); value != "" && !(currentColumn.generated != nil && g.haveSameGenerationExpression(current, desired, currentColumn, desiredColumn)) {
 						reason = "PostgreSQL can't use the value '" + value + "' in the transaction that adds it to an enum. Run psqldef again to change the column"
+					} else if change == generatedColumnDropExpression && limits.NoDropExpression {
+						reason = "this version of PostgreSQL can't make it a regular column, or would drop it along with a function that its expression reads"
 					} else if limits.InRowType && writesValues {
 						reason = "a table has a column of the row type of its table"
 					} else if limits.PartitionExpressions && desiredColumn.generated != nil {

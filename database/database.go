@@ -132,6 +132,9 @@ type PostgresGeneratedColumnLimits struct {
 	// KeyReaders is set where a view depends on a primary key that has the column, as one that groups by it
 	// does. SET EXPRESSION creates the key again, which PostgreSQL refuses then.
 	KeyReaders bool
+	// NoDropExpression is set where PostgreSQL has no DROP EXPRESSION, as before version 13, or where it
+	// leaves the column dependent on what its expression reads, such as a function
+	NoDropExpression bool
 	// PartitionExpressions is set where a partition has another expression for the column
 	PartitionExpressions bool
 	// Partitions are the partitions of the table, on every level
