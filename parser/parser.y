@@ -550,12 +550,15 @@ func canonicalStorageParamInteger(s string) string {
 // MySQL EVENT tokens
 %token <str> EVENT SCHEDULE EVERY COMPLETION PRESERVE ENABLE DISABLE REPLICA SLAVE STARTS ENDS DO
 
+// MySQL CALL statement
+%token <str> CALL
+
 %type <statement> statement
 %type <selStmt> select_statement select_statement_no_with select_statement_core base_select parenthesized_select union_rhs
 %type <withClause> with_clause
 %type <commonTableExprs> common_table_expr_list
 %type <commonTableExpr> common_table_expr
-%type <statement> insert_statement update_statement delete_statement set_statement declare_statement cursor_statement while_statement exec_statement return_statement use_statement pragma_statement
+%type <statement> insert_statement update_statement delete_statement set_statement declare_statement cursor_statement while_statement exec_statement call_statement return_statement use_statement pragma_statement
 %type <statement> if_statement matched_if_statement unmatched_if_statement trigger_statement_not_if
 %type <blockStatement> simple_if_body
 %type <statement> create_statement alter_statement drop_statement comment_statement
@@ -3656,6 +3659,7 @@ trigger_statement_not_if:
 | cursor_statement
 | while_statement
 | exec_statement
+| call_statement
 | return_statement
 | set_option_statement
 | base_select order_by_opt limit_opt lock_opt
@@ -3686,6 +3690,17 @@ exec_keyword:
 exec_param_list_opt:
   /* empty */ %prec EMPTY_EXPR { $$ = nil }
 | expression_list { $$ = $1 }
+
+// For MySQL
+call_statement:
+  CALL object_name
+  {
+    $$ = &Call{Name: $2}
+  }
+| CALL object_name '(' exec_param_list_opt ')'
+  {
+    $$ = &Call{Name: $2, Exprs: $4}
+  }
 
 return_statement:
   RETURN expression_opt
@@ -9279,6 +9294,7 @@ reserved_keyword:
 | BETWEEN
 | BINARY
 | BY
+| CALL
 | CASE
 | CLOSE
 | CLUSTERED

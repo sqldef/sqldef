@@ -171,3 +171,54 @@ AlterEventCommentWithQuoteAndBackslash:
     ALTER EVENT `cleanup` ON SCHEDULE EVERY 1 DAY ON COMPLETION NOT PRESERVE ENABLE COMMENT 'it''s a\\b' DO delete from records;
   down: |
     ALTER EVENT `cleanup` ON SCHEDULE EVERY 1 DAY ON COMPLETION NOT PRESERVE ENABLE COMMENT '' DO delete from records;
+
+CreateEventWithCall:
+  flavor: "!tidb"
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE EVENT `nightly_purge`
+    ON SCHEDULE EVERY 1 DAY
+    DO CALL purge_logs(NOW() - INTERVAL 30 DAY, @purged, 'archive', NULL);
+
+CreateEventWithCallInCompoundBody:
+  flavor: "!tidb"
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE EVENT `nightly_purge`
+    ON SCHEDULE EVERY 1 DAY
+    DO BEGIN
+      DECLARE days INT;
+      SET days = 30;
+      CALL purge_logs(days);
+      IF days > 7 THEN CALL `rebuild-stats`(); END IF;
+    END;
+
+AlterEventCallArguments:
+  flavor: "!tidb"
+  legacy_ignore_quotes: false
+  current: |
+    CREATE EVENT `nightly_purge`
+    ON SCHEDULE EVERY 1 DAY
+    DO CALL maintenance.`purge-logs`(30);
+  desired: |
+    CREATE EVENT `nightly_purge`
+    ON SCHEDULE EVERY 1 DAY
+    DO CALL maintenance.`purge-logs`(60);
+  up: |
+    ALTER EVENT `nightly_purge` ON SCHEDULE EVERY 1 DAY ON COMPLETION NOT PRESERVE ENABLE COMMENT '' DO call maintenance.`purge-logs`(60);
+  down: |
+    ALTER EVENT `nightly_purge` ON SCHEDULE EVERY 1 DAY ON COMPLETION NOT PRESERVE ENABLE COMMENT '' DO call maintenance.`purge-logs`(30);
+
+EventCallWithAndWithoutParenthesesAreEqual:
+  flavor: "!tidb"
+  legacy_ignore_quotes: false
+  current: |
+    CREATE EVENT `nightly_purge`
+    ON SCHEDULE EVERY 1 DAY
+    DO CALL purge_logs;
+  desired: |
+    CREATE EVENT `nightly_purge`
+    ON SCHEDULE EVERY 1 DAY
+    DO CALL purge_logs();
+  up: ""
+  down: ""

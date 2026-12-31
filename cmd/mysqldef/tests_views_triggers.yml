@@ -279,6 +279,25 @@ TriggerSetNew:
       PRIMARY KEY (id)
     );
     CREATE TRIGGER `set_logical_uniqueness_on_users` before update ON `users` FOR EACH ROW set NEW.logical_uniqueness = 1;
+TriggerCall:
+  flavor: "!tidb"
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE users (
+      id bigint NOT NULL
+    );
+    CREATE TRIGGER `audit_users` after insert ON `users` FOR EACH ROW call audit_user(NEW.id);
+  desired: |
+    CREATE TABLE users (
+      id bigint NOT NULL
+    );
+    CREATE TRIGGER `audit_users` after insert ON `users` FOR EACH ROW call audit_user(NEW.id, 'insert');
+  up: |
+    DROP TRIGGER `audit_users`;
+    CREATE TRIGGER `audit_users` after insert ON `users` FOR EACH ROW call audit_user(NEW.id, 'insert');
+  down: |
+    DROP TRIGGER `audit_users`;
+    CREATE TRIGGER `audit_users` after insert ON `users` FOR EACH ROW call audit_user(NEW.id);
 TriggerSetNewComplex:
   flavor: "!tidb"
   current: |

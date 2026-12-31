@@ -137,7 +137,7 @@ var keywords = map[string]int{
 	"bpchar":                 BPCHAR,
 	"by":                     BY,
 	"cache":                  CACHE,
-	"call":                   UNUSED,
+	"call":                   CALL,
 	"called":                 CALLED,
 	"cascade":                CASCADE,
 	"case":                   CASE,
@@ -1062,6 +1062,12 @@ func (tkn *Tokenizer) scanIdentifier(firstChar rune, isDbSystemVariable bool) (i
 
 		// LATERAL is only supported for PostgreSQL, so other dialects keep it usable as an identifier
 		if keywordID == LATERAL && tkn.mode != ParserModePostgres {
+			tkn.lastIdentifierQuoted = false
+			return ID, loweredStr
+		}
+
+		// CALL is only supported for MySQL, so other dialects keep it usable as an identifier
+		if keywordID == CALL && tkn.mode != ParserModeMysql {
 			tkn.lastIdentifierQuoted = false
 			return ID, loweredStr
 		}
