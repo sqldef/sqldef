@@ -1019,6 +1019,16 @@ func TestPsqldefExportKeywordConstraintName(t *testing.T) {
 	assert.Contains(t, output, `CONSTRAINT "order" CHECK (id > 0)`)
 }
 
+func TestPsqldefExportPolicyWithCheckLiteral(t *testing.T) {
+	resetTestDatabase()
+
+	mustPgExec(testDatabaseName, `CREATE TABLE t (id bigint);`)
+	mustPgExec(testDatabaseName, `CREATE POLICY p ON t FOR INSERT WITH CHECK (true);`)
+
+	output := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export")...)
+	assert.Contains(t, output, `WITH CHECK (true);`)
+}
+
 func TestPsqldefExportConcurrency(t *testing.T) {
 	resetTestDatabase()
 

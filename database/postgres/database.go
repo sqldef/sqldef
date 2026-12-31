@@ -2233,7 +2233,7 @@ func (d *PostgresDatabase) getPolicyDefsForTables(tableNames []string) (map[stri
 			def += fmt.Sprintf(" USING (%s)", using.String)
 		}
 		if withCheck.Valid {
-			def += fmt.Sprintf(" WITH CHECK %s", withCheck.String)
+			def += fmt.Sprintf(" WITH CHECK (%s)", withCheck.String)
 		}
 		result[qualifiedTableName] = append(result[qualifiedTableName], def+";")
 	}
