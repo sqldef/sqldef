@@ -318,6 +318,27 @@ ChangeGenerateColumnGeneratedToRegular:
   down: |
     ALTER TABLE `test_table` DROP COLUMN `computed_value`;
     ALTER TABLE `test_table` ADD COLUMN `computed_value` int(11) GENERATED ALWAYS AS (base_value * 2) VIRTUAL AFTER `base_value`;
+ChangeGenerateColumnStoredToRegular:
+  flavor: "!tidb" # TiDB cannot add a STORED generated column, which the down migration does
+  current: |
+    CREATE TABLE test_table (
+      id int(11) NOT NULL AUTO_INCREMENT,
+      base_value int(11) NOT NULL,
+      computed_value int(11) GENERATED ALWAYS AS (base_value * 2) STORED,
+      PRIMARY KEY (id)
+    );
+  desired: |
+    CREATE TABLE test_table (
+      id int(11) NOT NULL AUTO_INCREMENT,
+      base_value int(11) NOT NULL,
+      computed_value int(11),
+      PRIMARY KEY (id)
+    );
+  up: |
+    ALTER TABLE `test_table` CHANGE COLUMN `computed_value` `computed_value` int(11);
+  down: |
+    ALTER TABLE `test_table` DROP COLUMN `computed_value`;
+    ALTER TABLE `test_table` ADD COLUMN `computed_value` int(11) GENERATED ALWAYS AS (base_value * 2) STORED AFTER `base_value`;
 
 # Change generated column from VIRTUAL to STORED with CHECK constraint (works on MySQL and MariaDB, not on TiDB)
 ChangeGenerateColumnVirtualToStoredWithCheck:

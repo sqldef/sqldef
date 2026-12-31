@@ -1352,7 +1352,9 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 					// DROP COLUMN + ADD COLUMN instead of CHANGE COLUMN in these cases:
 					// 1. Changing storage type (VIRTUAL <-> STORED)
 					// 2. Converting regular column to generated column
-					// 3. Converting generated column to regular column
+					// 3. Converting VIRTUAL generated column to regular column
+					// Converting a STORED generated column to a regular column must not use them: CHANGE COLUMN
+					// keeps the stored values, which DROP COLUMN would lose.
 					// For all other generated column modifications (expression changes, attribute changes, etc.),
 					// CHANGE COLUMN works correctly and is more efficient than DROP+ADD.
 					useDropAdd := false
@@ -1361,9 +1363,10 @@ func (g *Generator) generateDDLsForCreateTable(currentTable Table, desired Creat
 						if desiredColumn.generated.generatedType != currentColumn.generated.generatedType {
 							useDropAdd = true
 						}
-					} else if (desiredColumn.generated == nil) != (currentColumn.generated == nil) {
-						// One column is generated and the other is not - MySQL requires DROP+ADD
+					} else if desiredColumn.generated != nil {
 						useDropAdd = true
+					} else if currentColumn.generated != nil {
+						useDropAdd = currentColumn.generated.generatedType == GeneratedTypeVirtual
 					}
 
 					if useDropAdd {
