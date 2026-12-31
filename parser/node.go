@@ -485,6 +485,7 @@ func (*OtherAdmin) iStatement()      {}
 func (*SetBoolOption) iStatement()   {}
 func (*MultiStatement) iStatement()  {}
 func (*Exec) iStatement()            {}
+func (*Call) iStatement()            {}
 func (*Return) iStatement()          {}
 func (*TriggerFuncExec) iStatement() {}
 
@@ -879,6 +880,18 @@ func (node *Exec) Format(buf *nodeBuffer) {
 		return
 	}
 	buf.Printf("%s %s %v", node.Action, node.Name.Name, node.Exprs)
+}
+
+// Call represents MySQL's CALL statement.
+type Call struct {
+	Name  ObjectName
+	Exprs Exprs
+}
+
+// Format formats the Call. MySQL allows omitting the parentheses when there are no arguments,
+// so they are always written to make both spellings compare equal.
+func (node *Call) Format(buf *nodeBuffer) {
+	buf.Printf("call %v(%v)", node.Name, node.Exprs)
 }
 
 // Return represents a RETURN statement.

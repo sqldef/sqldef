@@ -901,6 +901,28 @@ func TestLateralAsUnquotedIdentifier(t *testing.T) {
 	}
 }
 
+// CALL is only supported for MySQL, which reserves it, so other dialects keep call usable as an identifier.
+func TestCallAsUnquotedIdentifier(t *testing.T) {
+	for _, m := range []struct {
+		name string
+		mode ParserMode
+	}{
+		{"PostgreSQL", ParserModePostgres},
+		{"SQLite3", ParserModeSQLite3},
+		{"SQL Server", ParserModeMssql},
+	} {
+		for _, sql := range []string{
+			`CREATE TABLE call (call int)`,
+			`CREATE INDEX call ON t (call)`,
+			`CREATE VIEW v AS SELECT call FROM call`,
+		} {
+			if _, err := ParseDDL(sql, m.mode); err != nil {
+				t.Errorf("unquoted call should parse in %s mode: %q: %v", m.name, sql, err)
+			}
+		}
+	}
+}
+
 func TestTableFunctionColumnAliasesRequireAlias(t *testing.T) {
 	for _, sql := range []string{
 		`CREATE VIEW v AS SELECT * FROM unnest(ARRAY[1]) (a)`,
