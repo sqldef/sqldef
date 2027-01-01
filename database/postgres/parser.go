@@ -49,16 +49,21 @@ func NewParser() PostgresParser {
 	return NewParserWithMode(PsqldefParserModeAuto)
 }
 
+func parserModeFromEnv() PsqldefParserMode {
+	switch os.Getenv("PSQLDEF_PARSER") {
+	case "generic":
+		return PsqldefParserModeGeneric
+	case "pgquery":
+		return PsqldefParserModePgquery
+	default:
+		return PsqldefParserModeAuto
+	}
+}
+
 func NewParserWithMode(mode PsqldefParserMode) PostgresParser {
-	if envParser := os.Getenv("PSQLDEF_PARSER"); envParser != "" {
-		switch envParser {
-		case "generic":
-			mode = PsqldefParserModeGeneric
-			slog.Debug("Using generic parser only mode (PSQLDEF_PARSER=generic)")
-		case "pgquery":
-			mode = PsqldefParserModePgquery
-			slog.Debug("Using pgquery parser only mode (PSQLDEF_PARSER=pgquery)")
-		}
+	if override := parserModeFromEnv(); override != PsqldefParserModeAuto {
+		mode = override
+		slog.Debug("Using parser override", "PSQLDEF_PARSER", os.Getenv("PSQLDEF_PARSER"))
 	}
 	return PostgresParser{
 		parser: database.NewParser(parser.ParserModePostgres),
@@ -185,6 +190,12 @@ func (p PostgresParser) parseStmt(node *pgquery.Node) (parser.Statement, error) 
 		return p.parseCreatePolicyStmt(stmt.CreatePolicyStmt)
 	case *pgquery.Node_GrantStmt:
 		return p.parseGrantStmt(stmt.GrantStmt)
+	case *pgquery.Node_AlterSeqStmt:
+		options := stmt.AlterSeqStmt.Options
+		if p.mode == PsqldefParserModePgquery && len(options) == 1 && options[0].GetDefElem().GetDefname() == "owned_by" {
+			return nil, errors.New("ALTER SEQUENCE ... OWNED BY requires the generic parser. Set PSQLDEF_PARSER=generic")
+		}
+		return nil, fmt.Errorf("unsupported ALTER SEQUENCE")
 	case *pgquery.Node_CreateFunctionStmt, *pgquery.Node_CreateSeqStmt:
 		// The pgquery parser ignores functions and sequences.
 		return &parser.Ignore{}, nil

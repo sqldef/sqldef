@@ -200,7 +200,7 @@ func (g *Generator) alignSerial(table QualifiedName, current, desired Column) (_
 	if isPostgresSerialType(desired.typeName) || desired.defaultDef == nil {
 		return current, desired, sequence
 	}
-	if serial, desiredSequence, ok := g.asSerial(desired); ok && g.qualifiedNamesEqual(desiredSequence, sequence) {
+	if serial, desiredSequence, ok := g.asSerial(desired); ok && g.sameSequence(desiredSequence, sequence) {
 		// serial implies NOT NULL when it is not written, but the export writes it, and an
 		// integer type does not imply it.
 		return withExplicitNotNull(current), withExplicitNotNull(serial), sequence
@@ -293,9 +293,15 @@ func collectSequenceUsers(ddls []DDL, mode GeneratorMode) []sequenceUser {
 	return users
 }
 
+// A regclass literal can omit the default schema. Quoted sequence names
+// remain distinct even when the table comparison uses legacy mode.
+func (g *Generator) sameSequence(a, b QualifiedName) bool {
+	return qualifiedNamesEqual(a, b, g.defaultSchema, GeneratorModePostgres, false, 0)
+}
+
 func (g *Generator) isSerialSequence(sequence QualifiedName) bool {
 	return slices.ContainsFunc(g.sequenceUsers, func(user sequenceUser) bool {
-		return user.serial && g.qualifiedNamesEqual(user.sequence, sequence)
+		return user.serial && g.sameSequence(user.sequence, sequence)
 	})
 }
 
@@ -326,27 +332,29 @@ func (g *Generator) sequenceDropDependencies(dropped map[string]*Table, dependen
 		}
 		for _, user := range g.sequenceUsers {
 			userName := user.table.RawString()
-			if !user.serial && userName != ownerName && dropped[userName] != nil && g.qualifiedNamesEqual(user.sequence, owner.sequence) {
+			if !user.serial && userName != ownerName && dropped[userName] != nil && g.sameSequence(user.sequence, owner.sequence) {
 				dependencies[ownerName] = append(dependencies[ownerName], userName)
 			}
 		}
 	}
 }
 
-// losesOwner reports whether this run drops the column that owns the sequence, which PostgreSQL
-// would drop along with the column. The current schema tells the owner only for a serial column.
-// Otherwise the dropped columns may own it, unless another column still draws from it: then
-// PostgreSQL refuses to drop the owner.
+// losesOwner retains the pre-drop safeguard for serial and older exports that
+// lack an explicit dependency. protectSequenceOwners handles known bindings.
 func (g *Generator) losesOwner(sequence QualifiedName) bool {
 	if !g.config.EnableDrop {
 		return false
 	}
+	if current := g.findSequenceByName(g.currentSequences, sequence); current != nil && current.ownedBy != nil {
+		return false
+	}
 	dropped, kept := false, false
 	for _, user := range g.sequenceUsers {
-		if user.view != nil || user.domain != nil || !g.qualifiedNamesEqual(user.sequence, sequence) {
+		if user.view != nil || user.domain != nil || !g.sameSequence(user.sequence, sequence) {
 			continue
 		}
-		gone := g.findTableByName(g.currentTables, user.table) != nil && g.findDesiredColumn(user.table, user.column) == nil
+		gone := g.findTableByName(g.currentTables, user.table) != nil &&
+			(g.desiredSequenceTable(user.table) == nil || g.findDesiredColumn(user.table, user.column) == nil)
 		if user.serial {
 			return gone
 		}
@@ -354,6 +362,15 @@ func (g *Generator) losesOwner(sequence QualifiedName) bool {
 		kept = kept || !gone
 	}
 	return dropped && !kept
+}
+
+// A stale @renamed annotation does not move the sequence if the target table already exists.
+func (g *Generator) desiredSequenceTable(name QualifiedName) *Table {
+	table := g.findDesiredTable(name)
+	if table != nil && !g.qualifiedNamesEqual(table.name, name) && g.findTableByName(g.currentTables, table.name) != nil {
+		return nil
+	}
+	return table
 }
 
 // findDesiredColumn finds what a current column is in the desired schema, following @renamed on it

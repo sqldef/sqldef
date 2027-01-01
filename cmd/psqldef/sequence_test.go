@@ -98,6 +98,7 @@ func TestPsqldefPgqueryIgnoresSequences(t *testing.T) {
 		CREATE SEQUENCE s;
 		COMMENT ON SEQUENCE s IS 'x';
 		CREATE TABLE a (id bigint NOT NULL);
+		ALTER SEQUENCE s OWNED BY a.id;
 	`)
 
 	tu.WriteFile("schema.sql", "CREATE TABLE a (id bigint NOT NULL);")
@@ -194,4 +195,44 @@ func TestPsqldefManageSequenceWithTargetSchema(t *testing.T) {
 
 	dryRun := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--dry-run", "--file", "schema.sql", "--config-inline", config)...)
 	assert.Equal(t, nothingModified, dryRun)
+}
+
+func TestPsqldefSequenceOwnershipRoundTrip(t *testing.T) {
+	resetTestDatabase()
+	mustPgExec(testDatabaseName, `
+		CREATE SEQUENCE numbers;
+		CREATE TABLE tickets (id bigint DEFAULT nextval('numbers'), audit_no bigint);
+		ALTER SEQUENCE numbers OWNED BY tickets.audit_no;
+	`)
+
+	export := tu.MustExecute(t, "./psqldef", psqldefArgs(testDatabaseName, "--export")...)
+	assert.Contains(t, export, `ALTER SEQUENCE "public"."numbers" OWNED BY "public"."tickets"."audit_no";`)
+	tu.WriteFile("schema.sql", export)
+	resetTestDatabase()
+	args := psqldefArgs(testDatabaseName, "--apply", "-f", "schema.sql")
+	tu.MustExecute(t, "./psqldef", args...)
+	assert.Equal(t, nothingModified, tu.MustExecute(t, "./psqldef", args...))
+
+	mustPgExec(testDatabaseName, "ALTER TABLE tickets DROP COLUMN id")
+	result, err := pgQuery(testDatabaseName, "SELECT to_regclass('numbers') IS NOT NULL")
+	assert.NoError(t, err)
+	assert.Equal(t, "true\n", result)
+	mustPgExec(testDatabaseName, "ALTER TABLE tickets DROP COLUMN audit_no")
+	result, err = pgQuery(testDatabaseName, "SELECT to_regclass('numbers') IS NULL")
+	assert.NoError(t, err)
+	assert.Equal(t, "true\n", result)
+}
+
+func TestPsqldefFilteredSequenceOwnership(t *testing.T) {
+	resetTestDatabase()
+	const ddl = "CREATE SEQUENCE s; CREATE TABLE a (id bigint); CREATE TABLE b (n bigint);"
+	mustPgExec(testDatabaseName, ddl+"ALTER SEQUENCE s OWNED BY a.id;")
+
+	for _, config := range []string{"skip_tables: public.a", "manage: {sequence: [{target: other}]}"} {
+		args := psqldefArgs(testDatabaseName, "--config-inline", config)
+		export := tu.MustExecute(t, "./psqldef", append(args, "--export")...)
+		assert.NotContains(t, export, "OWNED BY")
+		tu.WriteFile("schema.sql", ddl+"ALTER SEQUENCE s OWNED BY NONE;")
+		assert.Equal(t, nothingModified, tu.MustExecute(t, "./psqldef", append(args, "--check", "-f", "schema.sql")...))
+	}
 }

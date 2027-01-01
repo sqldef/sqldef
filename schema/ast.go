@@ -92,10 +92,10 @@ func qualifiedNamesEqual(a, b QualifiedName, defaultSchema string, mode Generato
 	aSchema := a.Schema
 	bSchema := b.Schema
 	if aSchema.IsEmpty() && defaultSchema != "" {
-		aSchema = Ident{Name: defaultSchema, Quoted: false}
+		aSchema = defaultSchemaIdent(mode, defaultSchema)
 	}
 	if bSchema.IsEmpty() && defaultSchema != "" {
-		bSchema = Ident{Name: defaultSchema, Quoted: false}
+		bSchema = defaultSchemaIdent(mode, defaultSchema)
 	}
 	if !tableIdentsEqual(aSchema, bSchema, mode, legacyIgnoreQuotes, mysqlLowerCaseTableNames) {
 		return false
@@ -550,6 +550,18 @@ type CreateSequence struct {
 	ifNotExists bool
 	options     *Sequence
 	owner       string
+	ownedBy     *SetSequenceOwnedBy // nil leaves an existing dependency alone
+}
+
+type SetSequenceOwnedBy struct {
+	statement string
+	sequence  QualifiedName
+	table     QualifiedName // empty for OWNED BY NONE
+	column    Ident
+}
+
+func (s *SetSequenceOwnedBy) Statement() string {
+	return s.statement
 }
 
 type Sequence struct {

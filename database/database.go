@@ -54,6 +54,19 @@ type Config struct {
 	TrustServerCert   bool   // Trust server certificate
 }
 
+// PostgresSequenceDependencies supplies drop protection with partition ancestry
+// and bindings missing from the parsed export. It never expands the managed set.
+type PostgresSequenceDependencies struct {
+	PartitionParents map[[2]string]QualifiedName
+	InheritedFrom    map[[2]string]QualifiedName // keyed by the sequence owning a purely inherited column
+	Owners           []PostgresSequenceOwner
+}
+
+type PostgresSequenceOwner struct {
+	Sequence, Table QualifiedName
+	Column          Ident
+}
+
 type GeneratorConfig struct {
 	TargetTables            []string
 	SkipTables              []string
@@ -90,6 +103,12 @@ type GeneratorConfig struct {
 	// Every copy of the config shares one map that ExportDDLs() refills, so read it only after
 	// exporting: the schema being applied may install an extension that registers operator classes.
 	PostgresDefaultOperatorClasses map[string]bool
+
+	// PostgreSQL requires the sequence and the table in OWNED BY to have the same role
+	// owner even when manage.owner is off. ExportDDLs refreshes this map in place.
+	PostgresRelationOwners       map[[2]string]string // (schema, relation) -> role
+	PostgresCurrentUser          string
+	PostgresSequenceDependencies *PostgresSequenceDependencies
 
 	// PostgreSQL-specific: whether date_part and EXTRACT return the same type and can be
 	// compared as equivalent expressions. This is true before PostgreSQL 14.

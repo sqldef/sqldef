@@ -171,6 +171,13 @@ func parseDDL(mode GeneratorMode, ddl string, stmt parser.Statement, defaultSche
 					withCheck:  withCheck,
 				},
 			}, nil
+		} else if stmt.Action == parser.SetSequenceOwnedBy {
+			binding := &SetSequenceOwnedBy{statement: ddl, sequence: normalizeQualifiedName(mode, stmt.Table, defaultSchema)}
+			if stmt.OwnedBy != nil {
+				binding.table = normalizeQualifiedName(mode, stmt.OwnedBy.Qualifier, defaultSchema)
+				binding.column = stmt.OwnedBy.Name
+			}
+			return binding, nil
 		} else if stmt.Action == parser.SetTableOwner || stmt.Action == parser.SetSequenceOwner {
 			return &SetTableOwner{
 				sequence:  stmt.Action == parser.SetSequenceOwner,
@@ -320,12 +327,16 @@ func parseDDL(mode GeneratorMode, ddl string, stmt parser.Statement, defaultSche
 				constraints:  constraints,
 			}, nil
 		} else if stmt.Action == parser.CreateSequence {
-			return &CreateSequence{
+			sequence := &CreateSequence{
 				name:        normalizeQualifiedObjectName(mode, stmt.SequenceDef.Name, defaultSchema),
 				statement:   ddl,
 				ifNotExists: stmt.SequenceDef.IfNotExists,
 				options:     parseSequenceOptions(stmt.SequenceDef),
-			}, nil
+			}
+			if stmt.SequenceDef.OwnedBy == "NONE" {
+				sequence.ownedBy = &SetSequenceOwnedBy{sequence: sequence.name}
+			}
+			return sequence, nil
 		} else if stmt.Action == parser.CommentOn {
 			// Store raw AST and DDL; normalization is handled by the generator
 			return &Comment{
@@ -1113,36 +1124,24 @@ func parseExclusion(exclusion *parser.ExclusionDefinition) Exclusion {
 
 // normalizeQualifiedName creates a QualifiedName from a parser.TableName
 func normalizeQualifiedName(mode GeneratorMode, tableName parser.TableName, defaultSchema string) QualifiedName {
-	var schemaIdent Ident
-	if mode == GeneratorModePostgres || mode == GeneratorModeMssql {
-		if !tableName.Schema.IsEmpty() {
-			schemaIdent = tableName.Schema
-		} else {
-			schemaIdent = Ident{Name: defaultSchema, Quoted: false}
-		}
+	if mode != GeneratorModePostgres && mode != GeneratorModeMssql {
+		tableName.Schema = Ident{}
+	} else if tableName.Schema.IsEmpty() {
+		tableName.Schema = defaultSchemaIdent(mode, defaultSchema)
 	}
-
-	return QualifiedName{
-		Schema: schemaIdent,
-		Name:   tableName.Name,
-	}
+	return QualifiedName{Schema: tableName.Schema, Name: tableName.Name}
 }
 
-// normalizeQualifiedObjectName creates a QualifiedName from a parser.ObjectName
-func normalizeQualifiedObjectName(mode GeneratorMode, objectName parser.ObjectName, defaultSchema string) QualifiedName {
-	var schemaIdent Ident
-	if mode == GeneratorModePostgres || mode == GeneratorModeMssql {
-		if !objectName.Schema.IsEmpty() {
-			schemaIdent = objectName.Schema
-		} else {
-			schemaIdent = Ident{Name: defaultSchema, Quoted: false}
-		}
+// current_schema() returns a catalog name, not an unquoted SQL token.
+func defaultSchemaIdent(mode GeneratorMode, name string) Ident {
+	if mode == GeneratorModePostgres {
+		return NewIdentWithQuoteDetected(name)
 	}
+	return Ident{Name: name}
+}
 
-	return QualifiedName{
-		Schema: schemaIdent,
-		Name:   objectName.Name,
-	}
+func normalizeQualifiedObjectName(mode GeneratorMode, objectName parser.ObjectName, defaultSchema string) QualifiedName {
+	return normalizeQualifiedName(mode, parser.TableName(objectName), defaultSchema)
 }
 
 // normalizeColNameToQualifiedName creates a QualifiedName from a parser.ColName.
