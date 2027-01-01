@@ -427,10 +427,32 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 	var foreignKeys []ForeignKey
 	var exclusions []Exclusion
 
+	// Revisit only SQLite tables with generated expressions and quoted names.
+	// Keep the caller's AST untouched and take just the quote-aware expressions.
+	var quotedColumns []*parser.ColumnDefinition
 	columnComments := extractColumnComments(rawDDL, mode)
 	indexComments := extractIndexComments(rawDDL, mode)
 
 	for i, parsedCol := range stmt.TableSpec.Columns {
+		generated := parsedCol.Type.Generated
+		if mode == GeneratorModeSQLite3 && generated != nil && strings.ContainsAny(rawDDL, "\"[`") {
+			if quotedColumns == nil {
+				quoted, err := parser.ParseSQLiteDDL(rawDDL)
+				if err != nil {
+					return Table{}, err
+				}
+				ddl, ok := quoted.(*parser.DDL)
+				if !ok || ddl.TableSpec == nil || len(ddl.TableSpec.Columns) != len(stmt.TableSpec.Columns) {
+					return Table{}, fmt.Errorf("cannot match SQLite generated columns to the original DDL")
+				}
+				quotedColumns = ddl.TableSpec.Columns
+			}
+			if quotedColumns[i].Name != parsedCol.Name || quotedColumns[i].Type.Generated == nil {
+				return Table{}, fmt.Errorf("cannot match SQLite generated column %q to the original DDL", parsedCol.Name.Name)
+			}
+			generated = quotedColumns[i].Type.Generated
+		}
+
 		// Normalize PostgreSQL type aliases from generic parser
 		typeName := parsedCol.Type.Type
 		typeIdent := parsedCol.Type.TypeIdent
@@ -505,7 +527,7 @@ func parseTable(mode GeneratorMode, stmt *parser.DDL, defaultSchema string, rawD
 			referenceInitiallyDeferred: castBoolPtr(parsedCol.Type.ReferenceInitDeferred),
 			identity:                   parseIdentity(parsedCol.Type.Identity),
 			sequence:                   parseIdentitySequence(parsedCol.Type.Identity),
-			generated:                  parseGenerated(parsedCol.Type.Generated),
+			generated:                  parseGenerated(mode, generated),
 		}
 
 		// Parse @renamed annotation for each column
@@ -1067,7 +1089,7 @@ func parseSequenceOptions(seqDef *parser.Sequence) *Sequence {
 	return seq
 }
 
-func parseGenerated(genc *parser.GeneratedColumn) *Generated {
+func parseGenerated(mode GeneratorMode, genc *parser.GeneratedColumn) *Generated {
 	if genc == nil {
 		return nil
 	}
@@ -1078,8 +1100,12 @@ func parseGenerated(genc *parser.GeneratedColumn) *Generated {
 	case "STORED":
 		typ = GeneratedTypeStored
 	}
+	format := parser.String
+	if mode == GeneratorModeSQLite3 {
+		format = parser.SQLiteString
+	}
 	return &Generated{
-		expr:          parser.String(genc.Expr),
+		expr:          format(genc.Expr),
 		exprAST:       genc.Expr,
 		generatedType: typ,
 	}
@@ -1211,12 +1237,12 @@ func castBoolPtr(val *parser.BoolVal) *bool {
 // e.g., `@renamed from=oldname` -> Ident{Name: "oldname", Quoted: false}
 func extractRenameFrom(comment string) Ident {
 	// First try to match @renamed (preferred)
-	reRenamed := regexp.MustCompile(`@renamed\s+from=(?:"([^"]+)"|(\S+))`)
+	reRenamed := regexp.MustCompile(`@renamed\s+from=(?:"((?:[^"]|"")+)"|(\S+))`)
 	matches := reRenamed.FindStringSubmatch(comment)
 
 	// If @renamed not found, try @rename (deprecated) for backward compatibility
 	if len(matches) == 0 {
-		reRename := regexp.MustCompile(`@rename\s+from=(?:"([^"]+)"|(\S+))`)
+		reRename := regexp.MustCompile(`@rename\s+from=(?:"((?:[^"]|"")+)"|(\S+))`)
 		matches = reRename.FindStringSubmatch(comment)
 
 		// If @rename is found, issue a deprecation warning
@@ -1229,7 +1255,7 @@ func extractRenameFrom(comment string) Ident {
 	// matches[0] = full match, matches[1] = quoted, matches[2] = unquoted
 	if len(matches) >= 3 {
 		if matches[1] != "" {
-			return Ident{Name: matches[1], Quoted: true} // double-quoted identifier
+			return Ident{Name: strings.ReplaceAll(matches[1], `""`, `"`), Quoted: true}
 		}
 		if matches[2] != "" {
 			return Ident{Name: matches[2], Quoted: false} // unquoted identifier
@@ -1545,12 +1571,6 @@ func extractColumnComments(rawDDL string, mode GeneratorMode) map[string]string 
 					expectingColumnDef = true
 					// Don't clear currentColumnName yet - the comment might come after the comma
 				}
-			case parser.ID:
-				// Capture potential column name at the start of a column definition
-				if expectingColumnDef && parenDepth == 1 {
-					currentColumnName = string(val)
-					expectingColumnDef = false
-				}
 			case parser.COMMENT:
 				// Associate comment with the current column name
 				// Comments can appear after the column definition but before the next column
@@ -1561,6 +1581,13 @@ func extractColumnComments(rawDDL string, mode GeneratorMode) map[string]string 
 					if _, exists := comments[currentColumnName]; !exists {
 						comments[currentColumnName] = comment
 					}
+				}
+			default:
+				// SQLite also accepts non-reserved keywords as column names.
+				// Missing one attaches its rename comment to the previous column.
+				if expectingColumnDef && parenDepth == 1 && (tok == parser.ID || mode == GeneratorModeSQLite3) {
+					currentColumnName = val
+					expectingColumnDef = false
 				}
 			}
 		}

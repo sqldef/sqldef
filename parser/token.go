@@ -29,7 +29,7 @@ import (
 type ParserMode int
 
 const (
-	eofChar = 0x100
+	eofChar = -1 // outside the range of valid identifier runes
 
 	ParserModeMysql = ParserMode(iota)
 	ParserModePostgres
@@ -43,7 +43,19 @@ const (
 var yyParserPool = sync.Pool{New: func() any { return &yyParserImpl{} }}
 
 func ParseDDL(sql string, mode ParserMode) (Statement, error) {
-	tokenizer := NewTokenizer(sql, mode)
+	return parseDDL(NewTokenizer(sql, mode))
+}
+
+// ParseSQLiteDDL retains identifier delimiters for SQLite schema analysis.
+// Keep ParseDDL's Ident values and caller-owned ColName.Metadata unchanged.
+func ParseSQLiteDDL(sql string) (Statement, error) {
+	t := NewTokenizer(sql, ParserModeSQLite3)
+	t.recordQuotes = true
+	return parseDDL(t)
+}
+
+func parseDDL(tokenizer *Tokenizer) (Statement, error) {
+	sql := tokenizer.buf
 	yyParser := yyParserPool.Get().(*yyParserImpl)
 	result := yyParser.Parse(tokenizer)
 	yyParserPool.Put(yyParser)
@@ -78,7 +90,8 @@ type Tokenizer struct {
 	specialComment       *Tokenizer
 	mode                 ParserMode
 	peeking              bool // true when peeking ahead to avoid infinite recursion
-	lastIdentifierQuoted bool // true if the last scanned identifier was quoted
+	recordQuotes         bool
+	identifierQuoteClose rune // closing delimiter, zero for an unquoted name
 	// postgresComments leaves # and // to operators and nests block comments, which the grammar and
 	// the splitting of a schema file do not support
 	postgresComments bool
@@ -668,7 +681,11 @@ func (tkn *Tokenizer) Lex(lval *yySymType) int {
 	}
 	if typ == ID {
 		// For ID tokens, create an Ident with value and quoted flag
-		lval.ident = NewIdent(val, tkn.lastIdentifierQuoted)
+		lval.ident = NewIdent(val, tkn.identifierQuoteClose != 0)
+		lval.quote = 0
+		if tkn.recordQuotes {
+			lval.quote = tkn.identifierQuoteClose
+		}
 	} else {
 		// For other tokens, use the str field as before
 		lval.str = val
@@ -757,7 +774,7 @@ func (tkn *Tokenizer) Scan() (int, string) {
 
 	tkn.skipBlank()
 	switch ch := tkn.lastChar; {
-	case isIdentifierFirstChar(ch):
+	case tkn.identifierStart(ch):
 		tkn.next()
 		if ch == 'X' || ch == 'x' {
 			if tkn.lastChar == '\'' {
@@ -830,8 +847,11 @@ func (tkn *Tokenizer) Scan() (int, string) {
 		case '|':
 			if tkn.lastChar == '|' {
 				tkn.next()
-				if tkn.mode == ParserModePostgres {
+				switch tkn.mode {
+				case ParserModePostgres:
 					return CONCAT, ""
+				case ParserModeSQLite3:
+					return SQLITE_CONCAT, ""
 				}
 				return OR, ""
 			}
@@ -882,7 +902,13 @@ func (tkn *Tokenizer) Scan() (int, string) {
 				tkn.next()
 				if tkn.lastChar == '>' {
 					tkn.next()
+					if tkn.mode == ParserModeSQLite3 {
+						return SQLITE_JSON_EXTRACT, JSONUnquoteExtractOp
+					}
 					return JSON_UNQUOTE_EXTRACT_OP, ""
+				}
+				if tkn.mode == ParserModeSQLite3 {
+					return SQLITE_JSON_EXTRACT, JSONExtractOp
 				}
 				return JSON_EXTRACT_OP, ""
 			}
@@ -997,17 +1023,21 @@ func (tkn *Tokenizer) skipBlank() {
 func (tkn *Tokenizer) scanIdentifier(firstChar rune, isDbSystemVariable bool) (int, string) {
 	var buffer strings.Builder
 	buffer.WriteRune(firstChar)
-	for isIdentifierFirstChar(tkn.lastChar) || isAsciiDigit(tkn.lastChar) || (isDbSystemVariable && isIdentifierMetaChar(tkn.lastChar)) {
+	for tkn.identifierStart(tkn.lastChar) || isAsciiDigit(tkn.lastChar) || (isDbSystemVariable && isIdentifierMetaChar(tkn.lastChar)) {
 		buffer.WriteRune(tkn.lastChar)
 		tkn.next()
 	}
-	loweredStr := strings.ToLower(buffer.String())
+	fold := strings.ToLower
+	if tkn.mode == ParserModeSQLite3 {
+		fold = FoldASCII
+	}
+	loweredStr := fold(buffer.String())
 
 	// Emit AT only when followed by TIME ZONE, so "at" remains usable as an
 	// ordinary identifier (it is not a reserved keyword in any dialect).
 	if loweredStr == "at" && !tkn.peeking {
 		if id1, id2 := tkn.peekTwoTokens(); id1 == TIME && id2 == ZONE {
-			tkn.lastIdentifierQuoted = false
+			tkn.identifierQuoteClose = 0
 			return AT, loweredStr
 		}
 	}
@@ -1055,14 +1085,14 @@ func (tkn *Tokenizer) scanIdentifier(firstChar rune, isDbSystemVariable bool) (i
 		// applies while peeking, so a lookahead sees the same token.
 		if keywordID == MODE && tkn.mode == ParserModePostgres {
 			if id1, _ := tkn.peekToken(); id1 == '(' {
-				tkn.lastIdentifierQuoted = false
+				tkn.identifierQuoteClose = 0
 				return ID, loweredStr
 			}
 		}
 
 		// LATERAL is only supported for PostgreSQL, so other dialects keep it usable as an identifier
 		if keywordID == LATERAL && tkn.mode != ParserModePostgres {
-			tkn.lastIdentifierQuoted = false
+			tkn.identifierQuoteClose = 0
 			return ID, loweredStr
 		}
 
@@ -1070,7 +1100,7 @@ func (tkn *Tokenizer) scanIdentifier(firstChar rune, isDbSystemVariable bool) (i
 		// so lex them as plain identifiers there. BOTH, LEADING and TRAILING are the exceptions.
 		if keywordID == UNUSED && tkn.mode == ParserModePostgres &&
 			loweredStr != "both" && loweredStr != "leading" && loweredStr != "trailing" {
-			tkn.lastIdentifierQuoted = false
+			tkn.identifierQuoteClose = 0
 			return ID, loweredStr
 		}
 
@@ -1080,12 +1110,12 @@ func (tkn *Tokenizer) scanIdentifier(firstChar rune, isDbSystemVariable bool) (i
 
 	// dual must always be case-insensitive
 	if loweredStr == "dual" {
-		tkn.lastIdentifierQuoted = false
+		tkn.identifierQuoteClose = 0
 		return ID, loweredStr
 	}
 
 	// others are case-sensitive (unquoted identifiers)
-	tkn.lastIdentifierQuoted = false
+	tkn.identifierQuoteClose = 0
 	return ID, buffer.String()
 }
 
@@ -1164,7 +1194,7 @@ func (tkn *Tokenizer) scanLiteralIdentifier(sepChar rune) (int, string) {
 		return LEX_ERROR, buffer.String()
 	}
 	// Literal identifiers are quoted
-	tkn.lastIdentifierQuoted = true
+	tkn.identifierQuoteClose = sepChar
 	return ID, buffer.String()
 }
 
@@ -1720,21 +1750,21 @@ func (tkn *Tokenizer) peekTokens(n int) []peekedToken {
 	savedPosition := tkn.Position
 	savedBufPos := tkn.bufPos
 	savedPeeking := tkn.peeking
-	savedQuoted := tkn.lastIdentifierQuoted
+	savedQuoted := tkn.identifierQuoteClose
 
 	defer func() {
 		tkn.peeking = savedPeeking
 		tkn.lastChar, tkn.lastSize = savedLastChar, savedLastSize
 		tkn.Position = savedPosition
 		tkn.bufPos = savedBufPos
-		tkn.lastIdentifierQuoted = savedQuoted
+		tkn.identifierQuoteClose = savedQuoted
 	}()
 
 	tkn.peeking = true
 	tokens := make([]peekedToken, n)
 	for i := range tokens {
 		tokens[i].id, _ = tkn.scanSkippingComments()
-		tokens[i].quoted = tkn.lastIdentifierQuoted
+		tokens[i].quoted = tkn.identifierQuoteClose != 0
 	}
 	return tokens
 }
@@ -1759,6 +1789,10 @@ func extractMysqlComment(sql string) (version string, innerSQL string) {
 	innerSQL = strings.TrimFunc(sql[endOfVersionIndex:], unicode.IsSpace)
 
 	return version, innerSQL
+}
+
+func (tkn *Tokenizer) identifierStart(ch rune) bool {
+	return isIdentifierFirstChar(ch) || (tkn.mode == ParserModeSQLite3 && ch >= utf8.RuneSelf)
 }
 
 func isIdentifierFirstChar(ch rune) bool {

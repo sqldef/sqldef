@@ -1,0 +1,403 @@
+# yaml-language-server: $schema=../../testutil/testcase.schema.json
+
+GeneratedExpressionStored:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer, total integer GENERATED ALWAYS AS (qty * 2) STORED);
+  desired: |
+    CREATE TABLE items (qty integer, total integer GENERATED ALWAYS AS (qty * 3) STORED);
+  error: 'cannot change the generated column expression for "items"."total" in place. Rebuild the SQLite table manually'
+
+GeneratedExpressionVirtualReverse:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer, total integer AS (qty * 3) VIRTUAL);
+  desired: |
+    CREATE TABLE items (qty integer, total integer AS (qty * 2));
+  error: 'cannot change the generated column expression for "items"."total" in place. Rebuild the SQLite table manually'
+
+GeneratedExpressionAndStorage:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer, total integer AS (qty * 2) VIRTUAL);
+  desired: |
+    CREATE TABLE items (qty integer, total integer AS (qty + 2) STORED);
+  error: 'cannot change the generated column expression for "items"."total" in place. Rebuild the SQLite table manually'
+
+GeneratedExpressionGrouping:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer, total integer AS ((qty + 1) * 2));
+  desired: |
+    CREATE TABLE items (qty integer, total integer AS (qty + 1 * 2));
+  error: 'cannot change the generated column expression for "items"."total" in place. Rebuild the SQLite table manually'
+
+GeneratedExpressionLiteralCase:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer, total integer AS (qty * 2), label text AS ('A' || qty));
+  desired: |
+    CREATE TABLE items (qty integer, total integer AS (qty * 2), label text AS ('a' || qty));
+  error: 'cannot change the generated column expression for "items"."label" in place. Rebuild the SQLite table manually'
+
+GeneratedExpressionLiteralSpace:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer, label text AS ('a b' || qty));
+  desired: |
+    CREATE TABLE items (qty integer, label text AS ('ab' || qty));
+  error: 'cannot change the generated column expression for "items"."label" in place. Rebuild the SQLite table manually'
+
+GeneratedExpressionQuotedColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer, "qty + 1" integer, total integer AS ("qty + 1"));
+  desired: |
+    CREATE TABLE items (qty integer, "qty + 1" integer, total integer AS (qty + 1));
+  error: 'cannot change the generated column expression for "items"."total" in place. Rebuild the SQLite table manually'
+
+GeneratedExpressionEquivalent:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer, total integer AS (qty*2));
+  desired: |
+    CREATE TABLE items (qty integer, total integer GENERATED ALWAYS AS ((("QTY" * 2))) VIRTUAL);
+  up: ""
+  down: ""
+
+GeneratedExpressionRenameInput:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (
+      qty integer, -- @renamed from=amount
+      total integer AS (abs(qty) * 2)
+    );
+  desired: |
+    CREATE TABLE items (
+      amount integer, -- @renamed from=qty
+      total integer AS (ABS(amount) * 2)
+    );
+  up: |
+    ALTER TABLE items RENAME COLUMN qty TO amount;
+  down: |
+    ALTER TABLE items RENAME COLUMN amount TO qty;
+
+GeneratedExpressionAddVirtual:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer);
+  desired: |
+    CREATE TABLE items (qty integer, total integer AS (qty * 2));
+  up: |
+    ALTER TABLE items ADD COLUMN total integer GENERATED ALWAYS AS (qty * 2) VIRTUAL;
+  down: |
+    ALTER TABLE items DROP COLUMN total;
+
+GeneratedExpressionConcatToOr:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer, label text AS ('1' || qty));
+  desired: |
+    CREATE TABLE items (qty integer, label text AS ('1' OR qty));
+  error: 'cannot change the generated column expression for "items"."label" in place. Rebuild the SQLite table manually'
+
+GeneratedExpressionCollationCase:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (name text, label text AS (name COLLATE NOCASE));
+  desired: |
+    CREATE TABLE items (name text, label text AS (name COLLATE nocase));
+  up: ""
+  down: ""
+
+GeneratedExpressionRenameVirtualReverse:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer, subtotal integer AS (qty * 3) VIRTUAL);
+  desired: |
+    CREATE TABLE items (
+      qty integer,
+      total integer AS (qty * 2) VIRTUAL -- @renamed from=subtotal
+    );
+  error: 'cannot change the generated column expression for "items"."total" in place. Rebuild the SQLite table manually'
+
+GeneratedExpressionRenameBoth:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (
+      qty integer, -- @renamed from=amount
+      total integer AS (abs(qty) * 2) -- @renamed from=subtotal
+    );
+  desired: |
+    CREATE TABLE items (
+      subtotal integer AS (ABS(amount) * 2), -- @renamed from=total
+      amount integer -- @renamed from=qty
+    );
+  up: |
+    ALTER TABLE items RENAME COLUMN total TO subtotal;
+    ALTER TABLE items RENAME COLUMN qty TO amount;
+  down: |
+    ALTER TABLE items RENAME COLUMN amount TO qty;
+    ALTER TABLE items RENAME COLUMN subtotal TO total;
+
+GeneratedExpressionRenameBothChanged:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer, total integer AS (abs(qty) * 2));
+  desired: |
+    CREATE TABLE items (
+      subtotal integer AS (ABS(amount) * 3), -- @renamed from=total
+      amount integer -- @renamed from=qty
+    );
+  error: 'cannot change the generated column expression for "items"."subtotal" in place. Rebuild the SQLite table manually'
+
+GeneratedExpressionRenameTargetAlreadyExists:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer, amount integer, total integer AS (qty * 2));
+  desired: |
+    CREATE TABLE items (
+      amount integer, -- @renamed from=qty
+      total integer AS (amount * 2)
+    );
+  error: 'cannot change the generated column expression for "items"."total" in place. Rebuild the SQLite table manually'
+
+GeneratedExpressionRenameConflict:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer, total integer AS (qty * 2));
+  desired: |
+    CREATE TABLE items (
+      total integer AS (amount * 3),
+      qty integer,
+      amount integer -- @renamed from=qty
+    );
+  error: "cannot rename column 'qty' to 'amount' - column 'qty' still exists"
+
+GeneratedExpressionParenthesizedLiteral:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer, total integer AS (qty * (2)));
+  desired: |
+    CREATE TABLE items (qty integer, total integer AS (qty * 2));
+  up: ""
+  down: ""
+
+GeneratedExpressionDoubleQuotedLiteral:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer, label text AS ("ABC" || qty) STORED);
+  desired: |
+    CREATE TABLE items (qty integer, label text AS ("abc" || qty) STORED);
+  error: 'cannot change the generated column expression for "items"."label" in place. Rebuild the SQLite table manually'
+
+GeneratedExpressionConcatJSONGrouping:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (j text, label blob AS ('1' || j ->> '$'));
+  desired: |
+    CREATE TABLE items (j text, label blob AS ('1' || (j ->> '$')));
+  error: 'cannot change the generated column expression for "items"."label" in place. Rebuild the SQLite table manually'
+
+GeneratedExpressionAddQuotedLiteral:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer);
+  desired: |
+    CREATE TABLE items (qty integer, label text AS ("ABC" || qty));
+  up: |
+    ALTER TABLE items ADD COLUMN label text GENERATED ALWAYS AS ("ABC" || qty) VIRTUAL;
+  down: |
+    ALTER TABLE items DROP COLUMN label;
+
+GeneratedExpressionRenameWithTypeChange:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer, total integer AS (qty * 2));
+  desired: |
+    CREATE TABLE items (
+      qty integer,
+      subtotal real AS (qty * 3) -- @renamed from=total
+    );
+  error: 'cannot change the generated column expression for "items"."subtotal" in place. Rebuild the SQLite table manually'
+
+GeneratedExpressionAmbiguousRename:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer, total integer AS (qty * 2));
+  desired: |
+    CREATE TABLE items (
+      amount integer, -- @renamed from=qty
+      other integer, -- @renamed from=qty
+      total integer AS (amount * 2)
+    );
+  error: "cannot rename column 'qty' to both 'amount' and 'other'"
+
+GeneratedExpressionAddDependencies:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer);
+  desired: |
+    CREATE TABLE items (
+      result integer AS (doubled + 1),
+      doubled integer AS (amount * 2),
+      amount integer -- @renamed from=qty
+    );
+
+GeneratedExpressionMissingStrictColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer);
+  desired: |
+    CREATE TABLE items (qty integer, label text AS ([missing] || qty));
+  error: 'cannot bind generated column "items"."label": no such column: missing'
+
+GeneratedExpressionMissingBacktickColumn:
+  legacy_ignore_quotes: false
+  desired: |
+    CREATE TABLE items (qty integer, label text AS (`missing` || qty));
+  error: 'cannot bind generated column "items"."label": no such column: missing'
+
+GeneratedExpressionRenameWithLiteral:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (
+      qty integer, -- @renamed from=amount
+      label text AS ("ABC" || qty) STORED
+    );
+  desired: |
+    CREATE TABLE items (
+      amount integer, -- @renamed from=qty
+      label text AS ("ABC" || amount) STORED
+    );
+  up: |
+    ALTER TABLE items RENAME COLUMN qty TO amount;
+  down: |
+    ALTER TABLE items RENAME COLUMN amount TO qty;
+
+GeneratedExpressionLiteralWouldBindToAddedColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer, label text AS ("ABC" || qty));
+  desired: |
+    CREATE TABLE items (qty integer, label text AS ('ABC' || qty), "ABC" integer);
+  error: 'cannot change the generated column expression for "items"."label" in place. Rebuild the SQLite table manually'
+
+GeneratedExpressionDistinctUnicodeNames:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer, "Ä" integer AS (qty * 2), "ä" integer AS (qty * 3));
+  desired: |
+    CREATE TABLE items (qty integer, Ä integer AS (qty * 2), ä integer AS (QTY * 3));
+  up: ""
+  down: ""
+
+GeneratedExpressionShadowedBoolean:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items ("true" integer, total integer AS (TRUE + 2));
+  desired: |
+    CREATE TABLE items (
+      amount integer, -- @renamed from="true"
+      total integer AS (TRUE + 2)
+    );
+  error: 'cannot change the generated column expression for "items"."total" in place. Rebuild the SQLite table manually'
+
+GeneratedExpressionRenameBooleanColumn:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (
+      "false" integer, -- @renamed from=amount
+      total integer AS (FALSE + 2)
+    );
+  desired: |
+    CREATE TABLE items (
+      amount integer, -- @renamed from="false"
+      total integer AS (amount + 2)
+    );
+  up: |
+    ALTER TABLE items RENAME COLUMN "false" TO amount;
+  down: |
+    ALTER TABLE items RENAME COLUMN "amount" TO "false";
+
+GeneratedExpressionShadowedIsTrue:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer, "true" integer, total integer AS (qty IS TRUE));
+  desired: |
+    CREATE TABLE items (
+      qty integer,
+      amount integer, -- @renamed from="true"
+      total integer AS (qty IS TRUE)
+    );
+  error: 'cannot change the generated column expression for "items"."total" in place. Rebuild the SQLite table manually'
+
+GeneratedExpressionRenameKeywordInput:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer);
+  desired: |
+    CREATE TABLE items (
+      label integer AS (cost * 2),
+      cost integer -- @renamed from=qty
+    );
+
+GeneratedExpressionRenameEscapedInput:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (
+      a integer,
+      "a""b" integer, -- @renamed from=amount
+      total integer AS ("a""b" * 2)
+    );
+  desired: |
+    CREATE TABLE items (
+      a integer,
+      amount integer, -- @renamed from="a""b"
+      total integer AS (amount * 2)
+    );
+  up: |
+    ALTER TABLE items RENAME COLUMN "a""b" TO amount;
+  down: |
+    ALTER TABLE items RENAME COLUMN "amount" TO "a""b";
+
+GeneratedExpressionDependsOnConversion:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer, raw integer);
+  desired: |
+    CREATE TABLE items (qty integer, raw integer AS (qty * 2), scaled integer AS (raw * 3));
+  error: 'cannot bind generated column "items"."scaled" through unsupported conversion of column "raw"'
+
+GeneratedExpressionCycle:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer);
+  desired: |
+    CREATE TABLE items (qty integer, a integer AS (b + 1), b integer AS (a + 1));
+  error: 'circular generated column dependency in SQLite table "items"'
+
+GeneratedExpressionRenamedDependentOnConversion:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer, raw integer, total integer AS (raw * 2));
+  desired: |
+    CREATE TABLE items (
+      qty integer,
+      raw integer AS (qty + 3),
+      subtotal integer AS (raw * 2) -- @renamed from=total
+    );
+  error: 'cannot bind generated column "items"."subtotal" through unsupported conversion of column "raw"'
+
+GeneratedExpressionCopyIndexedInput:
+  legacy_ignore_quotes: false
+  current: |
+    CREATE TABLE items (qty integer);
+    CREATE INDEX items_idx ON items(qty);
+  desired: |
+    CREATE TABLE items (
+      label integer AS (amount * 2),
+      amount real -- @renamed from=qty
+    );
+    CREATE INDEX items_idx ON items(amount);
+  error: 'cannot safely bind "amount" in generated column "items"."label" before removing the old column'

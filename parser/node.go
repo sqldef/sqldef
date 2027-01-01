@@ -39,6 +39,8 @@ type nodeBuffer struct {
 	// postgresQuotes keeps the double quotes of quoted identifiers, which PostgreSQL would
 	// otherwise fold to lowercase or reject as reserved words
 	postgresQuotes bool
+	// SQLite may read an unresolved double-quoted name as a string literal.
+	sqliteQuotes bool
 	// foldUnquoted writes unquoted identifiers in lowercase, as PostgreSQL folds them
 	foldUnquoted bool
 	// comparisonKey writes identifiers as placeholders into protected, so that a comparison key
@@ -332,6 +334,13 @@ func String(node SQLNode) string {
 	}
 
 	var buf nodeBuffer
+	node.Format(&buf)
+	return buf.String()
+}
+
+// SQLiteString preserves quoted names without applying PostgreSQL keyword rules.
+func SQLiteString(node SQLNode) string {
+	buf := nodeBuffer{sqliteQuotes: true}
 	node.Format(&buf)
 	return buf.String()
 }
@@ -2462,7 +2471,7 @@ func (node *OrExpr) Format(buf *nodeBuffer) {
 	buf.Printf("%v or %v", node.Left, node.Right)
 }
 
-// ConcatExpr represents a PostgreSQL string concatenation: A || B.
+// ConcatExpr represents string concatenation in PostgreSQL and SQLite: A || B.
 type ConcatExpr struct {
 	Left, Right Expr
 }
@@ -2980,12 +2989,17 @@ func (node BoolVal) Format(buf *nodeBuffer) {
 	}
 }
 
+type sqliteQuote rune
+
+// SQLiteDoubleQuoted reports whether a column reference can fall back to a string.
+func SQLiteDoubleQuoted(col *ColName) bool {
+	return col.Metadata == sqliteQuote('"')
+}
+
 // ColName represents a column name.
 type ColName struct {
-	// Metadata is not populated by the parser.
-	// It's a placeholder for analyzers to store
-	// additional data, typically info about which
-	// table or column this node references.
+	// ParseDDL leaves Metadata to analyzers. ParseSQLiteDDL records the
+	// source delimiter here for binding quoted column references.
 	Metadata  any
 	Name      Ident
 	Qualifier TableName
@@ -2997,6 +3011,16 @@ func (node *ColName) Format(buf *nodeBuffer) {
 	// ambiguous, however the table's name is written
 	if !node.Qualifier.IsEmpty() && !buf.dropQualifiers {
 		buf.Printf("%v.", node.Qualifier)
+	}
+	if buf.sqliteQuotes {
+		switch node.Metadata {
+		case sqliteQuote(']'):
+			buf.Printf("[%s]", node.Name.Name)
+			return
+		case sqliteQuote('`'):
+			buf.Printf("`%s`", strings.ReplaceAll(node.Name.Name, "`", "``"))
+			return
+		}
 	}
 	buf.Printf("%v", node.Name)
 }
@@ -4051,7 +4075,7 @@ func (n Ident) Format(buf *nodeBuffer) {
 		buf.writeIdentKey(n)
 		return
 	}
-	if buf.postgresQuotes && n.Quoted {
+	if (buf.postgresQuotes || buf.sqliteQuotes) && n.Quoted {
 		buf.writePostgresQuoted(n.Name)
 		return
 	}
@@ -4129,7 +4153,7 @@ func formatFuncName(buf *nodeBuffer, name Ident) {
 		buf.writeIdentKey(name)
 		return
 	}
-	if buf.postgresQuotes && name.Quoted {
+	if (buf.postgresQuotes || buf.sqliteQuotes) && name.Quoted {
 		buf.writePostgresQuoted(name.Name)
 		return
 	}
