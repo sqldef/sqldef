@@ -104,3 +104,48 @@ func TestSequenceDefaultSchemaCase(t *testing.T) {
 		}
 	}
 }
+
+func TestFilterSequenceOwnedByKeepsOnlyExportedOwners(t *testing.T) {
+	const sql = `
+		CREATE SEQUENCE a;
+		CREATE SEQUENCE b;
+		CREATE TABLE tickets (id bigint);
+		CREATE TABLE "Tickets" (id bigint);
+		ALTER SEQUENCE a OWNED BY "Tickets".id;
+		ALTER SEQUENCE b OWNED BY tickets.id;
+	`
+	ddls, err := ParseDDLs(GeneratorModePostgres, database.NewParser(parser.ParserModePostgres), sql, "public")
+	require.NoError(t, err)
+	cfg := database.GeneratorConfig{LegacyIgnoreQuotes: true, TargetTables: []string{`public\.tickets`}}
+	ddls = FilterObjects(ddls, cfg, GeneratorModePostgres, "public")
+	var got []string
+	for _, ddl := range FilterSequenceOwnedBy(ddls, cfg) {
+		got = append(got, ddl.Statement())
+	}
+	assert.Equal(t, []string{
+		"CREATE SEQUENCE a",
+		"CREATE SEQUENCE b",
+		"CREATE TABLE tickets (id bigint)",
+		"ALTER SEQUENCE b OWNED BY tickets.id",
+	}, got)
+}
+
+func TestSequenceOwnerColumnDroppedAfterTableRename(t *testing.T) {
+	const current = `
+		CREATE SEQUENCE s;
+		CREATE TABLE old_t (id bigint, k integer);
+		ALTER SEQUENCE s OWNED BY old_t.id;
+	`
+	const desired = `
+		CREATE SEQUENCE s;
+		CREATE TABLE new_t /* @renamed from=old_t */ (k integer);
+	`
+	cfg := database.GeneratorConfig{EnableDrop: true}
+	ddls, err := GenerateIdempotentDDLs(GeneratorModePostgres, database.NewParser(parser.ParserModePostgres), desired, current, cfg, "public")
+	require.NoError(t, err)
+	assert.Equal(t, []string{
+		"ALTER SEQUENCE public.s OWNED BY NONE",
+		"ALTER TABLE public.old_t RENAME TO new_t",
+		"ALTER TABLE public.new_t DROP COLUMN id",
+	}, ddls)
+}
