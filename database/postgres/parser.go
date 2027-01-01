@@ -864,9 +864,15 @@ func (p PostgresParser) parseExpr(stmt *pgquery.Node) (parser.Expr, error) {
 			return nil, err
 		}
 		if shouldDeleteTypeCast(node.TypeCast.Arg, columnType) {
-			// Like the generic parser, keep the cast dropped from a string literal
-			if val, ok := expr.(*parser.SQLVal); ok && val.Type == parser.StrVal {
-				val.DroppedCast = p.castType(node.TypeCast.TypeName, columnType)
+			dropped := p.castType(node.TypeCast.TypeName, columnType)
+			switch expr := expr.(type) {
+			case *parser.SQLVal:
+				// Like the generic parser, keep the cast dropped from a string literal
+				if expr.Type == parser.StrVal {
+					expr.DroppedCast = parser.LastCast(expr.DroppedCast, dropped)
+				}
+			case *parser.CastExpr:
+				expr.Type.Dropped = parser.LastCast(expr.Type.Dropped, dropped)
 			}
 			return expr, nil
 		}
@@ -1459,6 +1465,9 @@ func (p PostgresParser) parseDefaultValue(rawExpr *pgquery.Node) (*parser.Defaul
 				},
 			}, nil
 		}
+		if boolVal, ok := expr.Expr.(*parser.BoolVal); ok {
+			expr.Expr = parser.NewBoolSQLVal(bool(*boolVal))
+		}
 		// For other CastExpr cases, check if the cast is semantically meaningful
 		// Strip redundant casts like ::text, ::character varying on string literals
 		// But preserve important casts like ::interval, ::bpchar, ::json, ::jsonb, ::integer[], and numeric casts
@@ -1480,6 +1489,11 @@ func (p PostgresParser) parseDefaultValue(rawExpr *pgquery.Node) (*parser.Defaul
 						},
 					}, nil
 				case "text", "character varying", "varchar":
+					if expr.Type.Dropped != nil {
+						first := *expr.Type
+						first.Dropped = nil
+						sqlVal.DroppedCast = parser.LastCast(&first, expr.Type.Dropped)
+					}
 					return &parser.DefaultDefinition{
 						Expression: parser.DefaultExpression{
 							Expr: sqlVal,
@@ -1830,6 +1844,11 @@ func shouldDeleteTypeCast(sourceNode *pgquery.Node, targetType parser.ColumnType
 	case *pgquery.Node_AConst:
 		if targetType.Array {
 			// Do not delete type cast from '{1,2,3}'::integer[]
+			return false
+		}
+		switch sourceNode.GetAConst().Val.(type) {
+		case *pgquery.A_Const_Ival, *pgquery.A_Const_Fval, *pgquery.A_Const_Boolval:
+			// Do not delete type cast from 1::text, which makes it another value
 			return false
 		}
 		// Delete type cast from '[0-9]'::text

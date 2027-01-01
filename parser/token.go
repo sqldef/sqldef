@@ -92,6 +92,9 @@ type Tokenizer struct {
 	peeking              bool // true when peeking ahead to avoid infinite recursion
 	recordQuotes         bool
 	identifierQuoteClose rune // closing delimiter, zero for an unquoted name
+	// postgresComments leaves # and // to operators and nests block comments, which the grammar and
+	// the splitting of a schema file do not support
+	postgresComments bool
 
 	buf     string
 	bufPos  int
@@ -862,6 +865,14 @@ func (tkn *Tokenizer) Scan() (int, string) {
 			}
 			return int(ch), ""
 		case '/':
+			if tkn.postgresComments {
+				switch tkn.lastChar {
+				case '/':
+					return tkn.scanCustomOp(ch)
+				case '*':
+					return tkn.scanNestedComment()
+				}
+			}
 			switch tkn.lastChar {
 			case '/':
 				tkn.next()
@@ -878,6 +889,9 @@ func (tkn *Tokenizer) Scan() (int, string) {
 				return int(ch), ""
 			}
 		case '#':
+			if tkn.postgresComments {
+				return tkn.scanCustomOp(ch)
+			}
 			return tkn.scanCommentType1("#")
 		case '-':
 			switch tkn.lastChar {
@@ -1544,6 +1558,33 @@ func (tkn *Tokenizer) scanCommentType1(prefix string) (int, string) {
 	return COMMENT, buffer.String()
 }
 
+// scanNestedComment scans a block comment after its slash
+func (tkn *Tokenizer) scanNestedComment() (int, string) {
+	var buffer strings.Builder
+	buffer.WriteByte('/')
+	prev := '/'
+	for depth := 0; ; {
+		ch := tkn.lastChar
+		if ch == eofChar {
+			return LEX_ERROR, buffer.String()
+		}
+		tkn.consumeNext(&buffer)
+		switch {
+		case prev == '/' && ch == '*':
+			depth++
+			prev = 0 // the characters of a delimiter are not part of the next one
+		case prev == '*' && ch == '/':
+			depth--
+			prev = 0
+			if depth == 0 {
+				return COMMENT, buffer.String()
+			}
+		default:
+			prev = ch
+		}
+	}
+}
+
 func (tkn *Tokenizer) scanCommentType2() (int, string) {
 	var buffer strings.Builder
 	buffer.WriteString("/*!")
@@ -1856,6 +1897,37 @@ func CreateOrReplace(sql string, mode ParserMode) string {
 		return sql
 	}
 	return sql[:end] + " OR REPLACE" + sql[end:]
+}
+
+// PostgresSettings returns the SET and RESET statements among SQL statements, and whether
+// there are others, and whether one begins or ends a transaction
+func PostgresSettings(sql string) (settings []string, others bool, controlsTransaction bool) {
+	tkn := NewTokenizer(sql, ParserModePostgres)
+	tkn.postgresComments = true
+	first, start := "", 0
+	for {
+		typ, val := tkn.scanSkippingComments()
+		if typ != 0 && typ != ';' {
+			if first == "" {
+				first = strings.ToLower(val)
+			}
+			// An error is an unclosed literal, which PostgreSQL rejects, or a letter outside ASCII
+			continue
+		}
+		switch first {
+		case "begin", "start", "commit", "end", "rollback", "abort", "prepare":
+			controlsTransaction = true
+		}
+		if first == "set" || first == "reset" {
+			settings = append(settings, strings.Trim(sql[start:tkn.offset()], "; \t\r\n"))
+		} else if first != "" {
+			others = true
+		}
+		if typ != ';' {
+			return settings, others, controlsTransaction
+		}
+		first, start = "", tkn.offset()
+	}
 }
 
 // EndsWithLineComment reports whether a statement ends with a comment that runs to the end of the
