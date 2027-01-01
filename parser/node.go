@@ -2704,6 +2704,21 @@ func PostgresTypeNameNeedsQuotes(name string) bool {
 	return !needsNoQuotes(name) || IsPostgresReservedKeyword(name) || IsPostgresValueKeyword(name)
 }
 
+// IsPostgresColumnNameKeyword reports whether a name is a keyword that PostgreSQL takes unquoted for
+// the name of a column, but not of a type or a function
+func IsPostgresColumnNameKeyword(name string) bool {
+	switch name {
+	case "between", "coalesce", "dec", "exists", "extract", "float", "greatest", "grouping", "inout", "int", "interval",
+		"json_array", "json_arrayagg", "json_exists", "json_object", "json_objectagg", "json_query", "json_scalar",
+		"json_serialize", "json_table", "json_value", "least", "merge_action", "national", "nchar", "none", "normalize",
+		"nullif", "out", "overlay", "position", "precision", "row", "setof", "substring", "treat", "trim", "values",
+		"xmlattributes", "xmlconcat", "xmlelement", "xmlexists", "xmlforest", "xmlnamespaces", "xmlparse", "xmlpi",
+		"xmlroot", "xmlserialize", "xmltable":
+		return true
+	}
+	return false
+}
+
 // QuotePostgresIdent quotes a PostgreSQL identifier
 func QuotePostgresIdent(name string) string {
 	return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
@@ -2725,6 +2740,19 @@ func postgresFloatTypeName(precision string) string {
 		return "real"
 	}
 	return "double precision"
+}
+
+// LastCast returns the last one of chained casts, which decides the type, holding on to the first
+func LastCast(first, last *ConvertType) *ConvertType {
+	if last == nil {
+		return first
+	}
+	cast := last
+	for cast.Dropped != nil {
+		cast = cast.Dropped
+	}
+	cast.Dropped = first
+	return last
 }
 
 // NewStringCast returns a cast of a string literal as the parser reads 'x'::t: a cast whose
@@ -3404,6 +3432,9 @@ type ConvertType struct {
 	// ImplicitLength is set where Length is the 1 that character and bit written as keywords
 	// have without one
 	ImplicitLength bool
+	// Dropped is a cast next to this one that the parser dropped, as in 'x'::varchar(2)::text, or a
+	// collation, as in 'x'::text COLLATE "C"
+	Dropped *ConvertType
 }
 
 // this string is "character set" and this comment is required

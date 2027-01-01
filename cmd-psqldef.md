@@ -206,7 +206,7 @@ Some can also be used in the input schema.sql file.
 - Views: CREATE VIEW, CREATE OR REPLACE VIEW, DROP VIEW, CREATE MATERIALIZED VIEW, DROP MATERIALIZED VIEW
 - Schemas: CREATE SCHEMA, COMMENT ON SCHEMA. A comment that the schema file does not mention is left alone; write `COMMENT ON SCHEMA name IS NULL` to remove it. `--export` leaves out the comment `standard public schema`, which every new database has
 - Extensions: CREATE EXTENSION, CREATE EXTENSION IF NOT EXISTS, DROP EXTENSION
-- Types: CREATE TYPE, ENUM, ALTER TYPE ADD VALUE
+- Types: CREATE TYPE, ENUM, ALTER TYPE ADD VALUE, removing and reordering enum values
 - Privileges: GRANT, REVOKE (with managed_roles configuration)
 
 ## Example
@@ -525,6 +525,37 @@ CREATE TYPE level AS ENUM (
   'critical' /* @renamed from=high */
 );
 ```
+
+### Removing and Reordering Enum Values
+
+PostgreSQL can add an enum value at any position, but it can neither remove nor move one. With `--enable-drop`, psqldef creates the type again and moves the columns to it:
+
+```sql
+ALTER TYPE public.status RENAME TO status_sqldef_old;
+CREATE TYPE public.status AS ENUM ('active', 'inactive');
+ALTER TABLE public.users ALTER COLUMN status TYPE public.status USING status::text::public.status;
+DROP TYPE public.status_sqldef_old;
+ANALYZE public.users;
+```
+
+- Every table with a column of the type is rewritten under an `ACCESS EXCLUSIVE` lock, also when only the order changes. PostgreSQL has no way around it.
+- Connections with prepared statements on such a column get errors like `cached plan must not change result type` until they are opened again, as after every change of a column type. Many drivers prepare statements on their own.
+- The type keeps its owner, privileges and comment. `ANALYZE` runs for each rewritten table, because PostgreSQL drops the statistics of the columns.
+- Defaults, CHECK constraints, and partial or expression indexes that depend on the type are dropped and created again from the schema file. The indexes of partitions get the names that PostgreSQL generates. `CONCURRENTLY` does not apply to these indexes, as their table is rewritten under a lock anyway.
+- psqldef used to add every new value at the end of the type. If the database has values in another order than the schema file for that reason, upgrading psqldef creates the type again. Without `--enable-drop`, or if the type cannot be created again, `--check` reports the order as a difference (exit code 2). Look for it with `--dry-run` first.
+
+psqldef asks the database beforehand, with `--dry-run` too, whether the type can be created again. If not, it applies the other changes and only shows these statements as `-- Skipped:`, with the reason in a warning. Values that the schema file adds are still added. The database cannot tell everything beforehand. If PostgreSQL rejects the migration, for example because the schema file still uses a removed value in a default, psqldef rolls it back, and applies the other changes without creating the type again, with the error in a warning. If these use a value that they add to an enum type, which PostgreSQL allows only after a commit, psqldef commits the new values first. If the type is not the only one that can be to blame, psqldef then goes on with each of the types alone, as if you ran it for each one. If `--before-apply` has statements other than `SET` and `RESET`, psqldef commits only one migration, so that they take effect once. It does not commit new values first then, and you have to run it again for the types that are left. `--dry-run` does not show that. The same goes for a `statement_timeout`, which a large table can exceed, if the server's messages are in English. A lock timeout or a deadlock ends psqldef with the error instead, so that you can run it again. If `--before-apply` has statements other than `SET` and `RESET`, psqldef does not look for rows with a removed value beforehand. If they drop a dependent object, run psqldef again. Without a database to ask, as when it compares two files, psqldef always shows the statements. They are skipped in these cases:
+
+- `--enable-drop` is not given, `disable_ddl_transaction` is set, or `--before-apply` begins or ends a transaction itself.
+- A row has a removed value. Update such rows first, or in `--before-apply`. To find them, psqldef reads the tables with a column of the type, which fails if row-level security applies to the role.
+- An object that psqldef does not create again depends on the type or on a column of the type, such as a view, a function, a trigger, a policy, a composite type, a generated column, a partition key, a foreign key, or a table that the configuration excludes. psqldef cannot restore everything about such an object. Drop it first, or change the type by hand.
+- Creating a constraint or an index again, or changing the type of a column, would lose something: a CHECK constraint is `NOT VALID`, an index has its own tablespace or operator class parameters, or a name, options or an access method that the schema file does not state, a partition has a default, a comment on a constraint, or a name, option, comment, `CLUSTER` or `REPLICA IDENTITY` of an index that its parent does not give it, or a column has a storage mode of its own.
+- The connecting role, or the one that a `SET ROLE` in `--before-apply` gives, does not own the type or a table that depends on it.
+- The type has the name of a built-in type such as `time`, or with `legacy_ignore_quotes: true` differs from another type only in the case of its name. With that setting, also if a table with a dependent default or CHECK constraint is not written in the case that the database has.
+- The same run drops a column of the type or gives it another type. Run psqldef again after that.
+- The same run creates an index concurrently, which would commit while the indexes and constraints that depend on the type are dropped. Run psqldef again after that.
+- The expression of a dependent CHECK constraint, default or index is one that psqldef may not write back unchanged. It can only compare columns and literals with `=`, `<>`, `<`, `>`, `<=`, `>=` or `IN`, cast literals to the type and anything to `text`, and combine them with `AND`, `OR`, `NOT` and `IS`. `IN` does not count if psqldef warns that it uses the pgquery fallback for the schema file. For example, write `status IN ('active')` instead of `status = ANY (ARRAY['active'::status])`, and in a default `('active'::status)::text` instead of `'active'::status::text`.
+- The values change their order, and a dependent CHECK constraint, default or index compares values of the type with `<`, `>`, `<=` or `>=`. The rows may not satisfy it in the new order.
 
 ### Enum Type Renaming
 

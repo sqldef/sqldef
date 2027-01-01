@@ -66,6 +66,7 @@ func (d *PostgresDatabase) SetGeneratorConfig(config database.GeneratorConfig) {
 	config.PostgresDefaultOperatorClasses = d.defaultOpclasses
 	config.PostgresRelationOwners = d.generatorConfig.PostgresRelationOwners
 	config.PostgresSequenceDependencies = &d.sequenceDependencies
+	config.PostgresPrepareTypeRecreation = d.prepareTypeRecreation
 	config.PostgresDatePartIsExtractAlias = false
 	config.PostgresCurrentUser = ""
 	var serverVersionNum int

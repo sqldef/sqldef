@@ -934,3 +934,25 @@ func TestParseIndexColumnWithPgquery(t *testing.T) {
 		assert.True(t, indexSpec.Included[1].Quoted)
 	})
 }
+
+func TestPgqueryRecordsDroppedCasts(t *testing.T) {
+	t.Setenv("PSQLDEF_PARSER", "pgquery")
+	for expr, want := range map[string]string{
+		"'a'::varchar(1)::mood": "mood",
+		"'a'::text::mood":       "text",
+		"n::text::int":          "integer",
+	} {
+		statements, err := NewParserWithMode(PsqldefParserModePgquery).Parse("CREATE TABLE t (n text, CONSTRAINT c CHECK (n = " + expr + "))")
+		require.NoError(t, err)
+		comparison := statements[0].Statement.(*parser.DDL).TableSpec.Checks[0].Where.Expr.(*parser.ComparisonExpr)
+		var dropped *parser.ConvertType
+		switch right := comparison.Right.(type) {
+		case *parser.CastExpr:
+			dropped = right.Type.Dropped
+		case *parser.SQLVal:
+			dropped = right.DroppedCast.Dropped
+		}
+		require.NotNil(t, dropped, expr)
+		assert.Equal(t, want, dropped.Type, expr)
+	}
+}

@@ -353,7 +353,8 @@ func (g *Generator) losesOwner(sequence QualifiedName) bool {
 		if user.view != nil || user.domain != nil || !g.sameSequence(user.sequence, sequence) {
 			continue
 		}
-		gone := g.findTableByName(g.currentTables, user.table) != nil && g.findDesiredSequenceUser(user) == nil
+		gone := g.findTableByName(g.currentTables, user.table) != nil &&
+			(g.desiredSequenceTable(user.table) == nil || g.findDesiredColumn(user.table, user.column) == nil)
 		if user.serial {
 			return gone
 		}
@@ -363,27 +364,41 @@ func (g *Generator) losesOwner(sequence QualifiedName) bool {
 	return dropped && !kept
 }
 
+// A stale @renamed annotation does not move the sequence if the target table already exists.
 func (g *Generator) desiredSequenceTable(name QualifiedName) *Table {
-	if table := g.findTableByName(g.desiredTables, name); table != nil {
-		return table
+	table := g.findDesiredTable(name)
+	if table != nil && !g.qualifiedNamesEqual(table.name, name) && g.findTableByName(g.currentTables, table.name) != nil {
+		return nil
 	}
-	for _, desired := range g.desiredTables {
-		if !desired.renamedFrom.IsEmpty() && g.findTableByName(g.currentTables, desired.name) == nil &&
-			g.qualifiedNamesEqual(g.normalizeOldObjectName(desired.renamedFrom, desired.name), name) {
-			return desired
+	return table
+}
+
+// findDesiredColumn finds what a current column is in the desired schema, following @renamed on it
+// and on its table
+func (g *Generator) findDesiredColumn(tableName QualifiedName, name Ident) *Column {
+	table := g.findDesiredTable(tableName)
+	if table == nil {
+		return nil
+	}
+	if column := g.findColumnByName(table.columns, name); column != nil {
+		return column
+	}
+	for _, column := range getSortedColumns(table.columns) {
+		if !column.renamedFrom.IsEmpty() && g.identsEqual(column.renamedFrom, name) {
+			return column
 		}
 	}
 	return nil
 }
 
-func (g *Generator) findDesiredSequenceUser(user sequenceUser) *Column {
-	table := g.desiredSequenceTable(user.table)
-	if table == nil {
-		return nil
+// findDesiredTable returns the desired table of a current one, which it may rename
+func (g *Generator) findDesiredTable(name QualifiedName) *Table {
+	if table := g.findTableByName(g.desiredTables, name); table != nil {
+		return table
 	}
-	for _, column := range getSortedColumns(table.columns) {
-		if g.identsEqual(column.name, user.column) || (!column.renamedFrom.IsEmpty() && g.identsEqual(column.renamedFrom, user.column)) {
-			return column
+	for _, table := range g.desiredTables {
+		if !table.renamedFrom.IsEmpty() && g.qualifiedNamesEqual(g.normalizeOldObjectName(table.renamedFrom, table.name), name) {
+			return table
 		}
 	}
 	return nil

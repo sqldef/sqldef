@@ -16,6 +16,7 @@ import (
 	"unicode"
 
 	"github.com/goccy/go-yaml"
+	"github.com/sqldef/sqldef/v3"
 	"github.com/sqldef/sqldef/v3/database"
 	"github.com/sqldef/sqldef/v3/schema"
 	"github.com/sqldef/sqldef/v3/util"
@@ -442,7 +443,7 @@ func ApplyWithOutput(db database.Database, mode schema.GeneratorMode, sqlParser 
 		return "", err
 	}
 
-	ddls, err := schema.GenerateIdempotentDDLs(mode, sqlParser, desiredDDLs, currentDDLs, config, db.GetDefaultSchema())
+	ddls, recreatedEnums, err := schema.GenerateIdempotentDDLsKeepingEnumTypes(mode, sqlParser, desiredDDLs, currentDDLs, config, db.GetDefaultSchema(), nil)
 	if err != nil {
 		return "", err
 	}
@@ -452,14 +453,7 @@ func ApplyWithOutput(db database.Database, mode schema.GeneratorMode, sqlParser 
 	}
 
 	logger := &stringLogger{}
-	var ddlSuffix string
-	if mode == schema.GeneratorModeMssql {
-		ddlSuffix = "GO\n"
-	} else {
-		ddlSuffix = ""
-	}
-
-	err = database.RunDDLs(db, ddls, "" /* beforeApply */, ddlSuffix, logger)
+	err = sqldef.RunDDLs(mode, db, sqlParser, &sqldef.Options{DesiredDDLs: desiredDDLs, Config: config}, currentDDLs, ddls, recreatedEnums, logger)
 	if err != nil {
 		return "", err
 	}

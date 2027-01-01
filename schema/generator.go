@@ -129,6 +129,11 @@ type Generator struct {
 	sequenceUsers    []sequenceUser // in the current schema
 	sequenceOwners   []sequenceOwner
 
+	droppedForEnums []enumDependent // to create again with an enum type
+	rewrittenTables []*Table        // which lost statistics for an enum type
+	recreatedEnums  []string
+	keptEnumTypes   map[string]string // the reason not to create an enum type again
+
 	desiredPartitionOfs []*CreatePartitionOf
 	currentPartitionOfs []*CreatePartitionOf
 
@@ -190,10 +195,39 @@ type Generator struct {
 
 // Parse argument DDLs and call `generateDDLs()`
 func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desiredSQL string, currentSQL string, config database.GeneratorConfig, defaultSchema string) ([]string, error) {
+	ddls, _, err := GenerateIdempotentDDLsKeepingEnumTypes(mode, sqlParser, desiredSQL, currentSQL, config, defaultSchema, nil)
+	return ddls, err
+}
+
+// GenerateIdempotentDDLsKeepingEnumTypes is GenerateIdempotentDDLs without creating the enum types
+// again that are kept, by the reason to warn with. It also returns those that the DDLs create again.
+func GenerateIdempotentDDLsKeepingEnumTypes(mode GeneratorMode, sqlParser database.Parser, desiredSQL string, currentSQL string, config database.GeneratorConfig, defaultSchema string, kept map[string]string) ([]string, []string, error) {
+	ddls, recreated, err := generateIdempotentDDLs(mode, sqlParser, desiredSQL, currentSQL, config, defaultSchema, kept)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(recreated) > 0 && slices.ContainsFunc(ddls, func(ddl string) bool { return !database.TransactionSupported(ddl) }) {
+		// The transaction of an enum type has to stay whole. Otherwise a failure leaves the indexes
+		// and checks dropped, and the tables without statistics.
+		all := map[string]string{}
+		maps.Copy(all, kept)
+		for _, name := range recreated {
+			all[name] = "This run creates an index concurrently, which ends the transaction. Run again after it."
+		}
+		return generateIdempotentDDLs(mode, sqlParser, desiredSQL, currentSQL, config, defaultSchema, all)
+	}
+	for _, name := range recreated {
+		slog.Warn("An enum type is created again to remove or reorder its values. Connections with prepared statements on its columns have to be opened again.",
+			"type", name)
+	}
+	return ddls, recreated, nil
+}
+
+func generateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desiredSQL string, currentSQL string, config database.GeneratorConfig, defaultSchema string, keptEnumTypes map[string]string) ([]string, []string, error) {
 	// TODO: invalidate duplicated tables, columns
 	desiredDDLs, err := ParseDDLs(mode, sqlParser, desiredSQL, defaultSchema)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	desiredDDLs = FilterObjects(desiredDDLs, config, mode, defaultSchema)
 	desiredDDLs = FilterSchemas(desiredDDLs, config)
@@ -207,7 +241,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 
 	currentDDLs, err := ParseDDLs(mode, sqlParser, currentSQL, defaultSchema)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	unfilteredCurrent := currentDDLs
 	currentDDLs = FilterObjects(currentDDLs, config, mode, defaultSchema)
@@ -227,12 +261,12 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 
 	aggregated, err := aggregateDDLsToSchema(currentDDLs, mode, defaultSchema, config.LegacyIgnoreQuotes, config.MysqlLowerCaseTableNames)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	desiredAggregated, err := aggregateDDLsToSchema(desiredDDLs, mode, defaultSchema, config.LegacyIgnoreQuotes, config.MysqlLowerCaseTableNames)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	generator := Generator{
@@ -267,6 +301,7 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 		algorithm:           config.Algorithm,
 		lock:                config.Lock,
 		config:              config,
+		keptEnumTypes:       keptEnumTypes,
 		handledForeignKeys:  make(map[string]bool),
 		droppedTables:       make(map[string]bool),
 		droppedColumns:      make(map[string]bool),
@@ -287,10 +322,11 @@ func GenerateIdempotentDDLs(mode GeneratorMode, sqlParser database.Parser, desir
 	generator.buildIndexToTableMap()
 	for _, user := range collectSequenceUsers(desiredDDLs, mode) {
 		if user.serial && generator.findSequenceByName(generator.desiredSequences, user.sequence) != nil {
-			return nil, fmt.Errorf("CREATE SEQUENCE %s declares the sequence that the serial column %s.%s creates", user.sequence.RawString(), user.table.RawString(), user.column.Name)
+			return nil, nil, fmt.Errorf("CREATE SEQUENCE %s declares the sequence that the serial column %s.%s creates", user.sequence.RawString(), user.table.RawString(), user.column.Name)
 		}
 	}
-	return generator.generateDDLs(desiredDDLs)
+	ddls, err := generator.generateDDLs(desiredDDLs)
+	return ddls, generator.recreatedEnums, err
 }
 
 // sortIndexesByName returns indexes sorted by name.
@@ -1018,6 +1054,11 @@ func (g *Generator) generateDDLs(desiredDDLs []DDL) ([]string, error) {
 	ddls, err := g.protectSequenceOwners(ddls)
 	if err != nil {
 		return nil, err
+	}
+	// In the transaction, so that no query is planned without the statistics, and after every other
+	// statement, as they cover the expressions of indexes too
+	for _, table := range g.rewrittenTables {
+		ddls = append(ddls, inputStatement{statement: "ANALYZE " + g.escapeQualifiedName(table.name)})
 	}
 	return renderStatements(ddls, generatorModeToParserMode(g.mode)), nil
 }
@@ -2075,16 +2116,21 @@ func (g *Generator) generateDDLsForCreateIndex(tableName QualifiedName, desiredI
 	var indexDDL statement
 	switch input := input.(type) {
 	case *CreateIndex:
+		concurrently := g.config.CreateIndexConcurrently
+		desiredIndex.name = g.keptIndexName(tableName, desiredIndex)
 		// For CREATE INDEX, handle statement regeneration based on mode
-		if g.mode == GeneratorModePostgres && !g.legacyIgnoreQuotes {
+		if g.recreatesIndexForEnum(tableName, desiredIndex) {
+			desiredIndex.concurrently = false
+			indexDDL = g.recreateIndexStatement(tableName, desiredIndex)
+		} else if g.mode == GeneratorModePostgres && !g.legacyIgnoreQuotes {
 			// Quote-aware mode: always regenerate to ensure proper schema qualification and quoting
-			if g.config.CreateIndexConcurrently {
+			if concurrently {
 				desiredIndex.concurrently = true
 			}
 			indexDDL = createIndexStatement{d: g.dialect, table: tableName, index: desiredIndex}
 		} else {
 			createIndex := input.statement
-			if g.mode == GeneratorModePostgres && g.config.CreateIndexConcurrently && !desiredIndex.concurrently {
+			if g.mode == GeneratorModePostgres && concurrently && !desiredIndex.concurrently {
 				// Legacy mode with CONCURRENTLY config: insert CONCURRENTLY into original statement
 				// This preserves the original formatting while adding the keyword
 				createIndex = insertConcurrentlyIntoCreateIndex(createIndex)
@@ -3554,6 +3600,10 @@ func (g *Generator) generateDDLsForCreateType(desired *Type) ([]statement, error
 	var ddls []statement
 
 	currentType := g.findType(g.currentTypes, desired)
+	var databaseName QualifiedName
+	if currentType != nil {
+		databaseName = currentType.name
+	}
 	if currentType == nil && !desired.renamedFrom.IsEmpty() {
 		// Looking the desired name up first is what keeps this idempotent: once the rename
 		// has been applied, the new name is found and this branch is never entered again.
@@ -3566,27 +3616,18 @@ func (g *Generator) generateDDLsForCreateType(desired *Type) ([]statement, error
 			g.renameTypeInCurrentComments(oldName, desired.name)
 			// g.currentTypes holds pointers, and the obsolete-type cleanup only compares
 			// names against desiredTypes. Without this the run drops the type it just renamed.
+			databaseName = oldType.name
 			oldType.name = desired.name
 			currentType = oldType
 		}
 	}
 
 	if currentType != nil {
-		// Handle RENAME VALUE for values with @renamed annotation in desired
-		for _, enumValue := range desired.enumValues {
-			if !enumValue.renamedFrom.IsEmpty() {
-				if containsEnumValue(currentType.enumValues, enumValue.renamedFrom.Name) {
-					ddls = append(ddls, renameEnumValueStatement{d: g.dialect, typeName: currentType.name, from: enumValue.renamedFrom.Name, to: enumValue.value})
-				}
-			}
+		valueDDLs, err := g.generateDDLsForEnumValues(currentType, desired, databaseName)
+		if err != nil {
+			return nil, err
 		}
-
-		// Handle ADD VALUE for new values (not renamed)
-		for _, enumValue := range desired.enumValues {
-			if enumValue.renamedFrom.IsEmpty() && !containsEnumValue(currentType.enumValues, enumValue.value) {
-				ddls = append(ddls, addEnumValueStatement{d: g.dialect, typeName: currentType.name, value: enumValue.value})
-			}
-		}
+		ddls = append(ddls, valueDDLs...)
 	} else {
 		// Type not found, add type.
 		ddls = append(ddls, inputStatement{statement: desired.statement})
@@ -3597,16 +3638,6 @@ func (g *Generator) generateDDLsForCreateType(desired *Type) ([]statement, error
 	}
 
 	return ddls, nil
-}
-
-// containsEnumValue checks if the given value exists in the enum values.
-func containsEnumValue(enumValues []EnumValue, value string) bool {
-	for _, ev := range enumValues {
-		if ev.value == value {
-			return true
-		}
-	}
-	return false
 }
 
 func (g *Generator) generateDDLsForCreateDomain(desired *Domain) ([]statement, error) {
@@ -6038,14 +6069,21 @@ func (g *Generator) findTriggerByName(triggers []*Trigger, name QualifiedName) *
 }
 
 // findType finds a type by matching both schema and name with quote-aware comparison.
-// This handles both exact matches and case-insensitive matches for unquoted names.
+// This handles both exact matches and case-insensitive matches for unquoted names, of which legacy
+// mode can have several.
 func (g *Generator) findType(types []*Type, desiredType *Type) *Type {
+	var found *Type
 	for _, createType := range types {
 		if g.qualifiedNamesEqual(createType.name, desiredType.name) {
-			return createType
+			if createType.name.Name.Name == desiredType.name.Name.Name {
+				return createType
+			}
+			if found == nil {
+				found = createType
+			}
 		}
 	}
-	return nil
+	return found
 }
 
 // isEnumCastableStringType reports whether typeName is a PostgreSQL string-like
